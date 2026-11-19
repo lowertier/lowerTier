@@ -60,6 +60,9 @@ async fn maintain(manager: Weak<NetworkInstanceManager>) {
                                     .is_none()
                         }) {
                             let _guard = manager.remote_mutation_lock().lock_owned().await;
+                            if manager.is_shutting_down() {
+                                return;
+                            }
                             if config::persist_change(&active, &control, Some(&active)).is_ok() {
                                 continue;
                             }
@@ -200,6 +203,9 @@ async fn reload(
 ) -> anyhow::Result<()> {
     let references_changed = !reference_changes.is_empty();
     let _guard = manager.remote_mutation_lock().lock_owned().await;
+    if manager.is_shutting_down() {
+        return Ok(());
+    }
     if std::fs::read_to_string(path).ok().as_deref() != Some(text) {
         return Ok(());
     }
@@ -362,6 +368,9 @@ async fn reload(
 
 async fn activate(manager: &Arc<NetworkInstanceManager>, id: uuid::Uuid) -> anyhow::Result<()> {
     let _guard = manager.remote_mutation_lock().lock_owned().await;
+    if manager.is_shutting_down() {
+        return Ok(());
+    }
     let active = manager
         .get_instance_config(&id)
         .context("The node was deleted")?;
@@ -568,6 +577,30 @@ pub(super) async fn wait_ready(
 mod tests {
     use super::*;
     use crate::common::config::ConfigFileControl;
+
+    #[tokio::test]
+    async fn shutdown_rejects_queued_activation_and_control_mutation() {
+        let manager = Arc::new(NetworkInstanceManager::new());
+        let config = TomlConfigLoader::default();
+        let id = manager
+            .create_network_instance(config, ConfigFileControl::STATIC_CONFIG)
+            .unwrap();
+        let service = ControlPlaneService::for_owned_instances(manager.clone());
+
+        let guard = manager.remote_mutation_lock().lock_owned().await;
+        let activation = activate(&manager, id);
+        let mutation = service.mutation_guard();
+        tokio::pin!(activation, mutation);
+        assert!(futures::poll!(&mut activation).is_pending());
+        assert!(futures::poll!(&mut mutation).is_pending());
+        manager.begin_shutdown();
+        drop(guard);
+
+        activation.await.unwrap();
+        let error = mutation.await.unwrap_err();
+        assert_eq!(super::super::api_error(error).code, "unavailable");
+        assert!(manager.iter().all(|node| node.get_stop_notifier().is_none()));
+    }
 
     #[tokio::test]
     async fn reload_rejects_invalid_files_updates_references_and_restores_failed_startup() {

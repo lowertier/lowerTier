@@ -249,30 +249,45 @@ async fn run_main(options: RunOptions) -> anyhow::Result<()> {
     #[cfg(not(unix))]
     let sigterm = std::future::pending::<()>();
 
-    tokio::select! {
-        _ = manager.process_restart.notified() => {
-            log::info!("Restarting the process to apply persisted configuration");
-        }
-        _ = manager.wait() => {
-            let infos = manager.collect_network_infos().await?;
-            if infos
-                .into_values()
-                .filter_map(|info| info.error_msg).next().is_some() {
-                return Err(anyhow::anyhow!("some instances stopped with errors"));
-            }
-        }
+    let (restart, status) = tokio::select! {
+        biased;
         _ = tokio::signal::ctrl_c() => {
             log::info!("ctrl-c received, exiting...");
+            (false, Ok(()))
         }
-
         _ = sigterm, if cfg!(unix) => {
             log::warn!("terminate signal received, exiting...");
+            (false, Ok(()))
         }
+        _ = manager.process_restart.notified() => {
+            log::info!("Restarting the process to apply persisted configuration");
+            (true, Ok(()))
+        }
+        _ = manager.wait() => {
+            let status = manager.collect_network_infos().await.and_then(|infos| {
+                anyhow::ensure!(
+                    !infos.into_values().any(|info| info.error_msg.is_some()),
+                    "some instances stopped with errors"
+                );
+                Ok(())
+            });
+            (false, status)
+        }
+    };
+    manager.begin_shutdown();
+    // Finish any active configuration change before stopping the instances.
+    let _lifecycle = manager.remote_mutation_lock().lock_owned().await;
+    if !restart {
+        crate::rpc_service::control::maintenance::RESTART_FILES
+            .lock()
+            .unwrap()
+            .take();
     }
+    drop(rpc_server);
     for id in manager.list_network_instance_ids() {
         manager.stop_network_instance(id).await?;
     }
-    Ok(())
+    status
 }
 
 #[cfg(target_os = "windows")]

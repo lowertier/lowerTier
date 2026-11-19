@@ -405,7 +405,7 @@ impl ControlPlaneService {
         _: BaseController,
         request: ForgetMachineRequest,
     ) -> anyhow::Result<ForgetMachineResponse> {
-        let _guard = self.mutation_guard().await;
+        let _guard = self.mutation_guard().await?;
         let (id, _) = self.resolve(request.meta.as_ref())?;
         let mut histories = self.manager.machine_history.lock().unwrap();
         let history = histories

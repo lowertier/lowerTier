@@ -5,7 +5,10 @@ use std::fmt::{Display, Formatter};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use tokio_util::task::AbortOnDropHandle;
 
@@ -60,6 +63,7 @@ pub struct NetworkInstanceManager {
     config_dir: Option<PathBuf>,
     guard_counter: Arc<()>,
     remote_mutation_lock: Arc<tokio::sync::Mutex<()>>,
+    shutting_down: AtomicBool,
     pub(crate) control_configs:
         std::sync::Mutex<BTreeMap<uuid::Uuid, crate::rpc_service::control::config::ConfigState>>,
     pub(crate) reload_errors: std::sync::Mutex<BTreeMap<uuid::Uuid, String>>,
@@ -94,6 +98,7 @@ impl NetworkInstanceManager {
             config_dir: None,
             guard_counter: Arc::new(()),
             remote_mutation_lock: Arc::new(tokio::sync::Mutex::new(())),
+            shutting_down: AtomicBool::new(false),
             control_configs: std::sync::Mutex::new(BTreeMap::new()),
             reload_errors: Default::default(),
             stopped_holds: DashMap::new(),
@@ -142,6 +147,14 @@ impl NetworkInstanceManager {
 
     pub fn remote_mutation_lock(&self) -> Arc<tokio::sync::Mutex<()>> {
         self.remote_mutation_lock.clone()
+    }
+
+    pub(crate) fn begin_shutdown(&self) {
+        self.shutting_down.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::Acquire)
     }
 
     pub(crate) fn config_revision(&self, id: uuid::Uuid) -> u64 {

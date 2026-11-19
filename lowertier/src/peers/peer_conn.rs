@@ -319,9 +319,8 @@ async fn respond_to_direct_ping_pong_batch(
             }
         } else if peer_mgr_hdr.packet_type == PacketType::Pong as u8 {
             control_metrics.record_rx(buf_len);
-            if let Err(e) = ctrl_sender.send(zc_packet) {
-                tracing::error!(?e, "peer conn send ctrl resp error");
-            }
+            // The probe can finish before the response arrives.
+            let _ = ctrl_sender.send(zc_packet);
         }
     }
 }
@@ -1160,19 +1159,16 @@ impl TunnelFilter for PeerSessionTunnelFilter {
         Some(Ok(data))
     }
 
-    fn before_send_batch(&self, mut data: PacketBatch) -> Option<PacketBatch> {
+    fn before_send_batch(&self, mut data: PacketBatch) -> Result<Option<PacketBatch>, TunnelError> {
         for packet in data.iter_mut() {
             packet.clear_authenticated_peer_id();
         }
-        if !self.enabled {
-            return Some(data);
+        if self.enabled {
+            self.encrypt_batch_sequential(&mut data).map_err(|error| {
+                TunnelError::InternalError(format!("Cannot encrypt peer session batch: {error}"))
+            })?;
         }
-        let result = self.encrypt_batch_sequential(&mut data);
-        if let Err(error) = result {
-            tracing::warn!(?error, "peer session batch encryption failed");
-            return None;
-        }
-        Some(data)
+        Ok(Some(data))
     }
 
     fn after_received_batch(&self, data: BatchStreamItem) -> Option<BatchStreamItem> {
@@ -4582,9 +4578,7 @@ impl PeerConn {
                             }
                         } else if peer_mgr_hdr.packet_type == PacketType::Pong as u8 {
                             control_metrics.record_rx(buf_len);
-                            if let Err(e) = ctrl_sender.send(zc_packet) {
-                                tracing::error!(?e, "peer conn send ctrl resp error");
-                            }
+                            let _ = ctrl_sender.send(zc_packet);
                         } else if matches!(
                             peer_mgr_hdr.packet_type,
                             value if value == PacketType::NoiseHandshakeMsg1 as u8
@@ -4667,11 +4661,19 @@ impl PeerConn {
         );
 
         let close_event_notifier = self.close_event_notifier.clone();
+        let sink = self.sink.clone();
+        let conn_id = self.conn_id;
+        let peer_id = self.get_peer_id();
         self.tasks.spawn(async move {
-            pingpong.pingpong().await;
-            // A silent transport can outlive the liveness task without ending its receive stream.
+            tokio::select! {
+                error = sink.wait_for_failure() => {
+                    tracing::warn!(target: "CORE", %conn_id, peer_id, %error, "peer send failed");
+                }
+                _ = pingpong.pingpong() => {
+                    tracing::warn!(target: "CORE", %conn_id, peer_id, "peer liveness check stopped");
+                }
+            }
             close_event_notifier.notify_close();
-            tracing::warn!(target: "CORE", ?pingpong, "pingpong task exit");
             Ok(())
         });
     }
@@ -5587,6 +5589,7 @@ pub mod tests {
             let scalar = filter.before_send(packet.clone()).unwrap();
             let batch = filter
                 .before_send_batch(PacketBatch::singleton(packet))
+                .unwrap()
                 .unwrap();
             for outbound in [&scalar, &batch[0]] {
                 assert_eq!(outbound.authenticated_peer_id(), None);
@@ -5963,6 +5966,7 @@ pub mod tests {
             // sealed packet whose source and target matched the link.
             let sent = sender
                 .before_send_batch(PacketBatch::singleton(packet.clone()))
+                .unwrap()
                 .unwrap();
             assert_eq!(sent.len(), 1, "{mode:?}: batch send dropped waypoint");
             let received = receiver.after_received_batch(Ok(sent)).unwrap().unwrap();
@@ -5982,7 +5986,7 @@ pub mod tests {
             let mut batch = PacketBatch::singleton(packet.clone());
             batch.try_push(direct).unwrap();
             batch.try_push(forwarded).unwrap();
-            let mut sent = sender.before_send_batch(batch).unwrap();
+            let mut sent = sender.before_send_batch(batch).unwrap().unwrap();
             assert_eq!(sent.len(), 3, "{mode:?}: mixed send dropped waypoint");
             sent.try_push(plaintext).unwrap();
             let received = receiver.after_received_batch(Ok(sent)).unwrap().unwrap();
@@ -6054,6 +6058,38 @@ pub mod tests {
         })
         .await
         .expect("a failed sender must not suppress direct reconnection until ping timeout");
+    }
+
+    #[tokio::test]
+    async fn invalid_session_fails_the_connection_send_path() {
+        let (tunnel, _remote) = create_ring_tunnel_pair();
+        let connection = PeerConn::new(
+            1,
+            get_mock_global_ctx(),
+            tunnel,
+            Arc::new(PeerSessionStore::new()),
+        );
+        let session = Arc::new(PeerSession::new(
+            1,
+            [1; 32],
+            1,
+            0,
+            "chacha20-poly1305".into(),
+            "chacha20-poly1305".into(),
+            Some([2; 32]),
+        ));
+        connection.session_filter.set_peer_id(2);
+        connection.session_filter.set_session(session.clone());
+        session.invalidate();
+
+        let packet = test_packet(PacketType::Data as u8);
+        connection.send_msg(packet.clone()).await.unwrap();
+        let error = timeout(Duration::from_secs(1), connection.sink.wait_for_failure())
+            .await
+            .expect("the failed batch must close the connection");
+        assert!(error.to_string().contains("session invalidated"));
+        assert!(connection.is_closed());
+        assert!(connection.send_msg(packet).await.is_err());
     }
 
     pub fn set_secure_mode_cfg(global_ctx: &GlobalCtx, enabled: bool) {

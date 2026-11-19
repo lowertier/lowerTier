@@ -186,11 +186,18 @@ impl ManualConnectorManager {
         let seed = crate::tunnel::websocket::effective_wss_url(url.clone(), flags);
         let mut members = BTreeSet::new();
         members.insert(seed.clone());
-        // A shared custom port can serve H3, H2, and WSS. Default ports retain their protocol mapping.
-        if !seed.query_pairs().any(|(key, _)| key == "via") {
-            let source_default = crate::tunnel::IpScheme::try_from(&seed)
-                .ok()
-                .map(|scheme| scheme.default_port());
+        use crate::tunnel::IpScheme;
+        let source_port = seed
+            .port_or_known_default()
+            .or_else(|| IpScheme::try_from(&seed).ok().map(IpScheme::default_port));
+        let tcp_port = IpScheme::H2.default_port();
+        let quic_port = IpScheme::Quic.default_port();
+        let https_port = IpScheme::Wss.default_port();
+        // Custom ports can differ between transports. Their endpoints must be explicit.
+        if let Some(port) = source_port
+            && [tcp_port, quic_port, https_port].contains(&port)
+            && !seed.query_pairs().any(|(key, _)| key == "via")
+        {
             for protocol in crate::common::config::TRANSPORT_PROTOCOLS {
                 if !crate::common::config::transport_protocol_enabled(flags, protocol)
                     || protocol == seed.scheme()
@@ -203,21 +210,14 @@ impl ManualConnectorManager {
                 )) else {
                     continue;
                 };
-                let source_port = seed.port_or_known_default().or(source_default);
-                let tcp_port = crate::tunnel::IpScheme::H2.default_port();
-                let quic_port = crate::tunnel::IpScheme::Quic.default_port();
-                let port = if source_port == Some(tcp_port) || source_port == Some(quic_port) {
-                    Some(if protocol == "h2" {
-                        tcp_port
-                    } else {
-                        quic_port
-                    })
+                let alternate_port = if port == https_port {
+                    https_port
+                } else if protocol == "h2" {
+                    tcp_port
                 } else {
-                    source_port
+                    quic_port
                 };
-                if let Some(port) = port {
-                    let _ = alternate.set_port(Some(port));
-                }
+                let _ = alternate.set_port(Some(alternate_port));
                 alternate.set_path("");
                 if protocol == "quic" {
                     let query = alternate
@@ -618,9 +618,9 @@ mod tests {
         )
         .await;
         let manager = ManualConnectorManager::new(peer.get_global_ctx(), peer.clone());
-        let seed: url::Url = "h2://127.0.0.1:9".parse().unwrap();
-        let shared: url::Url = "wss://127.0.0.1:9".parse().unwrap();
-        let target: url::Url = "quic://127.0.0.1:9".parse().unwrap();
+        let seed: url::Url = "h2://127.0.0.1:443".parse().unwrap();
+        let shared: url::Url = "wss://127.0.0.1:443".parse().unwrap();
+        let target: url::Url = "quic://127.0.0.1:443".parse().unwrap();
         manager.add_connector_by_url(seed.clone());
         assert!(ManualConnectorManager::begin_reconnect(
             &manager.data,
@@ -669,8 +669,8 @@ mod tests {
         )
         .await;
         let manager = ManualConnectorManager::new(peer.get_global_ctx(), peer.clone());
-        let seed: url::Url = "h2://127.0.0.1:9".parse().unwrap();
-        let target: url::Url = "quic://127.0.0.1:9".parse().unwrap();
+        let seed: url::Url = "h2://127.0.0.1:443".parse().unwrap();
+        let target: url::Url = "quic://127.0.0.1:443".parse().unwrap();
         manager.add_connector_by_url(seed.clone());
         assert!(ManualConnectorManager::begin_reconnect(
             &manager.data,
@@ -707,10 +707,10 @@ mod tests {
         )
         .await;
         let context = peer.get_global_ctx();
-        let wss: url::Url = "wss://127.0.0.1:9".parse().unwrap();
-        let h2: url::Url = "h2://127.0.0.1:9".parse().unwrap();
-        let old_target: url::Url = "wss://127.0.0.1:9/old".parse().unwrap();
-        let new_target: url::Url = "wss://127.0.0.1:9/new".parse().unwrap();
+        let wss: url::Url = "wss://127.0.0.1:443".parse().unwrap();
+        let h2: url::Url = "h2://127.0.0.1:443".parse().unwrap();
+        let old_target: url::Url = "wss://127.0.0.1:443/old".parse().unwrap();
+        let new_target: url::Url = "wss://127.0.0.1:443/new".parse().unwrap();
         let pin = context
             .config
             .get_secure_mode()
@@ -954,7 +954,7 @@ mod tests {
                 .get_conn_manager()
                 .sync_configuration(&[], &candidate);
             let listed = instance.get_conn_manager().list_connectors().await;
-            assert_eq!(listed.len(), 3);
+            assert_eq!(listed.len(), 1);
             assert!(listed.iter().any(|connector| connector.url
                 == Some("wss://127.0.0.1:9/vpn".parse::<url::Url>().unwrap().into())));
             instance.clear_resources().await;

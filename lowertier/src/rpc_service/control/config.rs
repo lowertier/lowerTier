@@ -1021,7 +1021,7 @@ impl ControlPlaneService {
         _: BaseController,
         request: CreateInstanceRequest,
     ) -> anyhow::Result<CreateInstanceResponse> {
-        let _guard = self.mutation_guard().await;
+        let _guard = self.mutation_guard().await?;
         let values = request.config.ok_or_else(|| {
             failure(
                 "INVALID_ARGUMENT",
@@ -1093,7 +1093,7 @@ impl ControlPlaneService {
         _: BaseController,
         request: StartInstanceRequest,
     ) -> anyhow::Result<StartInstanceResponse> {
-        let _guard = self.mutation_guard().await;
+        let _guard = self.mutation_guard().await?;
         let id = self.select_instance(request.meta.as_ref())?;
         if self
             .manager
@@ -1180,7 +1180,7 @@ impl ControlPlaneService {
         _: BaseController,
         request: StopInstanceRequest,
     ) -> anyhow::Result<StopInstanceResponse> {
-        let _guard = self.mutation_guard().await;
+        let _guard = self.mutation_guard().await?;
         let id = self.select_instance(request.meta.as_ref())?;
         self.persist_enabled(id, false).await?;
         self.manager.hold_stopped(id);
@@ -1193,7 +1193,7 @@ impl ControlPlaneService {
         _: BaseController,
         request: DeleteInstanceRequest,
     ) -> anyhow::Result<DeleteInstanceResponse> {
-        let _guard = self.mutation_guard().await;
+        let _guard = self.mutation_guard().await?;
         let id = self.select_instance(request.meta.as_ref())?;
         if self
             .manager
@@ -1345,7 +1345,7 @@ impl ControlPlaneService {
         _: BaseController,
         request: GetConfigRequest,
     ) -> anyhow::Result<GetConfigResponse> {
-        let _guard = self.mutation_guard().await;
+        let _guard = self.mutation_guard().await?;
         let id = self.select_instance(request.meta.as_ref())?;
         let active = self.manager.get_instance_config(&id).unwrap();
         let state = self
@@ -1395,7 +1395,7 @@ impl ControlPlaneService {
         _: BaseController,
         request: ValidateConfigRequest,
     ) -> anyhow::Result<ValidateConfigResponse> {
-        let _guard = self.mutation_guard().await;
+        let _guard = self.mutation_guard().await?;
         let id = self.select_instance(request.meta.as_ref())?;
         let active = self.manager.get_instance_config(&id).unwrap();
         self.reject_starting(id)?;
@@ -1448,7 +1448,7 @@ impl ControlPlaneService {
         meta: Option<&RequestMeta>,
         patch: ConfigPatch,
     ) -> anyhow::Result<ApplyResult> {
-        let _guard = self.mutation_guard().await;
+        let _guard = self.mutation_guard().await?;
         let id = self.select_instance(meta)?;
         let active = self.manager.get_instance_config(&id).unwrap();
         self.reject_starting(id)?;

@@ -114,12 +114,16 @@ impl ControlPlaneService {
     /// Acquire the manager lock unless owned dispatch already holds it.
     ///
     /// Returning no guard prevents nested acquisition of the same mutex.
-    async fn mutation_guard(&self) -> Option<tokio::sync::OwnedMutexGuard<()>> {
-        if self.externally_locked {
+    async fn mutation_guard(&self) -> anyhow::Result<Option<tokio::sync::OwnedMutexGuard<()>>> {
+        let guard = if self.externally_locked {
             None
         } else {
             Some(self.manager.remote_mutation_lock().lock_owned().await)
+        };
+        if self.manager.is_shutting_down() {
+            return Err(failure("UNAVAILABLE", "The process is shutting down.", ""));
         }
+        Ok(guard)
     }
 }
 

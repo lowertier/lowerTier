@@ -367,6 +367,19 @@ impl DirectTunnelSender {
         self.state.terminal_error.get().is_some() || self.state.control_tx.is_closed()
     }
 
+    pub(crate) async fn wait_for_failure(&self) -> TunnelError {
+        let mut terminal = self.state.terminal_tx.subscribe();
+        let _ = terminal
+            .wait_for(|_| {
+                matches!(
+                    self.state.terminal_error.get(),
+                    Some(DirectTerminal::Failure(_))
+                )
+            })
+            .await;
+        self.terminal_error()
+    }
+
     pub(crate) async fn close(&self) {
         let _ = self.state.terminal_error.set(DirectTerminal::Shutdown);
         self.state.shutdown.cancel();

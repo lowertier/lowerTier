@@ -757,7 +757,7 @@ impl ControlPlaneService {
                 "level",
             ));
         }
-        let _guard = self.mutation_guard().await;
+        let _guard = self.mutation_guard().await?;
         let mut transaction = self.clone();
         transaction.externally_locked = true;
         let ids = self.manager.list_network_instance_ids();

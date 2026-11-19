@@ -69,8 +69,8 @@ pub trait TunnelFilter: Send + Sync {
         }
     }
 
-    fn before_send_batch(&self, data: PacketBatch) -> Option<PacketBatch> {
-        scalar_before_send_batch(self, data)
+    fn before_send_batch(&self, data: PacketBatch) -> Result<Option<PacketBatch>, SinkError> {
+        Ok(scalar_before_send_batch(self, data))
     }
 
     fn after_received_batch(&self, data: BatchStreamItem) -> Option<BatchStreamItem> {
@@ -99,8 +99,10 @@ where
         let data = self.b.after_received(data)?;
         self.a.after_received(data)
     }
-    fn before_send_batch(&self, data: PacketBatch) -> Option<PacketBatch> {
-        let data = self.a.before_send_batch(data)?;
+    fn before_send_batch(&self, data: PacketBatch) -> Result<Option<PacketBatch>, SinkError> {
+        let Some(data) = self.a.before_send_batch(data)? else {
+            return Ok(None);
+        };
         self.b.before_send_batch(data)
     }
     fn after_received_batch(&self, data: BatchStreamItem) -> Option<BatchStreamItem> {
@@ -170,7 +172,7 @@ where
 
     fn start_send(self: std::pin::Pin<&mut Self>, item: PacketBatch) -> Result<(), Self::Error> {
         let self_mut = self.get_mut();
-        let Some(item) = self_mut.filter.before_send_batch(item) else {
+        let Some(item) = self_mut.filter.before_send_batch(item)? else {
             return Ok(());
         };
         self_mut.sink.start_send_unpin(item)
@@ -369,7 +371,7 @@ impl TunnelFilter for StatsRecorderTunnelFilter {
         }
     }
 
-    fn before_send_batch(&self, data: PacketBatch) -> Option<PacketBatch> {
+    fn before_send_batch(&self, data: PacketBatch) -> Result<Option<PacketBatch>, SinkError> {
         self.throughput
             .record_tx_batch(data.buffer_byte_len() as u64, data.len() as u64);
         let data_packets = data
@@ -379,7 +381,7 @@ impl TunnelFilter for StatsRecorderTunnelFilter {
         if data_packets > 0 {
             self.throughput.record_tx_data_packets(data_packets);
         }
-        Some(data)
+        Ok(Some(data))
     }
 
     fn after_received_batch(&self, data: BatchStreamItem) -> Option<BatchStreamItem> {

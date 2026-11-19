@@ -13,6 +13,7 @@ One binary does everything: `lowertier run` runs a node, and the other commands 
 | `service install -- ARGS` | Register `lowertier run ARGS` with the system service manager. Also `uninstall`, `status`, `start`, `stop`. |
 
 An interrupt, termination signal, or instance stop closes the peer transports before the daemon releases the instance.
+Daemon shutdown finishes active configuration changes before it stops the instances.
 Connection closure has a three-second deadline.
 WSS sends its close frame and TLS shutdown.
 QUIC ends both CONNECT-IP stream directions.

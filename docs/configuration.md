@@ -146,6 +146,8 @@ An empty `transport.listen` makes an outbound-only node.
 Port `0` lets the system pick, which suits a node behind NAT: `quic://0.0.0.0:0`.
 A node that others bootstrap from needs a stable, reachable port.
 `transport.advertise` announces a public URL when a port mapping sits in front of the node.
+For bootstrap on a custom port, add a `[[peer]]` entry for each transport endpoint that you want to use.
+LowTier generates transport alternatives on ports `11010`, `11012`, and `443`.
 
 QUIC does not need port 443. Bind `quic://0.0.0.0:443` only on a network that blocks other UDP;
 it needs root or `CAP_NET_BIND_SERVICE` and collides with a local HTTPS server.
