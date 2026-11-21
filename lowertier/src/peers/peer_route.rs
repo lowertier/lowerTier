@@ -4865,6 +4865,24 @@ impl SyncRouteSession {
         self.dst_saved_foreign_network_versions.shrink_to_fit();
     }
 
+    fn accept_sync_reply(
+        &self,
+        request_session: SessionId,
+        reply_session: SessionId,
+        scanned_through: SystemTime,
+    ) -> bool {
+        let current_session = self.dst_session_id.load(Ordering::Relaxed);
+        if current_session != request_session && current_session != reply_session {
+            return false;
+        }
+        self.update_dst_session_id(reply_session);
+        // A new destination session must scan records omitted from the previous request.
+        if request_session == reply_session {
+            self.update_last_sync_succ_timestamp(scanned_through);
+        }
+        true
+    }
+
     fn update_last_sync_succ_timestamp(&self, next_last_sync_succ_timestamp: SystemTime) {
         let _ = self.last_sync_succ_timestamp.fetch_update(|x| {
             if x.is_none_or(|old| old < next_last_sync_succ_timestamp) {
@@ -7461,6 +7479,7 @@ impl PeerRouteServiceImpl {
         let _session_lock = session.lock.lock();
 
         let my_peer_id = self.my_peer_id;
+        let request_session = session.dst_session_id.load(Ordering::Relaxed);
 
         let next_last_sync_succ_timestamp =
             self.synced_route_info.get_next_last_sync_succ_timestamp();
@@ -7559,13 +7578,19 @@ impl PeerRouteServiceImpl {
                             .store(true, Ordering::Relaxed);
                     }
                 } else {
+                    if !session.accept_sync_reply(
+                        request_session,
+                        resp.session_id,
+                        next_last_sync_succ_timestamp,
+                    ) {
+                        return false;
+                    }
                     session.rpc_tx_count.fetch_add(1, Ordering::Relaxed);
 
                     session
                         .dst_is_initiator
                         .store(resp.is_initiator, Ordering::Relaxed);
 
-                    session.update_dst_session_id(resp.session_id);
 
                     if let Some(peer_infos) = &peer_infos {
                         session.update_dst_saved_peer_info_version(peer_infos, dst_peer_id);
@@ -7579,7 +7604,6 @@ impl PeerRouteServiceImpl {
                         session
                             .update_dst_saved_foreign_network_version(foreign_network, dst_peer_id);
                     }
-                    session.update_last_sync_succ_timestamp(next_last_sync_succ_timestamp);
                 }
             }
         }
@@ -9527,12 +9551,29 @@ mod incarnation_tests {
     use super::*;
 
     #[test]
+    fn new_destination_session_requires_a_full_scan() {
+        let session = SyncRouteSession::new(1, 2);
+        let now = SystemTime::now();
+        assert!(session.accept_sync_reply(0, 5, now));
+        assert_eq!(session.last_sync_succ_timestamp.load(), None);
+        assert!(session.accept_sync_reply(5, 5, now));
+        assert_eq!(session.last_sync_succ_timestamp.load(), Some(now));
+        session.update_dst_session_id(6);
+        assert!(!session.accept_sync_reply(5, 5, now));
+        assert_eq!(session.dst_session_id.load(Ordering::Relaxed), 6);
+        assert!(session.accept_sync_reply(5, 6, now));
+        assert_eq!(session.last_sync_succ_timestamp.load(), None);
+    }
+
+    #[test]
     fn recovered_peer_is_sent_once_per_attempt_until_acknowledged() {
         let ctx = crate::common::global_ctx::tests::get_mock_global_ctx();
         let service = PeerRouteServiceImpl::new(1, ctx);
         let session = SyncRouteSession::new(1, 2);
         assert!(service.update_my_peer_info());
-        service.synced_route_info.update_my_conn_info_locked(1, BTreeSet::new());
+        service
+            .synced_route_info
+            .update_my_conn_info_locked(1, BTreeSet::new());
 
         assert!(service.build_route_info(&session).is_none());
         assert!(service.build_conn_info(&session, 2).is_none());
@@ -9540,6 +9581,23 @@ mod incarnation_tests {
         Arc::make_mut(&mut snapshot.control_hop).insert(1, ForwardingNextHop::default());
         service.forwarding_snapshot.store(Arc::new(snapshot));
 
+        let old_infos = service.build_route_info(&session).unwrap();
+        let old_conns = service.build_conn_peer_list(&session, &mut 0).unwrap();
+        assert_eq!(old_infos.len(), 1);
+        assert_eq!(old_conns.peer_conn_infos.len(), 1);
+        service
+            .synced_route_info
+            .peer_infos
+            .write()
+            .get_mut(&1)
+            .unwrap()
+            .version += 1;
+        service
+            .synced_route_info
+            .update_my_conn_info_locked(1, BTreeSet::from([2]));
+        session.update_dst_saved_peer_info_version(&old_infos, 2);
+        session.update_dst_saved_conn_peer_list_version(&old_conns, 2);
+        session.update_last_sync_succ_timestamp(SystemTime::now());
         for attempt in 0..2 {
             let infos = service.build_route_info(&session).unwrap();
             let conns = service.build_conn_peer_list(&session, &mut 0).unwrap();
