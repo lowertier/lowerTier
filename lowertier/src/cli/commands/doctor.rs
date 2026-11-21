@@ -269,10 +269,29 @@ pub async fn run(args: &Arguments) -> Report {
             Some("Check tracker URLs in discovery.trackers and outbound access.".into()),
         );
     } else if !status.discovery.trackers.is_empty() {
+        let reachable = status
+            .discovery
+            .trackers
+            .iter()
+            .filter(|tracker| tracker.successful_paths > 0)
+            .count();
+        let partial = status
+            .discovery
+            .trackers
+            .iter()
+            .filter(|tracker| tracker.successful_paths > 0 && tracker.failed_paths > 0)
+            .count();
         report.add(
             "discovery",
-            Level::Ok,
-            format!("{} tracker(s) reachable", status.discovery.trackers.len()),
+            if reachable == status.discovery.trackers.len() {
+                Level::Ok
+            } else {
+                Level::Warn
+            },
+            format!(
+                "{reachable}/{} tracker(s) reachable, {partial} with partial connectivity",
+                status.discovery.trackers.len()
+            ),
             None,
         );
     }

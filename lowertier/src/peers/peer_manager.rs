@@ -3236,6 +3236,27 @@ impl PeerManager {
         // for peer rpc packet
         struct PeerRpcPacketProcessor {
             peer_rpc_tspt_sender: RpcIngressSender,
+            ctx: ArcGlobalCtx,
+        }
+
+        impl PeerRpcPacketProcessor {
+            fn deliver(&self, packet: ZCPacket) {
+                if let Err(error) = self.peer_rpc_tspt_sender.try_send(packet) {
+                    let (reason, packet) = match error {
+                        tokio::sync::mpsc::error::TrySendError::Full(p) => ("full", p),
+                        tokio::sync::mpsc::error::TrySendError::Closed(p) => ("closed", p),
+                    };
+                    let labels = LabelSet::new()
+                        .with_label_type(LabelType::SrcPeerId(
+                            packet.logical_authenticated_peer_id().unwrap_or_default(),
+                        ))
+                        .with_label_type(LabelType::Status(reason.to_owned()));
+                    self.ctx
+                        .stats_manager()
+                        .get_counter(MetricName::PeerRpcIngressDrops, labels)
+                        .inc();
+                }
+            }
         }
 
         #[async_trait::async_trait]
@@ -3247,22 +3268,7 @@ impl PeerManager {
             async fn try_process_packet_from_peer(&self, packet: ZCPacket) -> Option<ZCPacket> {
                 let hdr = packet.peer_manager_header().unwrap();
                 if is_peer_rpc_packet_type(hdr.packet_type) {
-                    let packet_type = hdr.packet_type;
-                    let from_peer = hdr.from_peer_id.get();
-                    let packet_bytes = packet.buf_len();
-                    if let Err(error) = self.peer_rpc_tspt_sender.try_send(packet) {
-                        let reason = match error {
-                            tokio::sync::mpsc::error::TrySendError::Full(_) => "full",
-                            tokio::sync::mpsc::error::TrySendError::Closed(_) => "closed",
-                        };
-                        tracing::trace!(
-                            reason,
-                            packet_type,
-                            from_peer,
-                            packet_bytes,
-                            "drop peer RPC packet because ingress is unavailable"
-                        );
-                    }
+                    self.deliver(packet);
                     None
                 } else {
                     Some(packet)
@@ -3278,22 +3284,7 @@ impl PeerManager {
                 for packet in batch {
                     let header = packet.peer_manager_header().unwrap();
                     if is_peer_rpc_packet_type(header.packet_type) {
-                        let packet_type = header.packet_type;
-                        let from_peer = header.from_peer_id.get();
-                        let packet_bytes = packet.buf_len();
-                        if let Err(error) = self.peer_rpc_tspt_sender.try_send(packet) {
-                            let reason = match error {
-                                tokio::sync::mpsc::error::TrySendError::Full(_) => "full",
-                                tokio::sync::mpsc::error::TrySendError::Closed(_) => "closed",
-                            };
-                            tracing::trace!(
-                                reason,
-                                packet_type,
-                                from_peer,
-                                packet_bytes,
-                                "drop peer RPC packet because ingress is unavailable"
-                            );
-                        }
+                        self.deliver(packet);
                     } else {
                         remaining
                             .try_push(packet)
@@ -3304,6 +3295,7 @@ impl PeerManager {
             }
         }
         self.add_packet_process_pipeline(Box::new(PeerRpcPacketProcessor {
+            ctx: self.global_ctx.clone(),
             peer_rpc_tspt_sender: self.peer_rpc_tspt.peer_rpc_tspt_sender.clone(),
         }))
         .await;

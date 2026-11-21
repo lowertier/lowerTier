@@ -193,7 +193,14 @@ impl Client {
                 let logical_authenticated_session_id = zc_packet.logical_authenticated_session_id();
                 let packet = match RpcPacket::decode(zc_packet.payload()) {
                     Err(err) => {
-                        tracing::error!(?err, "Failed to decode packet");
+                        tracing::error!(
+                            ?err,
+                            ?logical_authenticated_peer_id,
+                            ?logical_authenticated_session_id,
+                            bytes = zc_packet.payload().len(),
+                            direction = "response",
+                            "Failed to decode packet"
+                        );
                         continue;
                     }
                     Ok(packet) => packet,

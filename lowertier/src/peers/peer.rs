@@ -26,6 +26,17 @@ use crate::{
 };
 use tokio_util::task::AbortOnDropHandle;
 
+#[cfg(test)]
+#[test]
+fn rpc_requests_and_replies_select_control_connections() {
+    use crate::tunnel::packet_def::PacketType;
+    for kind in [PacketType::RpcReq, PacketType::RpcResp] {
+        let mut packet = ZCPacket::new_with_payload(&[]);
+        packet.fill_peer_manager_hdr(1, 2, kind as u8);
+        assert_eq!(Peer::packet_connection_policy(&packet), NextHopPolicy::ControlHop);
+    }
+}
+
 pub(crate) type ArcPeerConn = Arc<PeerConn>;
 type ConnMap = Arc<DashMap<PeerConnId, ArcPeerConn>>;
 
@@ -334,12 +345,8 @@ impl Peer {
         };
         if header.is_critical_l2_control() {
             NextHopPolicy::LeastCost
-        } else if header.is_speed_first() {
-            NextHopPolicy::MaxGoodput
-        } else if header.is_latency_first() {
-            NextHopPolicy::LeastCost
         } else {
-            NextHopPolicy::LeastHop
+            super::peer_manager::PeerManager::get_next_hop_policy(header)
         }
     }
 

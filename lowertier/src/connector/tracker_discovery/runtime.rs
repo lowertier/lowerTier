@@ -915,6 +915,7 @@ async fn run_path(
             let connections = connections.clone();
             tasks.spawn(async move {
                 let mut observed = false;
+                let mut retry_multiplier = 1;
                 loop {
                     let current = *mapped_tx.borrow();
                     let mapping = if let Some(current) = current.filter(|_| observed) {
@@ -948,7 +949,13 @@ async fn run_path(
                     observed = mapped.is_some();
                     connections.publish_listener(&ctx, udp.local_addr()?, "quic", mapped);
                     let delay = publish_udp_mapping(&mapped_tx, mapped);
-                    tokio::time::sleep(delay).await;
+                    if observed {
+                        retry_multiplier = 1;
+                    }
+                    tokio::time::sleep(delay * retry_multiplier).await;
+                    if !observed {
+                        retry_multiplier = (retry_multiplier * 2).min(12);
+                    }
                 }
                 #[allow(unreachable_code)]
                 Ok::<(), anyhow::Error>(())

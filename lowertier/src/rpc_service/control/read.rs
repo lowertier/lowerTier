@@ -544,23 +544,21 @@ impl ControlPlaneService {
                 active_paths.push(format!("{}://{socket}", source.protocol()));
             }
             for status in statuses {
-                match trackers.entry(status.uri.clone()) {
-                    std::collections::btree_map::Entry::Vacant(entry) => {
-                        entry.insert(TrackerSnapshot {
-                            uri: status.uri,
-                            last_error: status.last_error,
-                            candidate_count: status.candidate_count,
-                        });
-                    }
-                    std::collections::btree_map::Entry::Occupied(mut entry) => {
-                        let entry = entry.get_mut();
-                        entry.candidate_count = entry
-                            .candidate_count
-                            .zip(status.candidate_count)
-                            .map(|(left, right)| left.saturating_add(right));
-                        if !status.last_error.is_empty() {
-                            entry.last_error = status.last_error;
-                        }
+                let entry = trackers
+                    .entry(status.uri.clone())
+                    .or_insert_with(|| TrackerSnapshot {
+                        uri: status.uri,
+                        ..Default::default()
+                    });
+                if let Some(count) = status.candidate_count {
+                    entry.successful_paths += 1;
+                    entry.candidate_count =
+                        Some(entry.candidate_count.unwrap_or(0).saturating_add(count));
+                    entry.last_error.clear();
+                } else if !status.last_error.is_empty() {
+                    entry.failed_paths += 1;
+                    if entry.successful_paths == 0 {
+                        entry.last_error = status.last_error;
                     }
                 }
             }

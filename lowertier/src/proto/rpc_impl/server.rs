@@ -511,7 +511,7 @@ impl Server {
                 }
                 let packet = match common::RpcPacket::decode(packet.payload()) {
                     Err(err) => {
-                        tracing::error!(?err, "Failed to decode packet");
+                        tracing::error!(?err, ?authenticated_peer_id, ?authenticated_session_id, bytes = packet.payload().len(), direction = "request", "Failed to decode packet");
                         continue;
                     }
                     Ok(packet) => packet,

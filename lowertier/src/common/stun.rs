@@ -249,11 +249,10 @@ impl StunClient {
         }
     }
 
-    #[tracing::instrument(skip(self, buf))]
-    async fn wait_stun_response<'a, const N: usize>(
+    #[tracing::instrument(skip(self, tids))]
+    async fn wait_stun_response(
         &self,
-        buf: &'a mut [u8; N],
-        tids: &Vec<u32>,
+        tids: &[stun_codec::TransactionId],
         expected_ip_changed: bool,
         expected_port_changed: bool,
         stun_host: &SocketAddr,
@@ -274,24 +273,22 @@ impl StunClient {
                 continue;
             }
 
-            let udp_buf = stun_packet_raw.data;
-
-            // TODO:: we cannot borrow `buf` directly in udp recv_from, so we copy it here
-            unsafe { std::ptr::copy(udp_buf.as_ptr(), buf.as_ptr() as *mut u8, len) };
-
+            if (!expected_ip_changed && remote_addr.ip() != stun_host.ip())
+                || (!expected_port_changed && remote_addr.port() != stun_host.port())
+                || !tids
+                    .iter()
+                    .any(|tid| tid.as_bytes() == &stun_packet_raw.data[8..20])
+            {
+                continue;
+            }
             let mut decoder = MessageDecoder::<Attribute>::new();
-            let Ok(msg) = decoder
-                .decode_from_bytes(&buf[..len])
-                .with_context(|| format!("decode stun msg {:?}", buf))?
-            else {
+            let Ok(Ok(msg)) = decoder.decode_from_bytes(&stun_packet_raw.data) else {
                 continue;
             };
 
-            tracing::trace!(b = ?&udp_buf[..len], ?tids, ?remote_addr, ?stun_host, "recv stun response, msg: {:#?}", msg);
-
             if msg.class() != MessageClass::SuccessResponse
                 || msg.method() != BINDING
-                || !tids.contains(&tid_to_u32(&msg.transaction_id()))
+                || !tids.contains(&msg.transaction_id())
             {
                 continue;
             }
@@ -328,14 +325,8 @@ impl StunClient {
         // repeat req in case of packet loss
         let mut tids = vec![];
         for _ in 0..self.req_repeat {
-            let tid = rand::random::<u32>();
-            // let tid = 1;
-            let mut buf = [0u8; 28];
-            // memset buf
-            unsafe { std::ptr::write_bytes(buf.as_mut_ptr(), 0, buf.len()) };
-
-            let mut message =
-                Message::<Attribute>::new(MessageClass::Request, BINDING, u32_to_tid(tid));
+            let tid = stun_codec::TransactionId::new(rand::random());
+            let mut message = Message::<Attribute>::new(MessageClass::Request, BINDING, tid);
             message.add_attribute(ChangeRequest::new(change_ip, change_port));
 
             // Encodes the message
@@ -344,16 +335,15 @@ impl StunClient {
                 .encode_into_bytes(message.clone())
                 .with_context(|| "encode stun message")?;
             tids.push(tid);
-            tracing::trace!(?message, ?msg, tid, "send stun request");
+            tracing::trace!(?tid, ?stun_host, "send stun request");
             self.socket.send_to(msg.as_slice(), &stun_host).await?;
         }
 
         let now = Instant::now();
 
         tracing::trace!("waiting stun response");
-        let mut buf = [0; 1620];
         let (msg, recv_addr) = self
-            .wait_stun_response(&mut buf, &tids, change_ip, change_port, &stun_host)
+            .wait_stun_response(&tids, change_ip, change_port, &stun_host)
             .await?;
 
         let changed_socket_addr = Self::extract_changed_addr(&msg);
@@ -1748,6 +1738,38 @@ impl StunInfoCollectorTrait for MockStunInfoCollector {
 mod tests {
 
     use super::*;
+
+    #[tokio::test]
+    async fn shared_socket_selects_the_matching_stun_response() {
+        let socket = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let observer = socket.local_addr().unwrap();
+        let (tx, rx) = broadcast::channel(8);
+        let client = StunClient::new(observer, socket, rx);
+        let tid = stun_codec::TransactionId::new([7; 12]);
+        let response = Message::<Attribute>::new(MessageClass::SuccessResponse, BINDING, tid);
+        let data = MessageEncoder::new().encode_into_bytes(response).unwrap();
+        tx.send(StunPacket {
+            data: vec![0; 32],
+            addr: observer,
+        })
+        .unwrap();
+        tx.send(StunPacket {
+            data: data.clone(),
+            addr: "127.0.0.2:1".parse().unwrap(),
+        })
+        .unwrap();
+        tx.send(StunPacket {
+            data,
+            addr: observer,
+        })
+        .unwrap();
+        let (message, source) = client
+            .wait_stun_response(&[tid], false, false, &observer)
+            .await
+            .unwrap();
+        assert_eq!(message.transaction_id(), tid);
+        assert_eq!(source, observer);
+    }
 
     #[tokio::test]
     async fn tcp_stun_retains_the_reserved_source_port() {

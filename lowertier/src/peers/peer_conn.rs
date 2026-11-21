@@ -1661,7 +1661,14 @@ impl PeerConn {
     }
 
     pub fn is_closed(&self) -> bool {
-        self.close_event_notifier.is_closed() || self.sink.is_closed()
+        self.close_event_notifier.is_closed()
+            || self.sink.is_closed()
+            || self
+                .session_filter
+                .session
+                .load()
+                .as_ref()
+                .is_some_and(|s| !s.is_valid())
     }
 
     async fn recv_next_peer_manager_packet(
@@ -4720,12 +4727,41 @@ impl PeerConn {
         msg.transit_data = true;
     }
 
+    fn is_rpc(packet: &ZCPacket) -> bool {
+        packet.peer_manager_header().is_some_and(|header| {
+            header.packet_type == PacketType::RpcReq as u8
+                || header.packet_type == PacketType::RpcResp as u8
+        })
+    }
+
+    fn record_rpc_send(&self, packets: usize, accepted: bool) {
+        use crate::common::stats_manager::{LabelSet, LabelType, MetricName};
+        let labels = LabelSet::new()
+            .with_label_type(LabelType::DstPeerId(self.get_peer_id()))
+            .with_label_type(LabelType::Protocol(
+                self.tunnel_type().unwrap_or("unknown").to_owned(),
+            ))
+            .with_label_type(LabelType::Status(
+                if accepted { "accepted" } else { "rejected" }.to_owned(),
+            ));
+        self.global_ctx
+            .stats_manager()
+            .get_counter(MetricName::PeerRpcCarrierPackets, labels)
+            .add(packets as u64);
+        tracing::trace!(conn_id = ?self.conn_id, packets, accepted, "RPC carrier admission");
+    }
+
     pub async fn send_msg(&self, mut msg: ZCPacket) -> Result<(), Error> {
         let paced_bytes = paced_packet_bytes(&msg);
         self.pace_outbound_bulk(usize::from(paced_bytes != 0), paced_bytes)
             .await;
         self.prepare_outbound_transit(&mut msg);
-        Ok(self.sink.send(msg).await?)
+        let rpc = Self::is_rpc(&msg);
+        let result = self.sink.send(msg).await;
+        if rpc {
+            self.record_rpc_send(1, result.is_ok());
+        }
+        Ok(result?)
     }
 
     pub(crate) fn supports_receiver_pacing(&self) -> bool {
@@ -4928,10 +4964,16 @@ impl PeerConn {
         };
         let paced_bytes = paced_batch_bytes(&batch);
         self.pace_outbound_bulk(batch.len(), paced_bytes).await;
+        let mut rpc_packets = 0;
         for packet in batch.iter_mut() {
+            rpc_packets += usize::from(Self::is_rpc(packet));
             self.prepare_outbound_transit(packet);
         }
-        Ok(self.sink.send_batch(batch).await?)
+        let result = self.sink.send_batch(batch).await;
+        if rpc_packets != 0 {
+            self.record_rpc_send(rpc_packets, result.is_ok());
+        }
+        Ok(result?)
     }
 
     pub fn get_peer_id(&self) -> PeerId {

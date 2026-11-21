@@ -105,6 +105,8 @@ Native IPv6 listeners advertise their bound ports without waiting for IPv4 STUN.
 IPv4 paths announce their bound port provisionally while STUN collects the mapped port.
 This port can be unreachable behind NAT, but outbound bootstrap to a reachable peer can still succeed.
 Mapping observations trigger a new announcement, with at least five seconds between successful mapping events.
+Each QUIC discovery socket backs off repeated mapping failures up to one minute.
+Tracker summaries count successful and failed paths independently. A successful announcement can return zero candidates.
 
 The client attempts candidates from each permitted source interface.
 Connection state refers to a specific authenticated connection.
