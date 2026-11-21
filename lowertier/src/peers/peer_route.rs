@@ -4649,8 +4649,8 @@ struct SyncRouteSession {
     dst_saved_foreign_network_versions: DashMap<ForeignNetworkRouteInfoKey, VersionAndTouchTime>,
 
     // we don't want to send unreachable peer infos / conn infos to peer, so we keep track of them.
-    unreachable_peers_for_peer_info: parking_lot::Mutex<BTreeMap<PeerId, Version>>,
-    unreachable_peers_for_conn_info: parking_lot::Mutex<BTreeMap<PeerId, Version>>,
+    unreachable_peers_for_peer_info: parking_lot::Mutex<BTreeSet<PeerId>>,
+    unreachable_peers_for_conn_info: parking_lot::Mutex<BTreeSet<PeerId>>,
 
     last_sync_succ_timestamp: AtomicCell<Option<SystemTime>>,
 
@@ -4679,8 +4679,8 @@ impl SyncRouteSession {
             dst_saved_conn_info_version: DashMap::new(),
             dst_saved_foreign_network_versions: DashMap::new(),
 
-            unreachable_peers_for_peer_info: parking_lot::Mutex::new(BTreeMap::new()),
-            unreachable_peers_for_conn_info: parking_lot::Mutex::new(BTreeMap::new()),
+            unreachable_peers_for_peer_info: parking_lot::Mutex::new(BTreeSet::new()),
+            unreachable_peers_for_conn_info: parking_lot::Mutex::new(BTreeSet::new()),
 
             last_sync_succ_timestamp: AtomicCell::new(None),
 
@@ -6911,23 +6911,25 @@ impl PeerRouteServiceImpl {
 
             // do not send unreachable peer info to dst peer.
             if !route_snapshot.control_hop.contains_key(&*peer_id) {
-                unreachable_peers_for_peer_info.insert(*peer_id, peer_info.version);
+                unreachable_peers_for_peer_info.insert(*peer_id);
                 continue;
             }
 
-            route_infos.push(peer_info.clone());
+            // The retry pass owns deferred peers until the destination acknowledges them.
+            if !unreachable_peers_for_peer_info.contains(peer_id) {
+                route_infos.push(peer_info.clone());
+            }
         }
 
-        unreachable_peers_for_peer_info.retain(|peer_id, version| {
-            if session.check_saved_peer_info_update_to_date(*peer_id, *version) {
-                // if saved peer info is up-to-date, forget this peer id.
-                return false;
-            }
+        unreachable_peers_for_peer_info.retain(|peer_id| {
             let Some(peer_info) = peer_infos.get(peer_id) else {
                 // if not found in peer info map, forget this peer id.
                 return false;
             };
 
+            if session.check_saved_peer_info_update_to_date(*peer_id, peer_info.version) {
+                return false;
+            }
             if route_snapshot.control_hop.contains_key(&*peer_id) {
                 route_infos.push(peer_info.clone());
             }
@@ -6980,23 +6982,24 @@ impl PeerRouteServiceImpl {
             }
 
             if !route_snapshot.control_hop.contains_key(&*peer_id) {
-                unreachable_peers_for_conn_info.insert(*peer_id, conn_info.version.get());
+                unreachable_peers_for_conn_info.insert(*peer_id);
                 continue;
             }
 
-            add_to_conn_peer_list(*peer_id, conn_info);
+            if !unreachable_peers_for_conn_info.contains(peer_id) {
+                add_to_conn_peer_list(*peer_id, conn_info);
+            }
         }
 
-        unreachable_peers_for_conn_info.retain(|peer_id, version| {
-            if session.check_saved_conn_version_update_to_date(*peer_id, *version) {
-                // if saved conn info is up-to-date, forget this peer id.
-                return false;
-            }
+        unreachable_peers_for_conn_info.retain(|peer_id| {
             let Some(conn_info) = conn_map.get(peer_id) else {
                 // if not found in peer info map, forget this peer id.
                 return false;
             };
 
+            if session.check_saved_conn_version_update_to_date(*peer_id, conn_info.version.get()) {
+                return false;
+            }
             if route_snapshot.control_hop.contains_key(&*peer_id) {
                 add_to_conn_peer_list(*peer_id, conn_info);
             }
@@ -9522,6 +9525,36 @@ impl Route for PeerRoute {
 #[cfg(test)]
 mod incarnation_tests {
     use super::*;
+
+    #[test]
+    fn recovered_peer_is_sent_once_per_attempt_until_acknowledged() {
+        let ctx = crate::common::global_ctx::tests::get_mock_global_ctx();
+        let service = PeerRouteServiceImpl::new(1, ctx);
+        let session = SyncRouteSession::new(1, 2);
+        assert!(service.update_my_peer_info());
+        service.synced_route_info.update_my_conn_info_locked(1, BTreeSet::new());
+
+        assert!(service.build_route_info(&session).is_none());
+        assert!(service.build_conn_info(&session, 2).is_none());
+        let mut snapshot = (*service.forwarding_snapshot()).clone();
+        Arc::make_mut(&mut snapshot.control_hop).insert(1, ForwardingNextHop::default());
+        service.forwarding_snapshot.store(Arc::new(snapshot));
+
+        for attempt in 0..2 {
+            let infos = service.build_route_info(&session).unwrap();
+            let conns = service.build_conn_peer_list(&session, &mut 0).unwrap();
+            assert_eq!(infos.len(), 1);
+            assert_eq!(infos[0].peer_id, 1);
+            assert_eq!(conns.peer_conn_infos.len(), 1);
+            assert_eq!(conns.peer_conn_infos[0].peer_id.unwrap().peer_id, 1);
+            if attempt == 1 {
+                session.update_dst_saved_peer_info_version(&infos, 2);
+                session.update_dst_saved_conn_peer_list_version(&conns, 2);
+            }
+        }
+        assert!(service.build_route_info(&session).is_none());
+        assert!(service.build_conn_info(&session, 2).is_none());
+    }
 
     fn candidate<'a>(
         peer_id: PeerId,
