@@ -5,7 +5,6 @@ export const ROUTING_PATHS = new Set([
   "path", "group", "relay.policy", "relay.use_relays", "relay.transit",
   "relay.probe_budget_bps", "routes.serve_exit",
 ]);
-export const FLEET_GUI_CIDRS = ["10.126.126.0/24", "192.168.51.0/24", "192.168.40.0/24"];
 
 export type Changes = Record<string, unknown>;
 export type SecretSource = "value" | "file" | "automatic";
@@ -70,7 +69,7 @@ export function guiRules(allow?: string[], open: string[] = []): GuiRule[] {
   return rules;
 }
 
-export function guiChanges(rules: GuiRule[], subnet?: string, fleet = false): Changes {
+export function guiChanges(rules: GuiRule[], subnet?: string): Changes {
   const normalized = new Map<string, boolean>();
   let defaultOverlay = false;
   for (const rule of rules) {
@@ -83,14 +82,13 @@ export function guiChanges(rules: GuiRule[], subnet?: string, fleet = false): Ch
     if (normalized.has(cidr)) throw new Error(`Duplicate source CIDR: ${cidr}.`);
     normalized.set(cidr, rule.requireKey);
   }
-  if (fleet) for (const cidr of FLEET_GUI_CIDRS) normalized.set(cidr, false);
   const keyed = [...normalized].some(([, requireKey]) => requireKey);
-  if (defaultOverlay && (keyed || fleet)) {
+  if (defaultOverlay && keyed) {
     if (!subnet) throw new Error("Wait for the overlay address before adding source rules that require a key.");
     if (!normalized.has(subnet)) normalized.set(subnet, true);
   }
   return {
-    "gui.allow": defaultOverlay && !keyed && !fleet ? null : [...normalized.keys()],
+    "gui.allow": defaultOverlay && !keyed ? null : [...normalized.keys()],
     "gui.open": [...normalized].filter(([, requireKey]) => !requireKey).map(([cidr]) => cidr),
   };
 }

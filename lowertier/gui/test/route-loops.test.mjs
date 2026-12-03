@@ -98,24 +98,24 @@ test("selectViaPeerId blocks self-via, direct peers, and same-incarnation loops"
 test("disambiguatePeerNames qualifies dual-instance same-hostname peers without affecting aliases", () => {
   const names = disambiguatePeerNames(
     [
-      { id: 1960438006, alias: "", hostname: "boyus-Mac-Studio.local", address: "10.126.126.202/24" },
-      { id: 3379560202, alias: "", hostname: "861jp", address: "10.126.126.81/24" },
-      { id: 4008033949, alias: "custom-yutoms", hostname: "861jp", address: "10.126.126.70/24" },
+      { id: 101, alias: "", hostname: "peer-1.example", address: "192.0.2.11" },
+      { id: 102, alias: "", hostname: "peer-2.example", address: "192.0.2.12" },
+      { id: 103, alias: "custom-peer-1", hostname: "peer-2.example", address: "192.0.2.13" },
     ],
-    "boyus-Mac-Studio.local",
+    "peer-1.example",
   );
-  assert.equal(names.get(1960438006), "boyus-Mac-Studio.local (10.126.126.202)");
-  assert.equal(names.get(3379560202), "861jp");
-  assert.equal(names.get(4008033949), "custom-yutoms");
+  assert.equal(names.get(101), "peer-1.example (192.0.2.11)");
+  assert.equal(names.get(102), "peer-2.example");
+  assert.equal(names.get(103), "custom-peer-1");
 
   // Remote view where two distinct instances share the same hostname.
   const remoteNames = disambiguatePeerNames(
     [
-      { id: 3883748651, alias: "", hostname: "boyus-Mac-Studio.local", address: "10.126.126.2/24" },
-      { id: 1960438006, alias: "", hostname: "boyus-Mac-Studio.local", address: "10.126.126.202/24" },
+      { id: 104, alias: "", hostname: "peer-1.example", address: "192.0.2.14" },
+      { id: 101, alias: "", hostname: "peer-1.example", address: "192.0.2.11" },
     ],
     "jpaws",
   );
-  assert.equal(remoteNames.get(3883748651), "boyus-Mac-Studio.local (10.126.126.2)");
-  assert.equal(remoteNames.get(1960438006), "boyus-Mac-Studio.local (10.126.126.202)");
+  assert.equal(remoteNames.get(104), "peer-1.example (192.0.2.14)");
+  assert.equal(remoteNames.get(101), "peer-1.example (192.0.2.11)");
 });

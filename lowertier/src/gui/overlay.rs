@@ -538,11 +538,11 @@ mod tests {
         assert!(!allowed(&net, own, peer("10.88.0.10")));
         assert!(!allowed(&net, own, peer("192.168.1.5")));
         let mut open = settings(&[]);
-        open.open = vec!["192.168.51.0/24".parse().unwrap()];
+        open.open = vec!["198.51.100.0/24".parse().unwrap()];
         assert!(allowed(&open, own, peer("10.77.0.2")));
-        assert!(allowed(&open, own, peer("192.168.51.9")));
+        assert!(allowed(&open, own, peer("198.51.100.9")));
         assert!(!allowed(&open, own, peer("10.77.0.1")));
-        assert!(keyless(&open, peer("192.168.51.9")));
+        assert!(keyless(&open, peer("198.51.100.9")));
         assert!(!keyless(&open, peer("10.77.0.2")));
         let mut default = settings(&[]);
         default.default_allow = true;

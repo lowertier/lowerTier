@@ -86,8 +86,7 @@ go.sum
 /ref/
 
 # Local files
-/docs/lt-fleet.json
-/docs/lt-fleet.md
+/docs/lt-*
 /docs/performance/
 /docs/remote-control.md
 /docs/design/dead-options-cleanup.md

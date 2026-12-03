@@ -5,7 +5,7 @@ import { Segmented, Switch } from "../components/controls";
 import { apply, busy, config, configured, loadSchema, lookup, readDefaultBootstrapPeers, restartPending, say, schema, writeDefaultBootstrapPeers, type OptionSpec } from "../config";
 import { words } from "../format";
 import { selection, snapshot } from "../store";
-import { credentialChanges, FLEET_GUI_CIDRS, guiChanges, guiRules, overlaySubnet, REDACTED, ROUTING_PATHS, secretChanges, secretSource, type Changes, type GuiRule, type SecretSource } from "../settingsModel";
+import { credentialChanges, guiChanges, guiRules, overlaySubnet, REDACTED, ROUTING_PATHS, secretChanges, secretSource, type Changes, type GuiRule, type SecretSource } from "../settingsModel";
 
 const ORDER = ["node", "network", "identity", "address", "tun", "transport", "peer", "nat", "underlay", "discovery", "relay", "routes", "export", "proxy", "forward", "dns", "acl", "camouflage", "limits", "l2", "log", "control", "gui"];
 export const PAGES = ["general", "keys", "access", "connectivity", "advanced"] as const;
@@ -128,7 +128,6 @@ export default function Settings(props: { page: Page; onPage: (page: Page) => vo
   const [access, setAccess] = createSignal<GuiRule[] | null>(null);
   const draft = (path: string) => path in pending ? pending[path] : configured(path);
   const credentialMode = () => draft("network.credential") != null;
-  const fleet = () => draft("network.name") === "lt-";
   const subnet = () => overlaySubnet(draft("address.ipv4") || snapshot()?.node?.node?.ipv4_addr);
   const accessRules = () => access() ?? guiRules(configured("gui.allow"), configured("gui.open"));
   const changed = () => Object.keys(pending).length + (access() ? 1 : 0);
@@ -191,7 +190,7 @@ export default function Settings(props: { page: Page; onPage: (page: Page) => vo
         if (source !== "automatic" && selected in changes && changes[selected] == null) throw new Error(`Enter ${source === "file" ? "a file path" : "a value"} for ${path}.`);
       }
       if (credentialMode() && "network.credential" in changes && changes["network.credential"] == null) throw new Error("Enter a signed credential.");
-      if (access()) Object.assign(changes, guiChanges(access()!, subnet(), fleet()));
+      if (access()) Object.assign(changes, guiChanges(access()!, subnet()));
       if (await apply(changes)) discard();
     } catch (caught) {
       say(caught instanceof Error ? caught.message : String(caught), true);
@@ -287,7 +286,6 @@ export default function Settings(props: { page: Page; onPage: (page: Page) => vo
   };
 
   const Access = () => {
-    const locked = (rule: GuiRule) => fleet() && FLEET_GUI_CIDRS.includes(rule.cidr);
     const change = (index: number, value: Partial<GuiRule>) => setAccess(accessRules().map((rule, at) => at === index ? { ...rule, ...value } : { ...rule }));
     return <div class="row" classList={{ edited: access() != null }}>
       <div class="label"><b>Source networks</b><p>Each source network may require an access key. Any matching rule without a key takes priority.</p><code>gui.allow · gui.open</code></div>
@@ -296,17 +294,16 @@ export default function Settings(props: { page: Page; onPage: (page: Page) => vo
           <div class="access-rule access-heading"><span>Source CIDR</span><span>Require key</span><span /></div>
           <Index each={accessRules()}>{(rule, index) => <div class="access-rule">
             <Show when={!rule().overlayDefault} fallback={<span>Overlay subnet {subnet() ? `(${subnet()})` : "(automatic)"}</span>}>
-              <input type="text" aria-label={`Source CIDR ${index + 1}`} value={rule().cidr} readOnly={locked(rule())} placeholder="192.0.2.0/24" onInput={(event) => change(index, { cidr: event.currentTarget.value })} />
+              <input type="text" aria-label={`Source CIDR ${index + 1}`} value={rule().cidr} placeholder="192.0.2.0/24" onInput={(event) => change(index, { cidr: event.currentTarget.value })} />
             </Show>
-            <Switch label={`Require key for source ${index + 1}`} checked={rule().requireKey} disabled={locked(rule())} onChange={(requireKey) => change(index, { requireKey })} />
-            <button type="button" class="link" disabled={locked(rule())} aria-label={`Remove source ${index + 1}`} onClick={() => setAccess(accessRules().filter((_, at) => at !== index).map((rule) => ({ ...rule })))}>Remove</button>
+            <Switch label={`Require key for source ${index + 1}`} checked={rule().requireKey} onChange={(requireKey) => change(index, { requireKey })} />
+            <button type="button" class="link" aria-label={`Remove source ${index + 1}`} onClick={() => setAccess(accessRules().filter((_, at) => at !== index).map((rule) => ({ ...rule })))}>Remove</button>
           </div>}</Index>
         </div>
         <div class="row-meta"><button type="button" class="link" onClick={() => setAccess([...accessRules().map((rule) => ({ ...rule })), { cidr: "", requireKey: true }])}>Add source</button>
-          <button type="button" class="link" onClick={() => setAccess(guiRules(undefined, fleet() ? FLEET_GUI_CIDRS : []))}>Use default overlay access</button>
+          <button type="button" class="link" onClick={() => setAccess(guiRules(undefined))}>Use default overlay access</button>
           <Show when={access()}><button type="button" class="link" onClick={() => setAccess(null)}>Undo</button></Show><Applies paths={["gui.allow", "gui.open"]} />
         </div>
-        <Show when={fleet()}><p class="hint">The three fleet source networks keep access without a key.</p></Show>
       </div>
     </div>;
   };
