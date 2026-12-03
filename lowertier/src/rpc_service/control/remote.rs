@@ -4,6 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+use crate::common::pq_crypto::{NoiseHandshake, noise_builder};
 use anyhow::{Context, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -34,7 +35,7 @@ const MAX_SESSIONS: usize = 64;
 const MAX_BODY: usize = 512 * 1024;
 const FRAME_BYTES: usize = 48 * 1024;
 const SESSION_IDLE: Duration = Duration::from_secs(120);
-const PROLOGUE: &[u8] = b"lowertier end-to-end control v1";
+const PROLOGUE: &[u8] = b"lowertier end-to-end control v2";
 
 #[derive(Default)]
 pub(crate) struct Hub {
@@ -90,15 +91,15 @@ fn handshake(
     initiator: bool,
 ) -> anyhow::Result<HandshakeState> {
     let mode = if secret {
-        "Noise_XXpsk3_25519_ChaChaPoly_SHA256"
+        NoiseHandshake::RemoteSecret
     } else {
-        "Noise_XX_25519_ChaChaPoly_SHA256"
+        NoiseHandshake::Peer
     };
     let secure = config
         .get_secure_mode()
         .context("The node has no identity")?;
     let key = secure.private_key()?;
-    let builder = snow::Builder::new(mode.parse()?)
+    let builder = noise_builder(mode)?
         .local_private_key(key.as_bytes())?
         .prologue(PROLOGUE)?;
     Ok(if initiator {

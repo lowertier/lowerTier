@@ -120,20 +120,18 @@ mod tests {
         let (suites, types, alpn) = client_hello_shape(&capture(&[b"h2", b"http/1.1"]).await);
         assert_eq!(
             suites,
-            vec![
-                0x1301, 0x1302, 0x1303, 0xc02b, 0xc02f, 0xc02c, 0xc030, 0xcca9, 0xcca8, 0x00ff
-            ],
+            vec![0x1301, 0x1302, 0x1303, 0x00ff],
             "{suites:04x?}"
         );
         assert_eq!(alpn, vec![b"h2".to_vec(), b"http/1.1".to_vec()]);
         let mut sorted = types.clone();
         sorted.sort_unstable();
         // server_name, status_request, supported_groups, ec_point_formats, signature_algorithms,
-        // ALPN, extended_master_secret, session_ticket, supported_versions,
+        // ALPN, extended_master_secret, supported_versions,
         // psk_key_exchange_modes, key_share
         assert_eq!(
             sorted,
-            vec![0, 5, 10, 11, 13, 16, 23, 35, 43, 45, 51],
+            vec![0, 5, 10, 11, 13, 16, 23, 43, 45, 51],
             "extension order as sent: {types:?}"
         );
     }
@@ -143,7 +141,7 @@ mod tests {
         let (certs, key) = crate::tunnel::stealth_tls::shared_ephemeral_identity();
         let provider = crate::tunnel::stealth_tls::stealth_crypto_provider();
         let mut config = rustls::ServerConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+            .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()
             .with_no_client_auth()
             .with_single_cert(certs, key)

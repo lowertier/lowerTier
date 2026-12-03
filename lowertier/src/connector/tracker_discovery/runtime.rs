@@ -2346,9 +2346,9 @@ mod tests {
             .unwrap()
             .unwrap();
         let tls = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            crate::common::pq_crypto::tls_provider(),
         ))
-        .with_safe_default_protocol_versions()
+        .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
         .with_no_client_auth()
         .with_single_cert(certificates, key)

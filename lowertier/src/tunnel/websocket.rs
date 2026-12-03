@@ -36,7 +36,8 @@ type PendingAccept = BoxFuture<'static, (IpAddr, Result<AcceptedWebSocket, Tunne
 // Match the bounded lane receive budget, including control packets.
 const MAX_WS_MESSAGE_BYTES: usize = super::tcp_lanes::MAX_PENDING_BYTES;
 const WSS_TRANSPORT_BINDING_LABEL: &[u8] = b"EXPORTER-LowTier-Wss-PeerConn-v1";
-const WSS_TRANSPORT_BINDING_CONTEXT: &[u8] = b"Noise_XX_25519_ChaChaPoly_SHA256|peerconn-v3|wss";
+const WSS_TRANSPORT_BINDING_CONTEXT: &[u8] =
+    b"Noise_XXhfs_25519+MLKEM768_ChaChaPoly_SHA256|peerconn-v4|wss";
 const WS_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/152.0.0.0 Safari/537.36";
 
 fn ensure_wss(addr: &url::Url) -> Result<(), TunnelError> {
@@ -99,7 +100,7 @@ fn wss_server_config(
     let provider = super::stealth_tls::stealth_crypto_provider();
     let resolver = super::stealth_tls::server_cert_resolver(flags)?;
     let mut config = rustls::ServerConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+        .with_protocol_versions(&[&rustls::version::TLS13])
         .context("configure WSS TLS versions")?
         .with_no_client_auth()
         .with_cert_resolver(resolver);

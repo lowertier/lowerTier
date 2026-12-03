@@ -23,6 +23,7 @@ pub mod join_code;
 pub mod log;
 pub mod netns;
 pub mod network;
+pub(crate) mod pq_crypto;
 pub mod runtime_registry;
 pub mod stats_manager;
 pub mod stun;

@@ -111,6 +111,7 @@ pub(super) async fn dispatch(
                 channel_buffer_size: 4,
                 event_buffer_size: 16,
                 auth_rejection_time: Duration::from_secs(1),
+                preferred: crate::common::pq_crypto::ssh_preferred(),
                 ..Default::default()
             });
             let (stream, server_stream) = tokio::io::duplex(128 * 1024);

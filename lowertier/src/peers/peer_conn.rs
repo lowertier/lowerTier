@@ -28,7 +28,8 @@ use tokio::{
 
 use tracing::Instrument;
 
-use snow::{HandshakeState, TransportState, params::NoiseParams};
+use crate::common::pq_crypto::{HANDSHAKE_BUFFER_BYTES, NoiseHandshake, noise_builder};
+use snow::{HandshakeState, TransportState};
 
 use super::{
     PacketRecvChan,
@@ -113,7 +114,7 @@ const STATUS_DIGEST_DOMAIN: &[u8] = b"lowertier credential status digest v1\0";
 const NOISE_PROLOGUE_DOMAIN: &[u8] = b"lowertier peerconn noise prologue v1\0";
 const MAX_PENDING_HANDSHAKE_PACKETS: usize = MAX_PACKET_BATCH_SIZE;
 const MAX_PENDING_HANDSHAKE_BYTES: usize =
-    MAX_PENDING_HANDSHAKE_PACKETS * (4096 + PEER_MANAGER_HEADER_SIZE);
+    MAX_PENDING_HANDSHAKE_PACKETS * (HANDSHAKE_BUFFER_BYTES + PEER_MANAGER_HEADER_SIZE);
 pub(crate) const SPEED_ROUTING_FEATURE: &str = "speed-routing-v2";
 
 fn handshake_features(receive_capabilities: u64) -> Vec<String> {
@@ -1819,7 +1820,7 @@ impl PeerConn {
             payload_len = payload.len(),
             "send Noise handshake message"
         );
-        let mut msg = vec![0u8; 4096];
+        let mut msg = vec![0u8; HANDSHAKE_BUFFER_BYTES];
         let msg_len = hs
             .write_message(&payload, &mut msg)
             .map_err(|e| Error::WaitRespError(format!("noise write msg1 failed: {e:?}")))?;
@@ -1976,16 +1977,12 @@ impl PeerConn {
     async fn do_noise_handshake_as_client(&self) -> Result<NoiseHandshakeResult, Error> {
         let prologue = self.noise_prologue()?;
 
-        let params: NoiseParams = "Noise_XX_25519_ChaChaPoly_SHA256"
-            .parse()
-            .map_err(|e| Error::WaitRespError(format!("parse noise params failed: {e:?}")))?;
-
         let pinned_remote_pubkey = self
             .get_pinned_remote_static_pubkey_b64()
             .map(|v| Self::decode_b64_32(&v))
             .transpose()?;
 
-        let builder = snow::Builder::new(params);
+        let builder = noise_builder(NoiseHandshake::Peer)?;
         let (local_private_key, local_static_pubkey) = self.get_keypair()?;
 
         let network = self.global_ctx.get_network_identity();
@@ -2979,7 +2976,7 @@ impl PeerConn {
 
         let msg = match hs {
             Some(hs) => {
-                let mut out = vec![0u8; 4096];
+                let mut out = vec![0u8; HANDSHAKE_BUFFER_BYTES];
                 let out_len = hs
                     .read_message(pkt.payload(), &mut out)
                     .map_err(|e| Error::WaitRespError(format!("noise read msg failed: {e:?}")))?;
@@ -3032,10 +3029,7 @@ impl PeerConn {
     {
         let prologue = self.noise_prologue()?;
 
-        let params: NoiseParams = "Noise_XX_25519_ChaChaPoly_SHA256"
-            .parse()
-            .map_err(|e| Error::WaitRespError(format!("parse noise params failed: {e:?}")))?;
-        let builder = snow::Builder::new(params);
+        let builder = noise_builder(NoiseHandshake::Peer)?;
 
         let (local_static_private_key, local_static_pubkey) = self.get_keypair()?;
 
@@ -4171,9 +4165,13 @@ impl PeerConn {
     }
 
     pub(crate) fn tcp_proxy(&self) -> Option<Arc<crate::tunnel::stream_proxy::ProxyEndpoint>> {
-        if !self.is_closed() && self.info.as_ref()?.features
-            .iter()
-            .any(|feature| feature == crate::tunnel::stream_proxy::FEATURE)
+        if !self.is_closed()
+            && self
+                .info
+                .as_ref()?
+                .features
+                .iter()
+                .any(|feature| feature == crate::tunnel::stream_proxy::FEATURE)
         {
             self.tcp_proxy.clone()
         } else {
@@ -4186,17 +4184,28 @@ impl PeerConn {
         &self,
     ) -> std::io::Result<Option<Arc<crate::tunnel::stream_proxy::ProxyEndpoint>>> {
         let proxy = self.tcp_proxy();
-        if proxy.is_some() && self.info.as_ref().is_some_and(|info|
-            !info.features.iter().any(|feature|
-                feature == crate::tunnel::stream_proxy::DESTINATION_FEATURE))
+        if proxy.is_some()
+            && self.info.as_ref().is_some_and(|info| {
+                !info
+                    .features
+                    .iter()
+                    .any(|feature| feature == crate::tunnel::stream_proxy::DESTINATION_FEATURE)
+            })
         {
             return Ok(None);
         }
-        if proxy.is_none() && !self.is_closed() && self.info.is_some()
-            && self.tcp_proxy.as_ref().is_some_and(|proxy| proxy.requires_capability())
+        if proxy.is_none()
+            && !self.is_closed()
+            && self.info.is_some()
+            && self
+                .tcp_proxy
+                .as_ref()
+                .is_some_and(|proxy| proxy.requires_capability())
         {
-            Err(std::io::Error::new(std::io::ErrorKind::Unsupported,
-                "peer does not advertise native TCP proxy streams"))
+            Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "peer does not advertise native TCP proxy streams",
+            ))
         } else {
             Ok(proxy)
         }
@@ -5572,9 +5581,21 @@ pub mod tests {
         let destination = crate::tunnel::stream_proxy::DESTINATION_FEATURE;
         let base = crate::tunnel::stream_proxy::RECEIVE_CAPABILITY;
         let local = crate::tunnel::stream_proxy::LOCAL_DESTINATION_CAPABILITY;
-        assert!(!handshake_features(base).iter().any(|value| value == destination));
-        assert!(handshake_features(base | local).iter().any(|value| value == destination));
-        assert!(!handshake_features(local).iter().any(|value| value == destination));
+        assert!(
+            !handshake_features(base)
+                .iter()
+                .any(|value| value == destination)
+        );
+        assert!(
+            handshake_features(base | local)
+                .iter()
+                .any(|value| value == destination)
+        );
+        assert!(
+            !handshake_features(local)
+                .iter()
+                .any(|value| value == destination)
+        );
     }
 
     #[test]

@@ -6,12 +6,13 @@ use std::{
     },
 };
 
+use crate::common::pq_crypto::{HANDSHAKE_BUFFER_BYTES, NoiseHandshake, noise_builder};
 use dashmap::DashMap;
 use futures::{StreamExt, stream::FuturesUnordered};
 use prost::Message;
 use quanta::Instant;
 use smallvec::SmallVec;
-use snow::{TransportState, params::NoiseParams};
+use snow::TransportState;
 use tokio::sync::{Mutex, Notify, OwnedMutexGuard, oneshot};
 use tokio::time::{Duration, timeout};
 
@@ -42,7 +43,7 @@ use crate::{
     },
 };
 
-const RELAY_NOISE_VERSION: u32 = 2;
+const RELAY_NOISE_VERSION: u32 = 3;
 const RELAY_NOISE_PROLOGUE: &[u8] = b"lowertier-relay-noise";
 
 fn validate_relay_protocol_version(version: u32) -> Result<(), Error> {
@@ -3249,11 +3250,7 @@ impl RelayPeerMap {
         let remote_static = self
             .find_remote_static_pubkey(dst_peer_id)
             .ok_or_else(|| Error::RouteError(Some("remote static pubkey not found".to_string())))?;
-        let params: NoiseParams = "Noise_IK_25519_ChaChaPoly_SHA256"
-            .parse()
-            .map_err(|e| Error::RouteError(Some(format!("parse noise params failed: {e:?}"))))?;
-
-        let builder = snow::Builder::new(params);
+        let builder = noise_builder(NoiseHandshake::Relay)?;
         let mut hs = builder
             .prologue(RELAY_NOISE_PROLOGUE)
             .map_err(|e| Error::RouteError(Some(format!("set prologue failed: {e:?}"))))?
@@ -3314,7 +3311,7 @@ impl RelayPeerMap {
             acknowledged_transition_id: acknowledged_transition_id.clone(),
         };
         let payload = msg1_pb.encode_to_vec();
-        let mut out = vec![0u8; 4096];
+        let mut out = vec![0u8; HANDSHAKE_BUFFER_BYTES];
         let out_len = hs
             .write_message(&payload, &mut out)
             .map_err(|e| Error::RouteError(Some(format!("noise write msg1 failed: {e:?}"))))?;
@@ -3691,7 +3688,7 @@ impl RelayPeerMap {
             .payload()
             .get(RELAY_HANDSHAKE_ID_SIZE..)
             .ok_or_else(|| Error::RouteError(Some("handshake id is missing".to_string())))?;
-        let mut out = vec![0u8; 4096];
+        let mut out = vec![0u8; HANDSHAKE_BUFFER_BYTES];
         let out_len = hs.read_message(noise_payload, &mut out).map_err(|error| {
             Error::RouteError(Some(format!(
                 "noise read {expected_type:?} from {} to {} failed with encrypted={} and payload_len={}: {error:?}",
@@ -4304,10 +4301,7 @@ impl RelayPeerMap {
         // If we are also waiting for a RelayHandshakeAck from this peer,
         // use deterministic rule: the peer with smaller peer_id becomes initiator.
         let (local_private_key, _local_public_key) = self.get_local_keypair()?;
-        let params: NoiseParams = "Noise_IK_25519_ChaChaPoly_SHA256"
-            .parse()
-            .map_err(|e| Error::RouteError(Some(format!("parse noise params failed: {e:?}"))))?;
-        let builder = snow::Builder::new(params);
+        let builder = noise_builder(NoiseHandshake::Relay)?;
         let mut hs = builder
             .prologue(RELAY_NOISE_PROLOGUE)
             .map_err(|e| Error::RouteError(Some(format!("set prologue failed: {e:?}"))))?
@@ -4541,7 +4535,7 @@ impl RelayPeerMap {
                     recovery_reset: true,
                 };
                 let payload = msg2_pb.encode_to_vec();
-                let mut out = vec![0_u8; 4096];
+                let mut out = vec![0_u8; HANDSHAKE_BUFFER_BYTES];
                 let out_len = hs.write_message(&payload, &mut out).map_err(|error| {
                     Error::RouteError(Some(format!(
                         "noise write relay reset msg2 failed: {error:?}"
@@ -4704,7 +4698,7 @@ impl RelayPeerMap {
             recovery_reset: false,
         };
         let payload = msg2_pb.encode_to_vec();
-        let mut out = vec![0u8; 4096];
+        let mut out = vec![0u8; HANDSHAKE_BUFFER_BYTES];
         let out_len = match hs.write_message(&payload, &mut out) {
             Ok(out_len) => out_len,
             Err(error) => {

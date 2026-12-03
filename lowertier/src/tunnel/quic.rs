@@ -112,7 +112,8 @@ const QUIC_RELIABLE_INITIAL_BUFFER_SIZE: usize = 4500;
 const QUIC_RELIABLE_MAX_PACKET_SIZE: usize = 64 * 1024;
 const QUIC_SOCKET_BUFFER_BYTES: usize = 7 * 1024 * 1024;
 const QUIC_TRANSPORT_BINDING_LABEL: &[u8] = b"EXPORTER-LowTier-PeerConn-v1";
-const QUIC_TRANSPORT_BINDING_CONTEXT: &[u8] = b"Noise_XX_25519_ChaChaPoly_SHA256|peerconn-v3";
+const QUIC_TRANSPORT_BINDING_CONTEXT: &[u8] =
+    b"Noise_XXhfs_25519+MLKEM768_ChaChaPoly_SHA256|peerconn-v4";
 
 struct QuicSourcePermit {
     ip: IpAddr,

@@ -272,9 +272,9 @@ pub(super) async fn http_announce_rotating(
         roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
         ensure!(!roots.is_empty(), "no system roots for HTTPS tracker");
         let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            crate::common::pq_crypto::tls_provider(),
         ))
-        .with_safe_default_protocol_versions()?
+        .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_root_certificates(roots)
         .with_no_client_auth();
         let name = rustls::pki_types::ServerName::try_from(host.to_owned())?;

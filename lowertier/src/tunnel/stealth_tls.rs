@@ -222,20 +222,14 @@ pub fn skip_server_verification(flags: &Flags) -> bool {
 }
 
 /// rustls defaults to AES-256-GCM first. Chrome and Safari offer AES-128-GCM,
-/// then AES-256-GCM, then ChaCha20. Same for the TLS 1.2 ECDHE suites.
+/// then AES-256-GCM, then ChaCha20. LT permits only TLS 1.3 with hybrid key exchange.
 pub(crate) fn browser_like_provider() -> rustls::crypto::CryptoProvider {
-    use rustls::crypto::ring::cipher_suite;
-    let mut provider = rustls::crypto::ring::default_provider();
+    use rustls::crypto::aws_lc_rs::cipher_suite;
+    let mut provider = crate::common::pq_crypto::tls_provider();
     provider.cipher_suites = vec![
         cipher_suite::TLS13_AES_128_GCM_SHA256,
         cipher_suite::TLS13_AES_256_GCM_SHA384,
         cipher_suite::TLS13_CHACHA20_POLY1305_SHA256,
-        cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_128_GCM_SHA256,
-        cipher_suite::TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256,
-        cipher_suite::TLS_ECDHE_ECDSA_WITH_AES_256_GCM_SHA384,
-        cipher_suite::TLS_ECDHE_RSA_WITH_AES_256_GCM_SHA384,
-        cipher_suite::TLS_ECDHE_ECDSA_WITH_CHACHA20_POLY1305_SHA256,
-        cipher_suite::TLS_ECDHE_RSA_WITH_CHACHA20_POLY1305_SHA256,
     ];
     provider
 }
@@ -287,7 +281,7 @@ pub(crate) fn rustls_client_config_for(
 ) -> Result<rustls::ClientConfig, TunnelError> {
     let provider = stealth_crypto_provider();
     let builder = rustls::ClientConfig::builder_with_provider(provider)
-        .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
+        .with_protocol_versions(&[&rustls::version::TLS13])
         .context("configure stealth TLS client")?;
     let mut config = if verify_certificate {
         builder

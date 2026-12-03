@@ -54,7 +54,8 @@ const HTTP11_ALPN: &[u8] = b"http/1.1";
 const TCP_ROUTING_RECORD_LEN: usize = 5 + QUIC_ROUTING_CID_BYTES;
 const CONNECT_IP_PATH: &str = "/.well-known/masque/ip/%2A/%2A/";
 const HTTP2_TRANSPORT_BINDING_LABEL: &[u8] = b"EXPORTER-LowTier-Http2-PeerConn-v1";
-const HTTP2_TRANSPORT_BINDING_CONTEXT: &[u8] = b"Noise_XX_25519_ChaChaPoly_SHA256|peerconn-v3|h2";
+const HTTP2_TRANSPORT_BINDING_CONTEXT: &[u8] =
+    b"Noise_XXhfs_25519+MLKEM768_ChaChaPoly_SHA256|peerconn-v4|h2";
 // 8 ms * 650 Mbit is 0.65 MiB. Unique from_owner slabs in a 16 MiB
 // window blow the 20 MiB process RSS cap. 2 MiB is still 3x that BDP.
 const HTTP2_STREAM_WINDOW: u32 = 2 * 1024 * 1024;

@@ -30,6 +30,7 @@ pub(super) async fn run(
     let config = Arc::new(client::Config {
         window_size: 128 * 1024,
         maximum_packet_size: 32 * 1024,
+        preferred: crate::common::pq_crypto::ssh_preferred(),
         ..Default::default()
     });
     let mut session = client::connect_stream(config, stream, PinnedHost(host)).await?;
