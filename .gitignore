@@ -84,3 +84,14 @@ go.sum
 
 # local reference checkouts
 /ref/
+
+# Local files
+/docs/lt-fleet.json
+/docs/lt-fleet.md
+/docs/performance/
+/docs/remote-control.md
+/docs/design/dead-options-cleanup.md
+/.flywheel/
+/skills/
+/docs/private/
+/docs/internal/
