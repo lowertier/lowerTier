@@ -294,6 +294,7 @@ fn route_info_bridge_capability(info: &RoutePeerInfo) -> bool {
 
 fn clear_bridge_attestation(info: &mut RoutePeerInfo) {
     info.bridge_attestation_hmac.clear();
+    info.admin_attestation_signature.clear();
     info.bridge_attestation_issued_unix_ms = 0;
     info.bridge_attestation_expiry_unix_ms = 0;
 }
@@ -316,12 +317,15 @@ fn refresh_local_bridge_attestation(
         return;
     };
     let bridge_input = route_info_bridge_input(info);
+    let credential_manager = global_ctx.get_credential_manager();
+    let network_name = global_ctx.get_network_identity().network_name;
     if let Some(old) = old.filter(|old| {
         route_info_admin_attestation_capable(old)
             && old.peer_id == info.peer_id
             && old.noise_static_pubkey == info.noise_static_pubkey
             && route_info_bridge_input(old) == bridge_input
             && old.bridge_attestation_hmac.len() == 32
+            && old.admin_attestation_signature.len() == 64
             && old
                 .bridge_attestation_issued_unix_ms
                 .checked_add(BRIDGE_ATTESTATION_REFRESH.as_millis() as u64)
@@ -333,7 +337,7 @@ fn refresh_local_bridge_attestation(
             )
             && verify_bridge_attestation_hmac(
                 &network_secret,
-                &global_ctx.get_network_identity().network_name,
+                &network_name,
                 old.peer_id,
                 &old.noise_static_pubkey,
                 bridge_input,
@@ -341,8 +345,20 @@ fn refresh_local_bridge_attestation(
                 old.bridge_attestation_expiry_unix_ms,
                 &old.bridge_attestation_hmac,
             )
+            && bridge_attestation_payload(
+                &network_name,
+                old.peer_id,
+                &old.noise_static_pubkey,
+                bridge_input,
+                old.bridge_attestation_issued_unix_ms,
+                old.bridge_attestation_expiry_unix_ms,
+            )
+            .is_some_and(|payload| {
+                credential_manager.verify_root_payload(&payload, &old.admin_attestation_signature)
+            })
     }) {
         info.bridge_attestation_hmac = old.bridge_attestation_hmac.clone();
+        info.admin_attestation_signature = old.admin_attestation_signature.clone();
         info.bridge_attestation_issued_unix_ms = old.bridge_attestation_issued_unix_ms;
         info.bridge_attestation_expiry_unix_ms = old.bridge_attestation_expiry_unix_ms;
         return;
@@ -354,7 +370,6 @@ fn refresh_local_bridge_attestation(
         clear_bridge_attestation(info);
         return;
     };
-    let network_name = global_ctx.get_network_identity().network_name;
     let Some(proof) = generate_bridge_attestation_hmac(
         &network_secret,
         &network_name,
@@ -367,7 +382,18 @@ fn refresh_local_bridge_attestation(
         clear_bridge_attestation(info);
         return;
     };
+    let signature = bridge_attestation_payload(
+        &network_name,
+        info.peer_id,
+        &info.noise_static_pubkey,
+        bridge_input,
+        now_unix_ms,
+        expiry_unix_ms,
+    )
+    .and_then(|payload| credential_manager.sign_root_payload(&payload))
+    .unwrap_or_default();
     info.bridge_attestation_hmac = proof;
+    info.admin_attestation_signature = signature;
     info.bridge_attestation_issued_unix_ms = now_unix_ms;
     info.bridge_attestation_expiry_unix_ms = expiry_unix_ms;
 }
@@ -666,6 +692,7 @@ impl RoutePeerInfo {
             offline_retention: None,
             delegated_pools: Vec::new(),
             delegated_leases: Vec::new(),
+            admin_attestation_signature: Vec::new(),
         }
     }
 
@@ -997,6 +1024,8 @@ fn validate_route_peer_infos(peer_infos: &[RoutePeerInfo]) -> rpc_types::error::
                 && peer_info.noise_static_pubkey.len() != 32)
             || (!peer_info.bridge_attestation_hmac.is_empty()
                 && peer_info.bridge_attestation_hmac.len() != 32)
+            || (!peer_info.admin_attestation_signature.is_empty()
+                && peer_info.admin_attestation_signature.len() != 64)
             || peer_info.multicast_groups.iter().any(|group| {
                 group.len() != std::mem::size_of::<Ipv4Addr>()
                     && group.len() != std::mem::size_of::<Ipv6Addr>()
@@ -1479,6 +1508,10 @@ struct SyncedRouteInfo {
     // Duplicate non-reusable credential peers are kept for route sync and topology
     // reachability, but excluded from forwarding until owner election selects them.
     suppressed_non_reusable_credential_peers: DashMap<PeerId, ()>,
+    // Tracks peer records whose current version was learned through a ForeignRelay
+    // (which sanitizes trusted_credential_pubkeys, groups, and proxy_cidrs) so an
+    // authoritative same-version record from a same-network Admin can replace it.
+    sanitized_foreign_peer_infos: DashMap<PeerId, ()>,
     // Local authentication evidence is the only source for propagated Admin keys.
     locally_authenticated_peers: DashMap<PeerId, AuthenticatedRoutePeerEvidence>,
 
@@ -1761,20 +1794,25 @@ impl SyncedRouteInfo {
     fn replace_trusted_credential_pubkeys(
         &self,
         all_trusted: &HashMap<Vec<u8>, TrustedCredentialPubkey>,
-    ) -> HashSet<Vec<u8>> {
-        let prev_trusted = self
-            .trusted_credential_pubkeys
-            .iter()
-            .map(|entry| entry.key().clone())
-            .collect();
-
-        self.trusted_credential_pubkeys.clear();
-        for (pubkey, credential) in all_trusted {
-            self.trusted_credential_pubkeys
-                .insert(pubkey.clone(), credential.clone());
+    ) -> (HashSet<Vec<u8>>, bool) {
+        let mut prev_trusted = HashSet::with_capacity(self.trusted_credential_pubkeys.len());
+        let mut changed = self.trusted_credential_pubkeys.len() != all_trusted.len();
+        for entry in self.trusted_credential_pubkeys.iter() {
+            if all_trusted.get(entry.key()) != Some(entry.value()) {
+                changed = true;
+            }
+            prev_trusted.insert(entry.key().clone());
         }
 
-        prev_trusted
+        if changed {
+            self.trusted_credential_pubkeys.clear();
+            for (pubkey, credential) in all_trusted {
+                self.trusted_credential_pubkeys
+                    .insert(pubkey.clone(), credential.clone());
+            }
+        }
+
+        (prev_trusted, changed)
     }
 
     fn collect_non_reusable_credential_owners<F>(
@@ -1949,6 +1987,7 @@ impl SyncedRouteInfo {
             }
             self.group_trust_map.remove(peer_id);
             self.group_trust_map_cache.remove(peer_id);
+            self.sanitized_foreign_peer_infos.remove(peer_id);
         }
         self.foreign_network
             .retain(|k, _| !peer_ids.contains(&k.peer_id));
@@ -1957,6 +1996,7 @@ impl SyncedRouteInfo {
         shrink_dashmap(&self.foreign_network, None);
         shrink_dashmap(&self.group_trust_map, None);
         shrink_dashmap(&self.group_trust_map_cache, None);
+        shrink_dashmap(&self.sanitized_foreign_peer_infos, None);
 
         self.version.inc();
     }
@@ -2123,6 +2163,30 @@ impl SyncedRouteInfo {
         Ok(())
     }
 
+    fn route_info_upgrades_sanitized_record(old: &RoutePeerInfo, new: &RoutePeerInfo) -> bool {
+        old.version == new.version
+            && (old.trusted_credential_pubkeys.len() < new.trusted_credential_pubkeys.len()
+                || old.groups.len() < new.groups.len()
+                || old.proxy_cidrs.len() < new.proxy_cidrs.len()
+                || old.multicast_groups.len() < new.multicast_groups.len()
+                || old.delegated_pools.len() < new.delegated_pools.len()
+                || old.delegated_leases.len() < new.delegated_leases.len())
+    }
+
+    fn route_info_missing_local_unsanitized_fields(
+        incoming: &RoutePeerInfo,
+        local: &RoutePeerInfo,
+    ) -> bool {
+        incoming.version == local.version
+            && (incoming.trusted_credential_pubkeys != local.trusted_credential_pubkeys
+                || incoming.groups != local.groups
+                || incoming.proxy_cidrs != local.proxy_cidrs
+                || incoming.multicast_groups != local.multicast_groups
+                || incoming.delegated_pools != local.delegated_pools
+                || incoming.delegated_leases != local.delegated_leases
+                || incoming.feature_flag != local.feature_flag)
+    }
+
     fn update_peer_infos_locked(
         &self,
         my_peer_id: PeerId,
@@ -2130,6 +2194,7 @@ impl SyncedRouteInfo {
         dst_peer_id: PeerId,
         peer_infos: &[RoutePeerInfo],
         raw_peer_infos: &[DynamicMessage],
+        from_foreign_relay: bool,
     ) -> Result<(), Error> {
         if peer_infos.len() != raw_peer_infos.len() {
             return Err(Error::Stopped);
@@ -2220,10 +2285,16 @@ impl SyncedRouteInfo {
             // time between peers may not be synchronized, so update last_update to local now.
             // note only last_update with larger version will be updated to local saved peer info.
             route_info.last_update = Some(Timestamp::now());
-            if guard
-                .get(&route_info.peer_id)
-                .is_none_or(|old| route_info.version > old.version)
-            {
+            let should_replace = guard.get(&route_info.peer_id).is_none_or(|old| {
+                route_info.version > old.version
+                    || (!from_foreign_relay
+                        && route_info.version == old.version
+                        && (self
+                            .sanitized_foreign_peer_infos
+                            .contains_key(&route_info.peer_id)
+                            || Self::route_info_upgrades_sanitized_record(old, &route_info)))
+            });
+            if should_replace {
                 let old_bytes = self
                     .retained_peer_bytes
                     .lock()
@@ -2239,6 +2310,11 @@ impl SyncedRouteInfo {
                     .insert(route_info.peer_id, raw_route_info.clone());
                 let peer_id = route_info.peer_id;
                 guard.insert(peer_id, route_info);
+                if from_foreign_relay {
+                    self.sanitized_foreign_peer_infos.insert(peer_id, ());
+                } else {
+                    self.sanitized_foreign_peer_infos.remove(&peer_id);
+                }
                 self.retained_peer_bytes
                     .lock()
                     .unwrap()
@@ -2322,6 +2398,7 @@ impl SyncedRouteInfo {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn update_peer_infos_and_conn_info_with_authority(
         &self,
         my_peer_id: PeerId,
@@ -2331,6 +2408,30 @@ impl SyncedRouteInfo {
         raw_peer_infos: &[DynamicMessage],
         conn_info: Option<&ConnInfo>,
         source_has_topology_authority: bool,
+    ) -> Result<bool, Error> {
+        self.update_peer_infos_and_conn_info_with_authority_and_source(
+            my_peer_id,
+            my_peer_route_id,
+            dst_peer_id,
+            peer_infos,
+            raw_peer_infos,
+            conn_info,
+            source_has_topology_authority,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn update_peer_infos_and_conn_info_with_authority_and_source(
+        &self,
+        my_peer_id: PeerId,
+        my_peer_route_id: u64,
+        dst_peer_id: PeerId,
+        peer_infos: &[RoutePeerInfo],
+        raw_peer_infos: &[DynamicMessage],
+        conn_info: Option<&ConnInfo>,
+        source_has_topology_authority: bool,
+        from_foreign_relay: bool,
     ) -> Result<bool, Error> {
         let _topology_guard = self.topology_state_lock();
         self.validate_merged_route_state_locked(peer_infos, conn_info)?;
@@ -2344,6 +2445,7 @@ impl SyncedRouteInfo {
             dst_peer_id,
             peer_infos,
             raw_peer_infos,
+            from_foreign_relay,
         )?;
         if let Some(conn_info) = conn_info {
             self.update_conn_info_locked(conn_info);
@@ -2658,7 +2760,7 @@ impl SyncedRouteInfo {
         let peer_infos = self.peer_infos.read();
         let (all_trusted, global_trusted_keys) =
             self.collect_trusted_credentials(&peer_infos, network_secret, now);
-        let prev_trusted = self.replace_trusted_credential_pubkeys(&all_trusted);
+        let (prev_trusted, trusted_changed) = self.replace_trusted_credential_pubkeys(&all_trusted);
         let (active_non_reusable_owners, mut duplicate_untrusted_peers) =
             self.collect_non_reusable_credential_owners(&peer_infos, &all_trusted, is_peer_active);
         if let Some(protected_peer_id) = protected_peer_id {
@@ -2687,7 +2789,7 @@ impl SyncedRouteInfo {
         (
             untrusted_peers.into_iter().collect(),
             global_trusted_keys,
-            suppressed_changed,
+            suppressed_changed || trusted_changed,
         )
     }
 
@@ -5148,9 +5250,11 @@ struct VerifiedBridgeAttestation {
     noise_static_pubkey: Vec<u8>,
     bridge_input: bool,
     hmac: Vec<u8>,
+    signature: Vec<u8>,
     issued_unix_ms: u64,
     expiry_unix_ms: u64,
     network_secret_digest: Option<[u8; 32]>,
+    root_public_key: [u8; 32],
     deadline: Instant,
 }
 
@@ -5274,6 +5378,7 @@ impl PeerRouteServiceImpl {
                 trusted_credential_pubkeys: DashMap::new(),
                 non_reusable_credential_owners: DashMap::new(),
                 suppressed_non_reusable_credential_peers: DashMap::new(),
+                sanitized_foreign_peer_infos: DashMap::new(),
                 locally_authenticated_peers: DashMap::new(),
                 version: AtomicVersion::new(),
             },
@@ -6179,6 +6284,20 @@ impl PeerRouteServiceImpl {
         let now = Instant::now();
         let network_identity = self.global_ctx.get_network_identity();
         let network_secret = network_identity.network_secret.as_deref();
+        let credential_manager = self.global_ctx.get_credential_manager();
+        let root_public_key = *credential_manager.root_public_key();
+        let has_pinned_root = network_identity.credential_root_fingerprint().is_some()
+            && root_public_key.iter().any(|&byte| byte != 0);
+        let authority_matches = |cached: &VerifiedBridgeAttestation| {
+            if network_secret.is_some() {
+                network_identity.network_secret_digest.is_some()
+                    && cached.network_secret_digest == network_identity.network_secret_digest
+            } else {
+                has_pinned_root
+                    && cached.network_secret_digest.is_none()
+                    && cached.root_public_key == root_public_key
+            }
+        };
 
         self.verified_bridge_attestations.retain(|peer_id, cached| {
             let Some(info) = peer_infos.get(peer_id) else {
@@ -6192,10 +6311,10 @@ impl PeerRouteServiceImpl {
                 && info.peer_id == *peer_id
                 && info.noise_static_pubkey == cached.noise_static_pubkey
                 && cached.hmac == info.bridge_attestation_hmac
+                && cached.signature == info.admin_attestation_signature
                 && cached.issued_unix_ms == info.bridge_attestation_issued_unix_ms
                 && cached.expiry_unix_ms == info.bridge_attestation_expiry_unix_ms
-                && network_identity.network_secret_digest.is_some()
-                && cached.network_secret_digest == network_identity.network_secret_digest
+                && authority_matches(cached)
                 && cached.deadline > now
                 && bridge_attestation_time_valid(
                     now_unix_ms,
@@ -6205,19 +6324,20 @@ impl PeerRouteServiceImpl {
                 && info.bridge_attestation_expiry_unix_ms > now_unix_ms
         });
 
-        if let (Some(now_unix_ms), Some(network_secret)) = (now_unix_ms, network_secret) {
+        if let Some(now_unix_ms) = now_unix_ms
+            && (network_secret.is_some() || has_pinned_root)
+        {
             for (peer_id, info) in peer_infos {
                 let bridge_input = route_info_bridge_input(info);
                 let cache_is_current =
                     self.verified_bridge_attestations
                         .get(peer_id)
                         .is_some_and(|cached| {
-                            network_identity.network_secret_digest.is_some()
-                                && cached.network_secret_digest
-                                    == network_identity.network_secret_digest
+                            authority_matches(&cached)
                                 && cached.bridge_input == bridge_input
                                 && cached.noise_static_pubkey == info.noise_static_pubkey
                                 && cached.hmac == info.bridge_attestation_hmac
+                                && cached.signature == info.admin_attestation_signature
                                 && cached.issued_unix_ms == info.bridge_attestation_issued_unix_ms
                                 && cached.expiry_unix_ms == info.bridge_attestation_expiry_unix_ms
                                 && cached.deadline > now
@@ -6225,27 +6345,46 @@ impl PeerRouteServiceImpl {
                 if cache_is_current {
                     continue;
                 }
-                if *peer_id == self.my_peer_id
-                    || !route_info_admin_attestation_capable(info)
-                    || info.peer_id != *peer_id
-                    || info.bridge_attestation_hmac.len() != 32
-                    || !bridge_attestation_time_valid(
+                let time_and_shape_ok = *peer_id != self.my_peer_id
+                    && route_info_admin_attestation_capable(info)
+                    && info.peer_id == *peer_id
+                    && bridge_attestation_time_valid(
                         now_unix_ms,
                         info.bridge_attestation_issued_unix_ms,
                         info.bridge_attestation_expiry_unix_ms,
                     )
-                    || info.bridge_attestation_expiry_unix_ms <= now_unix_ms
-                    || !verify_bridge_attestation_hmac(
-                        network_secret,
-                        &network_identity.network_name,
-                        info.peer_id,
-                        &info.noise_static_pubkey,
-                        bridge_input,
-                        info.bridge_attestation_issued_unix_ms,
-                        info.bridge_attestation_expiry_unix_ms,
-                        &info.bridge_attestation_hmac,
-                    )
-                {
+                    && info.bridge_attestation_expiry_unix_ms > now_unix_ms;
+                let verified = time_and_shape_ok
+                    && if let Some(network_secret) = network_secret {
+                        info.bridge_attestation_hmac.len() == 32
+                            && verify_bridge_attestation_hmac(
+                                network_secret,
+                                &network_identity.network_name,
+                                info.peer_id,
+                                &info.noise_static_pubkey,
+                                bridge_input,
+                                info.bridge_attestation_issued_unix_ms,
+                                info.bridge_attestation_expiry_unix_ms,
+                                &info.bridge_attestation_hmac,
+                            )
+                    } else {
+                        info.admin_attestation_signature.len() == 64
+                            && bridge_attestation_payload(
+                                &network_identity.network_name,
+                                info.peer_id,
+                                &info.noise_static_pubkey,
+                                bridge_input,
+                                info.bridge_attestation_issued_unix_ms,
+                                info.bridge_attestation_expiry_unix_ms,
+                            )
+                            .is_some_and(|payload| {
+                                credential_manager.verify_root_payload(
+                                    &payload,
+                                    &info.admin_attestation_signature,
+                                )
+                            })
+                    };
+                if !verified {
                     self.verified_bridge_attestations.remove(peer_id);
                     continue;
                 }
@@ -6259,9 +6398,11 @@ impl PeerRouteServiceImpl {
                         noise_static_pubkey: info.noise_static_pubkey.clone(),
                         bridge_input,
                         hmac: info.bridge_attestation_hmac.clone(),
+                        signature: info.admin_attestation_signature.clone(),
                         issued_unix_ms: info.bridge_attestation_issued_unix_ms,
                         expiry_unix_ms: info.bridge_attestation_expiry_unix_ms,
                         network_secret_digest: network_identity.network_secret_digest,
+                        root_public_key,
                         deadline,
                     },
                 );
@@ -7383,18 +7524,22 @@ impl PeerRouteServiceImpl {
             || advertised.version != info.version
             || advertised.identity_type != PeerIdentityType::Admin as i32
             || advertised.noise_static_pubkey != info.noise_static_pubkey
-            || advertised.bridge_attestation_hmac.len() != 32
+            || (advertised.bridge_attestation_hmac.len() != 32
+                && advertised.admin_attestation_signature.len() != 64)
         {
             return;
         }
 
         // Restore only fields covered by, or required to verify, the shared-secret
-        // Admin identity attestation. Other capabilities stay sanitized in the
-        // relay's local typed view and in the forwarded typed record.
+        // or root-signed Admin identity attestation. Other capabilities stay
+        // sanitized in the relay's local typed view and in the forwarded typed record.
         SyncedRouteInfo::set_peer_identity(info, PeerIdentityType::Admin);
         info.feature_flag.get_or_insert_default().bridge_input =
             route_info_bridge_input(&advertised);
         info.bridge_attestation_hmac = advertised.bridge_attestation_hmac;
+        if advertised.admin_attestation_signature.len() == 64 {
+            info.admin_attestation_signature = advertised.admin_attestation_signature;
+        }
         info.bridge_attestation_issued_unix_ms = advertised.bridge_attestation_issued_unix_ms;
         info.bridge_attestation_expiry_unix_ms = advertised.bridge_attestation_expiry_unix_ms;
     }
@@ -8566,6 +8711,7 @@ impl RouteSessionManager {
         session.update_dst_session_id(from_session_id);
 
         let mut need_update_route_table = false;
+        let mut need_reverse_sync = false;
         let mut untrusted_peers = Vec::new();
 
         if let Some(peer_infos) = &peer_infos {
@@ -8625,9 +8771,11 @@ impl RouteSessionManager {
                         false,
                     )?;
             } else {
+                let from_foreign_relay =
+                    matches!(from_identity_type, PeerIdentityType::ForeignRelay);
                 let topology_changed = service_impl
                     .synced_route_info
-                    .update_peer_infos_and_conn_info_with_authority(
+                    .update_peer_infos_and_conn_info_with_authority_and_source(
                         my_peer_id,
                         service_impl.my_peer_route_id,
                         from_peer_id,
@@ -8635,6 +8783,7 @@ impl RouteSessionManager {
                         rpi,
                         accept_conn_info.then_some(conn_info.as_ref()).flatten(),
                         accept_conn_info,
+                        from_foreign_relay,
                     )?;
                 if !pi.is_empty() {
                     let trust_admin_groups_without_proof = service_impl
@@ -8649,7 +8798,32 @@ impl RouteSessionManager {
                             &service_impl.global_ctx.get_acl_group_declarations(),
                             trust_admin_groups_without_proof,
                         );
-                    session.update_dst_saved_peer_info_version(pi, from_peer_id);
+                    if matches!(from_identity_type, PeerIdentityType::Admin) {
+                        let local_peer_infos = service_impl.synced_route_info.peer_infos.read();
+                        let mut acked_infos = Vec::with_capacity(pi.len());
+                        for info in pi {
+                            let peer_sent_sanitized_copy = !service_impl
+                                .synced_route_info
+                                .sanitized_foreign_peer_infos
+                                .contains_key(&info.peer_id)
+                                && local_peer_infos.get(&info.peer_id).is_some_and(|local| {
+                                    SyncedRouteInfo::route_info_missing_local_unsanitized_fields(
+                                        info, local,
+                                    )
+                                });
+                            if peer_sent_sanitized_copy {
+                                session.dst_saved_peer_info_versions.remove(&info.peer_id);
+                                session.last_sync_succ_timestamp.store(None);
+                                need_reverse_sync = true;
+                            } else {
+                                acked_infos.push(info.clone());
+                            }
+                        }
+                        drop(local_peer_infos);
+                        session.update_dst_saved_peer_info_version(&acked_infos, from_peer_id);
+                    } else {
+                        session.update_dst_saved_peer_info_version(pi, from_peer_id);
+                    }
                 }
                 if accept_conn_info && let Some(conn_info) = conn_info.as_ref() {
                     session.update_dst_saved_conn_info_version(conn_info, from_peer_id);
@@ -8676,7 +8850,10 @@ impl RouteSessionManager {
                 session.update_dst_saved_conn_info_version(conn_info, from_peer_id);
             }
             need_update_route_table |= topology_changed;
-        } else if !matches!(from_identity_type, PeerIdentityType::Admin) {
+        } else if !matches!(
+            from_identity_type,
+            PeerIdentityType::Admin | PeerIdentityType::ForeignRelay
+        ) {
             need_update_route_table |= service_impl
                 .synced_route_info
                 .update_peer_infos_and_conn_info_with_authority(
@@ -8732,7 +8909,7 @@ impl RouteSessionManager {
         // needs to be propagated to other peers.  Previously this was
         // unconditional, which created an A→B→A→B ping-pong storm even when
         // there was nothing new to propagate.
-        if need_update_route_table || foreign_network_changed {
+        if need_update_route_table || foreign_network_changed || need_reverse_sync {
             self.sync_now("sync_route_info");
         }
 
@@ -9924,5 +10101,233 @@ mod incarnation_tests {
             assert!(!infos.contains_key(&20));
             assert!(infos.contains_key(&21));
         }
+    }
+
+    #[tokio::test]
+    async fn credential_node_authenticates_indirect_admin_via_root_signature() {
+        use crate::common::config::{ConfigLoader, NetworkIdentity, TomlConfigLoader};
+        use crate::proto::common::SecureModeConfig;
+        use base64::{Engine as _, prelude::BASE64_STANDARD};
+
+        let make_admin_ctx = |secret: &str| {
+            let cfg = TomlConfigLoader::default();
+            cfg.set_inst_name(format!("admin_{}", cfg.get_id()));
+            cfg.set_network_identity(NetworkIdentity::new("cred-net".into(), secret.into()));
+            cfg.set_secure_mode(Some(SecureModeConfig {
+                enabled: true,
+                local_private_key: Some(BASE64_STANDARD.encode([11u8; 32])),
+                local_public_key: Some(BASE64_STANDARD.encode([22u8; 32])),
+                credential_bundle: None,
+                credential_root_fingerprint: Vec::new(),
+                credential_certificate: Vec::new(),
+            }));
+            Arc::new(crate::common::global_ctx::GlobalCtx::new(cfg))
+        };
+
+        let admin_service =
+            PeerRouteServiceImpl::new(100, make_admin_ctx("test-credential-issuer"));
+        assert!(admin_service.update_my_peer_info());
+        let admin_info = admin_service
+            .synced_route_info
+            .peer_infos
+            .read()
+            .get(&100)
+            .cloned()
+            .unwrap();
+        assert_eq!(admin_info.bridge_attestation_hmac.len(), 32);
+        assert_eq!(admin_info.admin_attestation_signature.len(), 64);
+
+        let cred_ctx = crate::common::global_ctx::tests::get_mock_credential_global_ctx("cred-net");
+        let cred_service = PeerRouteServiceImpl::new(200, cred_ctx);
+
+        let mut peer_infos = HashMap::from([(100, admin_info.clone())]);
+        cred_service.refresh_verified_bridge_attestations(&peer_infos);
+        let evidence = cred_service
+            .attested_admin_identity_evidence(100, &admin_info)
+            .expect("credential node must authenticate indirect admin via root signature");
+        assert_eq!(evidence.identity_type, PeerIdentityType::Admin);
+        assert_eq!(evidence.noise_static_pubkey, admin_info.noise_static_pubkey);
+
+        // Second refresh hits the credential-root cache without dropping evidence.
+        cred_service.refresh_verified_bridge_attestations(&peer_infos);
+        assert!(
+            cred_service
+                .attested_admin_identity_evidence(100, &admin_info)
+                .is_some()
+        );
+
+        // Tampering with the root signature must invalidate indirect Admin auth.
+        let mut tampered = admin_info.clone();
+        tampered.admin_attestation_signature[0] ^= 0x01;
+        peer_infos.insert(100, tampered.clone());
+        cred_service.refresh_verified_bridge_attestations(&peer_infos);
+        assert!(
+            cred_service
+                .attested_admin_identity_evidence(100, &tampered)
+                .is_none()
+        );
+
+        // An Admin signed under a different network root must also be rejected.
+        let wrong_admin = PeerRouteServiceImpl::new(101, make_admin_ctx("other-secret"));
+        assert!(wrong_admin.update_my_peer_info());
+        let wrong_info = wrong_admin
+            .synced_route_info
+            .peer_infos
+            .read()
+            .get(&101)
+            .cloned()
+            .unwrap();
+        peer_infos.insert(101, wrong_info.clone());
+        cred_service.refresh_verified_bridge_attestations(&peer_infos);
+        assert!(
+            cred_service
+                .attested_admin_identity_evidence(101, &wrong_info)
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn foreign_relay_sanitized_record_upgrades_and_empty_sync_preserves_conn_map() {
+        let admin_a_ctx = crate::common::global_ctx::tests::get_mock_global_ctx();
+        let admin_c_ctx = crate::common::global_ctx::tests::get_mock_global_ctx();
+        let (_, _) = admin_a_ctx
+            .get_credential_manager()
+            .generate_credential(vec![], false, vec![], Duration::from_secs(3600))
+            .unwrap();
+
+        let admin_a = PeerRouteServiceImpl::new(10, admin_a_ctx);
+        assert!(admin_a.update_my_peer_info());
+        let mut full_admin_a = admin_a
+            .synced_route_info
+            .peer_infos
+            .read()
+            .get(&10)
+            .cloned()
+            .unwrap();
+        full_admin_a.version = 2;
+        assert!(!full_admin_a.trusted_credential_pubkeys.is_empty());
+
+        let mut sanitized_admin_a = full_admin_a.clone();
+        sanitized_admin_a.trusted_credential_pubkeys.clear();
+
+        let encode_raw = |info: &RoutePeerInfo| {
+            let mut raw = DynamicMessage::new(RoutePeerInfo::default().descriptor());
+            raw.transcode_from(info).unwrap();
+            raw
+        };
+
+        struct DummyRpcTransport(PeerId);
+
+        #[async_trait::async_trait]
+        impl crate::peers::peer_rpc::PeerRpcManagerTransport for DummyRpcTransport {
+            fn my_peer_id(&self) -> PeerId {
+                self.0
+            }
+
+            async fn send(
+                &self,
+                _msg: crate::tunnel::packet_def::ZCPacket,
+                _dst_peer_id: PeerId,
+            ) -> Result<(), crate::common::error::Error> {
+                Ok(())
+            }
+
+            async fn recv(
+                &self,
+            ) -> Result<crate::tunnel::packet_def::ZCPacket, crate::common::error::Error>
+            {
+                std::future::pending().await
+            }
+        }
+
+        let admin_c = Arc::new(PeerRouteServiceImpl::new(20, admin_c_ctx));
+        assert!(admin_c.update_my_peer_info());
+        let peer_rpc = Arc::new(PeerRpcManager::new(DummyRpcTransport(20)));
+        let session_mgr = RouteSessionManager::new(admin_c.clone(), peer_rpc);
+
+        // ForeignRelay (peer 30) advertises sanitized admin_a(v2) and its conn_map row.
+        let relay_conn = ConnInfo::ConnPeerList(RouteConnPeerList {
+            peer_conn_infos: vec![PeerConnInfo {
+                peer_id: Some(PeerIdVersion {
+                    peer_id: 30,
+                    version: 1,
+                }),
+                connected_peer_ids: vec![10, 20],
+            }],
+        });
+        assert!(
+            admin_c
+                .synced_route_info
+                .update_peer_infos_and_conn_info_with_authority_and_source(
+                    20,
+                    admin_c.my_peer_route_id,
+                    30,
+                    &[sanitized_admin_a.clone()],
+                    &[encode_raw(&sanitized_admin_a)],
+                    Some(&relay_conn),
+                    true,
+                    true,
+                )
+                .unwrap()
+        );
+        assert!(admin_c.synced_route_info.conn_map.read().contains_key(&30));
+        assert!(
+            admin_c
+                .synced_route_info
+                .peer_infos
+                .read()
+                .get(&10)
+                .unwrap()
+                .trusted_credential_pubkeys
+                .is_empty()
+        );
+
+        // Empty heartbeat sync from ForeignRelay must NOT wipe peer 30's conn_map entry.
+        session_mgr
+            .do_sync_route_info_validated(
+                30,
+                1,
+                false,
+                None,
+                None,
+                None,
+                None,
+                PeerIdentityType::ForeignRelay,
+                RouteSyncValidationProof::default(),
+            )
+            .await
+            .unwrap();
+        assert!(
+            admin_c.synced_route_info.conn_map.read().contains_key(&30),
+            "empty heartbeat sync from ForeignRelay must preserve conn_map"
+        );
+
+        // Same-version full record from same-network Admin must replace the sanitized copy.
+        assert!(
+            admin_c
+                .synced_route_info
+                .update_peer_infos_and_conn_info_with_authority_and_source(
+                    20,
+                    admin_c.my_peer_route_id,
+                    10,
+                    &[full_admin_a.clone()],
+                    &[encode_raw(&full_admin_a)],
+                    None,
+                    true,
+                    false,
+                )
+                .unwrap()
+        );
+        assert_eq!(
+            admin_c
+                .synced_route_info
+                .peer_infos
+                .read()
+                .get(&10)
+                .unwrap()
+                .trusted_credential_pubkeys
+                .len(),
+            full_admin_a.trusted_credential_pubkeys.len()
+        );
     }
 }

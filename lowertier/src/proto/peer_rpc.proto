@@ -160,6 +160,9 @@ message RoutePeerInfo {
   repeated DelegatedPoolAdvertisement delegated_pools = 34;
   // Active delegated IPv4/IPv6 addresses or prefixes held by this node.
   repeated DelegatedLeaseAdvertisement delegated_leases = 35;
+  // Ed25519 root signature over the Admin attestation payload so credential
+  // nodes (without network_secret) can authenticate indirect Admin peers.
+  bytes admin_attestation_signature = 36;
 }
 
 message DelegatedPoolAdvertisement {

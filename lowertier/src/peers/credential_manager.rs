@@ -297,6 +297,26 @@ impl CredentialManager {
         &self.root_fingerprint
     }
 
+    /// Sign a domain-separated payload with the network's Ed25519 root key
+    /// (available only on Admin nodes holding `network_secret`).
+    pub fn sign_root_payload(&self, payload: &[u8]) -> Option<Vec<u8>> {
+        let root_seed = self.root_seed.as_ref()?;
+        let key_pair = Ed25519KeyPair::from_seed_unchecked(root_seed)
+            .expect("the stored root seed remains valid");
+        Some(key_pair.sign(payload).as_ref().to_vec())
+    }
+
+    /// Verify a 64-byte Ed25519 signature against this node's pinned network
+    /// root public key (available on both Admin and Credential nodes).
+    pub fn verify_root_payload(&self, payload: &[u8], signature: &[u8]) -> bool {
+        if signature.len() != 64 || self.root_public_key.iter().all(|&byte| byte == 0) {
+            return false;
+        }
+        UnparsedPublicKey::new(&ED25519, &self.root_public_key)
+            .verify(payload, signature)
+            .is_ok()
+    }
+
     pub fn generate_credential(
         &self,
         groups: Vec<String>,

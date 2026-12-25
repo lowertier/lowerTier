@@ -6115,7 +6115,12 @@ mod tests {
                 last = Some(now);
                 received += batch.len();
             }
-            (received, last.unwrap().duration_since(first.unwrap()))
+            (
+                received,
+                last.unwrap().duration_since(first.unwrap()),
+                receive,
+                _send,
+            )
         });
         let tunnel = QuicTunnelConnector::new(remote, global_ctx)
             .connect()
@@ -6135,10 +6140,11 @@ mod tests {
             sent += count;
         }
         send.flush().await.unwrap();
-        let (received, elapsed) = tokio::time::timeout(Duration::from_secs(30), server)
-            .await
-            .unwrap()
-            .unwrap();
+        let (received, elapsed, _server_receive, _server_send) =
+            tokio::time::timeout(Duration::from_secs(30), server)
+                .await
+                .unwrap()
+                .unwrap();
         assert!(received > 0);
         drop(proxy);
         drop(decoy);

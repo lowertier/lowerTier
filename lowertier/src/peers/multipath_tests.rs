@@ -365,7 +365,7 @@ async fn parallel_single_layer_stripes_across_quic_h2_and_wss() {
     .unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn multilayer_mixed_transport_chain_opaque_forwarding_and_probe_rtt() {
     timeout(Duration::from_secs(30), async {
         let net = "mp-test-2";
