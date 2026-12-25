@@ -430,28 +430,12 @@ pub static OPTIONS: &[OptionSpec] = &[
         "Choose a free virtual IPv4 address automatically.",
     ),
     opt(
-        "address.public_ipv6.provide",
+        "address.accept_delegated",
         Bool,
-        To("ipv6_public_addr_provider"),
-        Restart,
+        To("accept_delegated"),
+        Live,
         "false",
-        "Lease this node's public IPv6 prefix to peers (Linux).",
-    ),
-    opt(
-        "address.public_ipv6.auto",
-        Bool,
-        To("ipv6_public_addr_auto"),
-        Restart,
-        "false",
-        "Obtain a public IPv6 address from a providing peer.",
-    ),
-    opt(
-        "address.public_ipv6.prefix",
-        Str,
-        To("ipv6_public_addr_prefix"),
-        Restart,
-        "",
-        "Public IPv6 prefix to lease instead of auto-detection.",
+        "Accept delegated IPv4/IPv6 addresses and prefixes from peers advertising [[delegate]] pools.",
     ),
     opt(
         "tun.mode",
@@ -567,11 +551,11 @@ pub static OPTIONS: &[OptionSpec] = &[
     ),
     opt(
         "nat.p2p",
-        Enum(&["on", "lazy", "required", "off"]),
+        Enum(&["on", "lazy", "off"]),
         To("flags.p2p_mode"),
         Live,
         "on",
-        "Direct connections: on, lazy (only when traffic needs it), required (never relay), off.",
+        "Direct connections: on, lazy (only when traffic needs it), off. Set relay.use_relays = false to prohibit relaying.",
     ),
     opt(
         "nat.udp_punch",
@@ -953,7 +937,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         To("routes"),
         Live,
         "",
-        "Routes installed instead of the automatic routes.",
+        "IPv4 or IPv6 routes installed instead of automatic subnet routes.",
     ),
     opt(
         "routes.serve_exit",
@@ -993,7 +977,15 @@ pub static OPTIONS: &[OptionSpec] = &[
         To("proxy_network"),
         Live,
         "",
-        "Local subnets exported to peers: cidr, optional mapped_cidr and allow.",
+        "Local IPv4 or IPv6 subnets exported to peers: cidr, optional mapped_cidr and allow.",
+    ),
+    opt(
+        "delegate",
+        Tables,
+        Same,
+        Live,
+        "",
+        "IPv4 or IPv6 address and prefix delegation pools: name, cidr (or auto for Linux IPv6), prefix_len, exclude, auto, default_route, proxy_ndp, proxy_arp, assignments.",
     ),
     opt(
         "proxy.socks5",
@@ -1100,6 +1092,20 @@ const TABLE_FIELDS: &[(&str, &[(&str, &str)])] = &[
         ],
     ),
     (
+        "delegate",
+        &[
+            ("name", "name"),
+            ("cidr", "cidr"),
+            ("prefix_len", "prefix_len"),
+            ("exclude", "exclude"),
+            ("auto", "auto"),
+            ("default_route", "default_route"),
+            ("proxy_ndp", "proxy_ndp"),
+            ("proxy_arp", "proxy_arp"),
+            ("assignments", "assignments"),
+        ],
+    ),
+    (
         "forward",
         &[
             ("proto", "proto"),
@@ -1161,15 +1167,13 @@ const RETIRED: &[(&str, Option<&str>)] = &[
     ("ipv4", Some("address.ipv4")),
     ("ipv6", Some("address.ipv6")),
     ("dhcp", Some("address.dhcp")),
-    (
-        "ipv6_public_addr_provider",
-        Some("address.public_ipv6.provide"),
-    ),
-    ("ipv6_public_addr_auto", Some("address.public_ipv6.auto")),
-    (
-        "ipv6_public_addr_prefix",
-        Some("address.public_ipv6.prefix"),
-    ),
+    ("ipv6_public_addr_provider", Some("delegate")),
+    ("ipv6_public_addr_auto", Some("address.accept_delegated")),
+    ("ipv6_public_addr_prefix", Some("delegate")),
+    ("address.public_ipv6", Some("delegate")),
+    ("address.public_ipv6.provide", Some("delegate")),
+    ("address.public_ipv6.auto", Some("address.accept_delegated")),
+    ("address.public_ipv6.prefix", Some("delegate")),
     ("listeners", Some("transport.listen")),
     ("mapped_listeners", Some("transport.advertise")),
     ("exit_nodes", Some("path")),
@@ -1508,6 +1512,11 @@ fn normalize(spec: &OptionSpec, value: Value) -> anyhow::Result<Value> {
         Kind::Str | Kind::Path if value.is_str() => Ok(value),
         Kind::Enum(values) => match value.as_str() {
             Some(text) if values.contains(&text) => Ok(value),
+            Some("required") if path == "nat.p2p" => {
+                bail!(
+                    "nat.p2p: \"required\" was removed; set relay.use_relays = false (with nat.p2p = \"on\" or \"lazy\") to disallow relays"
+                )
+            }
             Some(text) => bail!("{path}: \"{text}\" is not one of {}", values.join(", ")),
             None => Err(type_error(spec, &value)),
         },
@@ -2028,7 +2037,6 @@ mod tests {
             for (p2p, p2p_mode) in [
                 ("on", P2pMode::On),
                 ("lazy", P2pMode::Lazy),
-                ("required", P2pMode::Required),
                 ("off", P2pMode::Off),
             ] {
                 for threads in [1, 2] {
@@ -2050,6 +2058,7 @@ mod tests {
             "[node]\nthreads = -1\n",
             "[node]\nthreads = 4294967296\n",
             "[tun]\nmode = \"unknown\"\n",
+            "[nat]\np2p = \"required\"\n",
             "[nat]\np2p = \"unknown\"\n",
         ] {
             assert!(

@@ -2,16 +2,23 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { parse, stringify } from "smol-toml";
 import {
+  cidrContainsCidr,
   credentialChanges,
   guiChanges,
   guiRules,
   optionPatch,
   overlaySubnet,
+  parseAssignmentEntry,
+  parseIpCidr,
   pathUsesGroup,
+  poolCapacity,
   renameGroupInPath,
+  ROUTING_PATHS,
   secretChanges,
   stageFromNodes,
   stageNodes,
+  suggestNextPoolSlot,
+  tidyDelegatePool,
   tidyGroup,
   tidyPath,
 } from "../src/settingsModel.ts";
@@ -64,4 +71,99 @@ test("configured keyless source networks remain in both access lists", () => {
   const changes = guiChanges(guiRules([keyed, ...open], open));
   assert.deepEqual(changes["gui.allow"], [keyed, ...open]);
   assert.deepEqual(changes["gui.open"], open);
+});
+
+test("group and multipath path helpers round-trip cleanly through TOML", () => {
+  const group = tidyGroup({
+    name: "relays",
+    nodes: ["10.0.0.2", "10.0.0.3"],
+    mode: "parallel",
+    weights: [2, 1],
+  });
+  assert.equal("mode" in group, false);
+  assert.deepEqual(group.weights, [2, 1]);
+
+  const failoverGroup = tidyGroup({
+    name: "backup",
+    nodes: ["10.0.0.4", "10.0.0.5"],
+    mode: "failover",
+    weights: [3, 1],
+  });
+  assert.equal(failoverGroup.mode, "failover");
+  assert.equal("weights" in failoverGroup, false);
+
+  const stage2 = stageFromNodes(["r1", "r2"], undefined);
+  assert.deepEqual(stage2, ["r1", "r2"]);
+  assert.deepEqual(stageNodes(stage2), ["r1", "r2"]);
+
+  const path = tidyPath({
+    to: "*",
+    mode: "parallel",
+    layers: [
+      stage2,
+      "relays",
+      { nodes: ["r4", "r5"], mode: "flow", weights: [3, 1] },
+    ],
+    strict: true,
+  });
+  const doc = parse(stringify({ group: [group, failoverGroup], path: [path] }));
+  assert.deepEqual(doc.group[0].nodes, ["10.0.0.2", "10.0.0.3"]);
+  assert.equal(doc.path[0].to, "*");
+  assert.deepEqual(doc.path[0].layers[0], ["r1", "r2"]);
+  assert.equal(doc.path[0].layers[1], "relays");
+  assert.deepEqual({ ...doc.path[0].layers[2] }, { nodes: ["r4", "r5"], mode: "flow", weights: [3, 1] });
+  assert.equal(doc.path[0].strict, true);
+
+  assert.equal(pathUsesGroup(path, "relays"), true);
+  assert.equal(pathUsesGroup(path, "other"), false);
+  const renamed = renameGroupInPath(path, "relays", "edge-relays");
+  assert.equal(pathUsesGroup(renamed, "relays"), false);
+  assert.equal(pathUsesGroup(renamed, "edge-relays"), true);
+});
+
+test("IPv4 and IPv6 CIDR parsing, delegation pool math, and ROUTING_PATHS deduplication", () => {
+  const v4 = parseIpCidr("198.51.100.0/29");
+  const v6 = parseIpCidr("2001:db8:ab00::/56");
+  assert.equal(v4?.family, "ipv4");
+  assert.equal(v6?.family, "ipv6");
+  assert.equal(parseIpCidr("999.0.0.1/24"), null);
+  assert.equal(cidrContainsCidr(v4, parseIpCidr("198.51.100.4/32")), true);
+  assert.equal(cidrContainsCidr(v4, parseIpCidr("203.0.113.4/32")), false);
+  assert.equal(cidrContainsCidr(v6, parseIpCidr("2001:db8:ab00:1::/64")), true);
+  assert.equal(cidrContainsCidr(v6, parseIpCidr("2001:db8:ab01::/64")), false);
+
+  assert.equal(poolCapacity("198.51.100.0/29", 32), 6n);
+  assert.equal(poolCapacity("2001:db8:ab00::/56", 64), 256n);
+  assert.equal(
+    suggestNextPoolSlot("198.51.100.0/29", 32, ["198.51.100.1/32"], ["198.51.100.2/32"]),
+    "198.51.100.3/32",
+  );
+  assert.equal(
+    suggestNextPoolSlot("2001:db8:ab00::/56", 64, [], ["2001:db8:ab00::/64"]),
+    "2001:db8:ab00:1::/64",
+  );
+
+  // Assignment parsing must handle base64 public keys ending with '=' padding.
+  assert.deepEqual(
+    parseAssignmentEntry("AbCdEfGhIjKlMnOpQrStUvWxYz0123456789+/== = 192.168.50.10/32"),
+    { peer: "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789+/==", cidr: "192.168.50.10/32" },
+  );
+
+  const tidied = tidyDelegatePool({
+    name: " dmz ",
+    cidr: " 192.168.50.0/24 ",
+    prefix_len: 32,
+    auto: true,
+    assignments: ["key1== =192.168.50.10/32"],
+  });
+  assert.deepEqual(tidied, {
+    cidr: "192.168.50.0/24",
+    name: "dmz",
+    auto: true,
+    assignments: ["key1== =192.168.50.10/32"],
+  });
+
+  for (const path of ["export", "delegate", "address.accept_delegated", "routes.manual", "proxy.system_forward", "nat.p2p", "limits.max_direct_peers"]) {
+    assert.equal(ROUTING_PATHS.has(path), true, `missing ${path} in ROUTING_PATHS`);
+  }
 });

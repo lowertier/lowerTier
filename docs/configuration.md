@@ -161,13 +161,22 @@ Pin a peer's `public_key` when a shared or relay node must keep a verified ident
 
 Instead of a shared `network.secret`, a node can join with `network.credential`, a signed bundle issued by `lowertier creds issue`.
 
-## Subnets, forwards, and access
+## Subnets, delegation, forwards, and access
 
 ```toml
-[[export]]                          # share a local subnet with the network
-cidr = "10.20.0.0/16"
-mapped_cidr = "172.20.0.0/16"       # optional: peers see it under this range
+[[export]]                          # share a local IPv4 or IPv6 subnet with the network
+cidr = "10.20.0.0/16"               # or "fd00:20::/64"
+mapped_cidr = "172.20.0.0/16"       # optional: remap to same-family, same-prefix CIDR
 allow = ["tcp", "udp", "icmp"]      # optional
+
+[[delegate]]                        # delegate IPv4 or IPv6 addresses/prefixes to peers
+name = "dmz-v4"
+cidr = "192.168.50.0/24"            # or IPv6 CIDR, or "auto" (Linux ISP IPv6 prefix)
+prefix_len = 32                     # default 32 (v4) / 128 (v6); supports sub-prefixes like 64
+exclude = ["192.168.50.1/32"]
+auto = false                        # true allows automatic leases to unpinned peers
+proxy_arp = true                    # Linux LAN ARP proxy (proxy_ndp for IPv6)
+assignments = ["<peer pubkey>=192.168.50.10/32"]
 
 [[forward]]                         # local port to a network address
 proto = "tcp"
@@ -178,7 +187,7 @@ dest = "10.44.0.2:80"
 tcp_ports = ["22", "8000-8100"]     # local ports peers may reach; empty allows all
 ```
 
-[Routing](routing.md) covers exit nodes and how subnet routes are chosen.
+Peers set `address.accept_delegated = true` to accept delegated addresses and prefixes. [Routing](routing.md) covers exit nodes, delegation pools, and how subnet routes are chosen.
 
 ## Access control
 

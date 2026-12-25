@@ -443,27 +443,25 @@ pub trait ConfigLoader: Send + Sync {
     fn get_ipv6(&self) -> Option<cidr::Ipv6Inet>;
     fn set_ipv6(&self, addr: Option<cidr::Ipv6Inet>);
 
-    fn get_ipv6_public_addr_provider(&self) -> bool;
-    fn set_ipv6_public_addr_provider(&self, enabled: bool);
+    fn get_accept_delegated(&self) -> bool;
+    fn set_accept_delegated(&self, enabled: bool);
 
-    fn get_ipv6_public_addr_auto(&self) -> bool;
-    fn set_ipv6_public_addr_auto(&self, enabled: bool);
-
-    fn get_ipv6_public_addr_prefix(&self) -> Option<cidr::Ipv6Cidr>;
-    fn set_ipv6_public_addr_prefix(&self, prefix: Option<cidr::Ipv6Cidr>);
+    fn get_delegate_pools(&self) -> Vec<DelegatePoolConfig>;
+    fn set_delegate_pools(&self, pools: Vec<DelegatePoolConfig>);
 
     fn get_dhcp(&self) -> bool;
     fn set_dhcp(&self, dhcp: bool);
 
     fn add_proxy_cidr(
         &self,
-        cidr: cidr::Ipv4Cidr,
-        mapped_cidr: Option<cidr::Ipv4Cidr>,
+        cidr: cidr::IpCidr,
+        mapped_cidr: Option<cidr::IpCidr>,
     ) -> Result<(), anyhow::Error>;
-    fn remove_proxy_cidr(&self, cidr: cidr::Ipv4Cidr);
+    fn remove_proxy_cidr(&self, cidr: cidr::IpCidr);
     fn clear_proxy_cidrs(&self);
     fn set_proxy_cidrs(&self, proxy_cidrs: Vec<ProxyNetworkConfig>);
     fn get_proxy_cidrs(&self) -> Vec<ProxyNetworkConfig>;
+    fn config_watch(&self) -> tokio::sync::watch::Receiver<u64>;
 
     fn get_network_identity(&self) -> NetworkIdentity;
     fn set_network_identity(&self, identity: NetworkIdentity);
@@ -482,8 +480,8 @@ pub trait ConfigLoader: Send + Sync {
     fn get_flags(&self) -> Flags;
     fn set_flags(&self, flags: Flags);
 
-    fn get_routes(&self) -> Option<Vec<cidr::Ipv4Cidr>>;
-    fn set_routes(&self, routes: Option<Vec<cidr::Ipv4Cidr>>);
+    fn get_routes(&self) -> Option<Vec<cidr::IpCidr>>;
+    fn set_routes(&self, routes: Option<Vec<cidr::IpCidr>>);
 
     fn get_socks5_portal(&self) -> Option<url::Url>;
     fn set_socks5_portal(&self, addr: Option<url::Url>);
@@ -690,11 +688,226 @@ pub struct PeerConfig {
     pub peer_public_key: Option<String>,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq)]
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct ProxyNetworkConfig {
-    pub cidr: cidr::Ipv4Cidr,                // the CIDR of the proxy network
-    pub mapped_cidr: Option<cidr::Ipv4Cidr>, // allow remap the proxy CIDR to another CIDR
+    pub cidr: cidr::IpCidr,                // the IPv4 or IPv6 CIDR of the exported subnet
+    pub mapped_cidr: Option<cidr::IpCidr>, // allow remap the subnet CIDR to another same-family CIDR
     pub allow: Option<Vec<String>>,
+}
+
+/// One IPv4 or IPv6 address/prefix delegation pool from `[[delegate]]`.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DelegatePoolConfig {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+    /// IPv4/IPv6 CIDR (e.g. "192.168.50.0/24", "2001:db8:abcd::/64") or "auto" for Linux ISP IPv6.
+    pub cidr: String,
+    /// Prefix length delegated per peer. Defaults to 32 (IPv4) or 128 (IPv6).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_len: Option<u8>,
+    /// CIDRs or host IPs excluded from automatic allocation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
+    /// Allow automatic leasing to unpinned peers that accept delegations.
+    #[serde(default)]
+    pub auto: bool,
+    /// Route default internet traffic through this provider for peers holding a lease from this pool.
+    #[serde(default)]
+    pub default_route: bool,
+    /// Enable Linux NDP proxy for delegated IPv6 /128 addresses. Defaults to true for global IPv6 pools.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_ndp: Option<bool>,
+    /// Enable Linux ARP proxy for delegated IPv4 /32 addresses.
+    #[serde(default)]
+    pub proxy_arp: bool,
+    /// Static per-peer pins in "<peer_ref>=<ip_or_cidr>" format.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub assignments: Vec<String>,
+}
+
+impl DelegatePoolConfig {
+    pub fn effective_name(&self) -> String {
+        self.name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| self.cidr.trim())
+            .to_owned()
+    }
+
+    pub fn is_auto_ipv6(&self) -> bool {
+        self.cidr.trim().eq_ignore_ascii_case("auto")
+    }
+
+    pub fn parsed_cidr(&self) -> Option<cidr::IpCidr> {
+        if self.is_auto_ipv6() {
+            None
+        } else {
+            self.cidr.trim().parse().ok()
+        }
+    }
+
+    pub fn default_unit_prefix_len_for(cidr: cidr::IpCidr) -> u8 {
+        match cidr {
+            cidr::IpCidr::V4(_) => 32,
+            cidr::IpCidr::V6(_) => 128,
+        }
+    }
+
+    pub fn unit_prefix_len_for(&self, resolved_cidr: cidr::IpCidr) -> u8 {
+        self.prefix_len
+            .unwrap_or_else(|| Self::default_unit_prefix_len_for(resolved_cidr))
+    }
+
+    pub fn parse_ip_or_cidr(text: &str, default_prefix_len: Option<u8>) -> anyhow::Result<cidr::IpCidr> {
+        let trimmed = text.trim();
+        if let Ok(cidr) = trimmed.parse::<cidr::IpCidr>() {
+            return Ok(cidr);
+        }
+        let ip: std::net::IpAddr = trimmed
+            .parse()
+            .with_context(|| format!("invalid IP address or CIDR \"{trimmed}\""))?;
+        let len = default_prefix_len.unwrap_or(match ip {
+            std::net::IpAddr::V4(_) => 32,
+            std::net::IpAddr::V6(_) => 128,
+        });
+        cidr::IpCidr::new(ip, len)
+            .with_context(|| format!("invalid prefix length /{len} for {ip}"))
+    }
+
+    pub fn parse_assignment(entry: &str, default_prefix_len: u8) -> anyhow::Result<(String, cidr::IpCidr)> {
+        let (peer_ref, value) = entry
+            .rsplit_once('=')
+            .with_context(|| format!("delegation assignment \"{entry}\" must use <peer>=<ip_or_cidr>"))?;
+        let peer_ref = peer_ref.trim();
+        anyhow::ensure!(
+            !peer_ref.is_empty(),
+            "delegation assignment \"{entry}\" is missing a peer reference"
+        );
+        let cidr = Self::parse_ip_or_cidr(value, Some(default_prefix_len))?;
+        Ok((peer_ref.to_owned(), cidr))
+    }
+}
+
+pub fn format_cidr(cidr: cidr::IpCidr) -> String {
+    match cidr {
+        cidr::IpCidr::V4(v4) => format!("{}/{}", v4.first_address(), v4.network_length()),
+        cidr::IpCidr::V6(v6) => format!("{}/{}", v6.first_address(), v6.network_length()),
+    }
+}
+
+pub fn cidr_contains_cidr(outer: cidr::IpCidr, inner: cidr::IpCidr) -> bool {
+    match (outer, inner) {
+        (cidr::IpCidr::V4(o), cidr::IpCidr::V4(i)) => {
+            o.contains(&i.first_address()) && o.contains(&i.last_address())
+        }
+        (cidr::IpCidr::V6(o), cidr::IpCidr::V6(i)) => {
+            o.contains(&i.first_address()) && o.contains(&i.last_address())
+        }
+        _ => false,
+    }
+}
+
+pub fn validate_proxy_networks(networks: &[ProxyNetworkConfig]) -> anyhow::Result<()> {
+    for (index, net) in networks.iter().enumerate() {
+        if let Some(mapped) = net.mapped_cidr {
+            anyhow::ensure!(
+                net.cidr.is_ipv4() == mapped.is_ipv4(),
+                "export[{index}]: cidr ({}) and mapped_cidr ({}) must have the same IP family",
+                net.cidr,
+                mapped
+            );
+            anyhow::ensure!(
+                net.cidr.network_length() == mapped.network_length(),
+                "export[{index}]: cidr ({}) and mapped_cidr ({}) must have the same prefix length",
+                net.cidr,
+                mapped
+            );
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_delegate_pools(pools: &[DelegatePoolConfig]) -> anyhow::Result<()> {
+    anyhow::ensure!(pools.len() <= 64, "delegate permits at most 64 pools");
+    let mut names = std::collections::HashSet::new();
+    for (index, pool) in pools.iter().enumerate() {
+        let name = pool.effective_name();
+        anyhow::ensure!(!name.is_empty(), "delegate[{index}]: cidr is required");
+        anyhow::ensure!(
+            name.len() <= 64,
+            "delegate[{index}]: pool name must be at most 64 characters"
+        );
+        anyhow::ensure!(
+            names.insert(name.clone()),
+            "delegate[{index}]: duplicate pool name \"{name}\""
+        );
+        if pool.is_auto_ipv6() {
+            let unit_len = pool.prefix_len.unwrap_or(128);
+            anyhow::ensure!(
+                (1..=128).contains(&unit_len),
+                "delegate[{index}]: prefix_len must be between 1 and 128 for auto IPv6"
+            );
+            for exclude in &pool.exclude {
+                let parsed = DelegatePoolConfig::parse_ip_or_cidr(exclude, None)
+                    .with_context(|| format!("delegate[{index}].exclude"))?;
+                anyhow::ensure!(
+                    parsed.is_ipv6(),
+                    "delegate[{index}].exclude: \"{exclude}\" must be IPv6 for auto IPv6 pool"
+                );
+            }
+            for assignment in &pool.assignments {
+                let (_, parsed) = DelegatePoolConfig::parse_assignment(assignment, unit_len)
+                    .with_context(|| format!("delegate[{index}].assignments"))?;
+                anyhow::ensure!(
+                    parsed.is_ipv6(),
+                    "delegate[{index}].assignments: \"{assignment}\" must be IPv6 for auto IPv6 pool"
+                );
+            }
+            continue;
+        }
+        let cidr: cidr::IpCidr = pool
+            .cidr
+            .trim()
+            .parse()
+            .with_context(|| format!("delegate[{index}].cidr: invalid CIDR \"{}\"", pool.cidr))?;
+        let max_bits = if cidr.is_ipv4() { 32 } else { 128 };
+        let unit_len = pool.prefix_len.unwrap_or(max_bits);
+        anyhow::ensure!(
+            unit_len >= cidr.network_length() && unit_len <= max_bits,
+            "delegate[{index}].prefix_len ({unit_len}) must be between {} and {max_bits} for {}",
+            cidr.network_length(),
+            cidr
+        );
+        for exclude in &pool.exclude {
+            let parsed = DelegatePoolConfig::parse_ip_or_cidr(exclude, None)
+                .with_context(|| format!("delegate[{index}].exclude"))?;
+            anyhow::ensure!(
+                parsed.is_ipv4() == cidr.is_ipv4(),
+                "delegate[{index}].exclude: \"{exclude}\" does not match pool IP family"
+            );
+        }
+        let mut seen_peers = std::collections::HashSet::new();
+        let mut seen_cidrs = std::collections::HashSet::new();
+        for assignment in &pool.assignments {
+            let (peer_ref, assigned) = DelegatePoolConfig::parse_assignment(assignment, unit_len)
+                .with_context(|| format!("delegate[{index}].assignments"))?;
+            anyhow::ensure!(
+                cidr_contains_cidr(cidr, assigned),
+                "delegate[{index}].assignments: {assigned} is outside pool {cidr}"
+            );
+            anyhow::ensure!(
+                seen_peers.insert(peer_ref.clone()),
+                "delegate[{index}].assignments: duplicate peer \"{peer_ref}\""
+            );
+            anyhow::ensure!(
+                seen_cidrs.insert(assigned),
+                "delegate[{index}].assignments: duplicate address/prefix {assigned}"
+            );
+        }
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Default)]
@@ -1085,9 +1298,8 @@ struct Config {
     instance_id: Option<uuid::Uuid>,
     ipv4: Option<String>,
     ipv6: Option<String>,
-    ipv6_public_addr_provider: Option<bool>,
-    ipv6_public_addr_auto: Option<bool>,
-    ipv6_public_addr_prefix: Option<String>,
+    accept_delegated: Option<bool>,
+    delegate: Option<Vec<DelegatePoolConfig>>,
     dhcp: Option<bool>,
     network_identity: Option<NetworkIdentity>,
     listeners: Option<Vec<url::Url>>,
@@ -1101,7 +1313,7 @@ struct Config {
     peer: Option<Vec<PeerConfig>>,
     proxy_network: Option<Vec<ProxyNetworkConfig>>,
 
-    routes: Option<Vec<cidr::Ipv4Cidr>>,
+    routes: Option<Vec<cidr::IpCidr>>,
 
     socks5_proxy: Option<url::Url>,
 
@@ -1170,6 +1382,7 @@ fn format_toml_parse_error(source_name: &str, config_str: &str, error: &toml::de
 #[derive(Debug, Clone)]
 pub struct TomlConfigLoader {
     config: Arc<Mutex<Config>>,
+    config_watch: Arc<tokio::sync::watch::Sender<u64>>,
 }
 
 /// Process-wide management settings from `[control]`.
@@ -1264,9 +1477,15 @@ impl Default for TomlConfigLoader {
 }
 
 impl TomlConfigLoader {
+    fn bump_watch(&self) {
+        self.config_watch.send_modify(|v| *v = v.wrapping_add(1));
+    }
+
     pub(crate) fn snapshot(&self) -> Self {
+        let (tx, _) = tokio::sync::watch::channel(0u64);
         Self {
             config: Arc::new(Mutex::new(self.config.lock().unwrap().clone())),
+            config_watch: Arc::new(tx),
         }
     }
 
@@ -1284,6 +1503,7 @@ impl TomlConfigLoader {
     pub(crate) fn replace_active(&self, candidate: &Self) {
         let config = candidate.config.lock().unwrap().clone();
         *self.config.lock().unwrap() = config;
+        self.bump_watch();
     }
     pub fn new_from_str(config_str: &str) -> Result<Self, anyhow::Error> {
         Self::new_from_str_with_source("inline config", config_str)
@@ -1416,6 +1636,8 @@ impl TomlConfigLoader {
             .is_some_and(|secret| !secret.is_empty());
         validate_flags_with_network_secret(&flags, has_network_secret)
             .map_err(|err| anyhow::anyhow!("invalid flags: {err:#}"))?;
+        validate_proxy_networks(config.proxy_network.as_deref().unwrap_or_default())?;
+        validate_delegate_pools(config.delegate.as_deref().unwrap_or_default())?;
         validate_notes(config.note.as_deref().unwrap_or_default())?;
         validate_offline_retention(
             config
@@ -1468,8 +1690,10 @@ impl TomlConfigLoader {
             ));
         }
 
+        let (tx, _) = tokio::sync::watch::channel(0u64);
         let config = TomlConfigLoader {
             config: Arc::new(Mutex::new(config)),
+            config_watch: Arc::new(tx),
         };
 
         let old_ns = config.get_network_identity();
@@ -1655,41 +1879,31 @@ impl ConfigLoader for TomlConfigLoader {
         self.config.lock().unwrap().ipv6 = addr.map(|addr| addr.to_string());
     }
 
-    fn get_ipv6_public_addr_provider(&self) -> bool {
+    fn get_accept_delegated(&self) -> bool {
         self.config
             .lock()
             .unwrap()
-            .ipv6_public_addr_provider
+            .accept_delegated
             .unwrap_or_default()
     }
 
-    fn set_ipv6_public_addr_provider(&self, enabled: bool) {
-        self.config.lock().unwrap().ipv6_public_addr_provider = Some(enabled);
+    fn set_accept_delegated(&self, enabled: bool) {
+        self.config.lock().unwrap().accept_delegated = Some(enabled);
+        self.bump_watch();
     }
 
-    fn get_ipv6_public_addr_auto(&self) -> bool {
+    fn get_delegate_pools(&self) -> Vec<DelegatePoolConfig> {
         self.config
             .lock()
             .unwrap()
-            .ipv6_public_addr_auto
+            .delegate
+            .clone()
             .unwrap_or_default()
     }
 
-    fn set_ipv6_public_addr_auto(&self, enabled: bool) {
-        self.config.lock().unwrap().ipv6_public_addr_auto = Some(enabled);
-    }
-
-    fn get_ipv6_public_addr_prefix(&self) -> Option<cidr::Ipv6Cidr> {
-        let locked_config = self.config.lock().unwrap();
-        locked_config
-            .ipv6_public_addr_prefix
-            .as_ref()
-            .and_then(|s| s.parse().ok())
-    }
-
-    fn set_ipv6_public_addr_prefix(&self, prefix: Option<cidr::Ipv6Cidr>) {
-        self.config.lock().unwrap().ipv6_public_addr_prefix =
-            prefix.map(|prefix| prefix.to_string());
+    fn set_delegate_pools(&self, pools: Vec<DelegatePoolConfig>) {
+        self.config.lock().unwrap().delegate = (!pools.is_empty()).then_some(pools);
+        self.bump_watch();
     }
 
     fn get_dhcp(&self) -> bool {
@@ -1702,21 +1916,28 @@ impl ConfigLoader for TomlConfigLoader {
 
     fn add_proxy_cidr(
         &self,
-        cidr: cidr::Ipv4Cidr,
-        mapped_cidr: Option<cidr::Ipv4Cidr>,
+        cidr: cidr::IpCidr,
+        mapped_cidr: Option<cidr::IpCidr>,
     ) -> Result<(), anyhow::Error> {
         let mut locked_config = self.config.lock().unwrap();
         if locked_config.proxy_network.is_none() {
             locked_config.proxy_network = Some(vec![]);
         }
-        if let Some(mapped_cidr) = mapped_cidr.as_ref()
-            && cidr.network_length() != mapped_cidr.network_length()
-        {
-            return Err(anyhow::anyhow!(
-                "Mapped CIDR must have the same network length as the original CIDR: {} != {}",
-                cidr.network_length(),
-                mapped_cidr.network_length()
-            ));
+        if let Some(mapped_cidr) = mapped_cidr.as_ref() {
+            if cidr.is_ipv4() != mapped_cidr.is_ipv4() {
+                return Err(anyhow::anyhow!(
+                    "Mapped CIDR must have the same IP family as the original CIDR: {} vs {}",
+                    cidr,
+                    mapped_cidr
+                ));
+            }
+            if cidr.network_length() != mapped_cidr.network_length() {
+                return Err(anyhow::anyhow!(
+                    "Mapped CIDR must have the same network length as the original CIDR: {} != {}",
+                    cidr.network_length(),
+                    mapped_cidr.network_length()
+                ));
+            }
         }
         // insert if no duplicate
         if !locked_config
@@ -1736,24 +1957,32 @@ impl ConfigLoader for TomlConfigLoader {
                     allow: None,
                 });
         }
+        drop(locked_config);
+        self.bump_watch();
         Ok(())
     }
 
-    fn remove_proxy_cidr(&self, cidr: cidr::Ipv4Cidr) {
+    fn remove_proxy_cidr(&self, cidr: cidr::IpCidr) {
         let mut locked_config = self.config.lock().unwrap();
         if let Some(proxy_cidrs) = &mut locked_config.proxy_network {
             proxy_cidrs.retain(|c| c.cidr != cidr);
         }
+        drop(locked_config);
+        self.bump_watch();
     }
 
     fn clear_proxy_cidrs(&self) {
         let mut locked_config = self.config.lock().unwrap();
         locked_config.proxy_network = None;
+        drop(locked_config);
+        self.bump_watch();
     }
 
     fn set_proxy_cidrs(&self, proxy_cidrs: Vec<ProxyNetworkConfig>) {
         let mut locked_config = self.config.lock().unwrap();
         locked_config.proxy_network = (!proxy_cidrs.is_empty()).then_some(proxy_cidrs);
+        drop(locked_config);
+        self.bump_watch();
     }
 
     fn get_proxy_cidrs(&self) -> Vec<ProxyNetworkConfig> {
@@ -1764,6 +1993,10 @@ impl ConfigLoader for TomlConfigLoader {
             .as_ref()
             .cloned()
             .unwrap_or_default()
+    }
+
+    fn config_watch(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.config_watch.subscribe()
     }
 
     fn get_id(&self) -> uuid::Uuid {
@@ -1841,12 +2074,13 @@ impl ConfigLoader for TomlConfigLoader {
         self.config.lock().unwrap().flags = flags;
     }
 
-    fn get_routes(&self) -> Option<Vec<cidr::Ipv4Cidr>> {
+    fn get_routes(&self) -> Option<Vec<cidr::IpCidr>> {
         self.config.lock().unwrap().routes.clone()
     }
 
-    fn set_routes(&self, routes: Option<Vec<cidr::Ipv4Cidr>>) {
+    fn set_routes(&self, routes: Option<Vec<cidr::IpCidr>>) {
         self.config.lock().unwrap().routes = routes;
+        self.bump_watch();
     }
 
     fn get_socks5_portal(&self) -> Option<url::Url> {
@@ -2861,21 +3095,43 @@ members = ["admin"]
 
     fn test_ipv6_public_addr_config_roundtrip() {
         let config = TomlConfigLoader::default();
-        let prefix: cidr::Ipv6Cidr = "2001:db8:100::/64".parse().unwrap();
+        config.set_accept_delegated(true);
+        config.set_delegate_pools(vec![
+            DelegatePoolConfig {
+                name: Some("wan-v6".into()),
+                cidr: "2001:db8:100::/64".into(),
+                prefix_len: Some(128),
+                exclude: vec!["2001:db8:100::1/128".into()],
+                auto: true,
+                default_route: true,
+                proxy_ndp: Some(true),
+                proxy_arp: false,
+                assignments: vec!["peerA=2001:db8:100::10/128".into()],
+            },
+            DelegatePoolConfig {
+                name: Some("lan-v4".into()),
+                cidr: "192.168.50.0/24".into(),
+                prefix_len: Some(32),
+                exclude: vec!["192.168.50.1/32".into()],
+                auto: false,
+                default_route: false,
+                proxy_ndp: None,
+                proxy_arp: true,
+                assignments: vec!["peerA=192.168.50.10/32".into()],
+            },
+        ]);
+        config
+            .add_proxy_cidr("fd00:10::/64".parse().unwrap(), None)
+            .unwrap();
 
-        config.set_ipv6_public_addr_provider(true);
-        config.set_ipv6_public_addr_auto(true);
-        config.set_ipv6_public_addr_prefix(Some(prefix));
-
-        assert!(config.get_ipv6_public_addr_provider());
-        assert!(config.get_ipv6_public_addr_auto());
-        assert_eq!(config.get_ipv6_public_addr_prefix(), Some(prefix));
+        assert!(config.get_accept_delegated());
+        assert_eq!(config.get_delegate_pools().len(), 2);
 
         let dumped = config.dump();
         let loaded = TomlConfigLoader::new_from_str(&dumped).unwrap();
-        assert!(loaded.get_ipv6_public_addr_provider());
-        assert!(loaded.get_ipv6_public_addr_auto());
-        assert_eq!(loaded.get_ipv6_public_addr_prefix(), Some(prefix));
+        assert!(loaded.get_accept_delegated());
+        assert_eq!(loaded.get_delegate_pools(), config.get_delegate_pools());
+        assert_eq!(loaded.get_proxy_cidrs(), config.get_proxy_cidrs());
     }
 
     #[tokio::test]

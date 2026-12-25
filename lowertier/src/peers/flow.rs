@@ -11,7 +11,7 @@ use crate::{
     common::PeerId,
     tunnel::{
         batch::PacketBatch,
-        packet_def::{PacketType, ZCPacket, ethernet_network_metadata},
+        packet_def::{ControlClass, PacketType, ZCPacket, ethernet_network_metadata},
     },
 };
 
@@ -114,7 +114,7 @@ fn hash_ipv6(hasher: &mut StableFlowHasher, packet: &[u8]) -> bool {
     let mut fragment_id = None;
     for _ in 0..8 {
         match next_header {
-            0 | 43 | 60 => {
+            0 | 43 | 60 | 135 | 139 | 140 => {
                 if packet.len() < offset + 2 {
                     return false;
                 }
@@ -258,7 +258,14 @@ fn critical_ipv4_control(packet: &[u8]) -> bool {
         || (protocol == 17 && udp_ports_are(payload, 67, 68))
 }
 
-fn ipv6_upper_layer(mut packet: &[u8]) -> Option<(u8, &[u8])> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Ipv6UpperLayer<'a> {
+    pub(crate) next_header: u8,
+    pub(crate) payload: &'a [u8],
+    pub(crate) non_initial_fragment: bool,
+}
+
+pub(crate) fn ipv6_upper_layer(mut packet: &[u8]) -> Option<Ipv6UpperLayer<'_>> {
     if packet.len() < 40 || packet[0] >> 4 != 6 {
         return None;
     }
@@ -266,7 +273,9 @@ fn ipv6_upper_layer(mut packet: &[u8]) -> Option<(u8, &[u8])> {
     packet = &packet[40..];
     for _ in 0..8 {
         match next_header {
-            0 | 43 | 60 => {
+            // Hop-by-Hop (0), Routing (43), Destination Options (60),
+            // Mobility (135), HIP (139), Shim6 (140).
+            0 | 43 | 60 | 135 | 139 | 140 => {
                 if packet.len() < 2 {
                     return None;
                 }
@@ -277,17 +286,23 @@ fn ipv6_upper_layer(mut packet: &[u8]) -> Option<(u8, &[u8])> {
                 next_header = packet[0];
                 packet = &packet[header_len..];
             }
+            // Fragment (44): fixed 8-byte header. Non-zero fragment offset carries no L4 header.
             44 => {
                 if packet.len() < 8 {
                     return None;
                 }
                 let fragment = u16::from_be_bytes([packet[2], packet[3]]);
-                if fragment & 0xfff8 != 0 {
-                    return None;
-                }
                 next_header = packet[0];
                 packet = &packet[8..];
+                if fragment & 0xfff8 != 0 {
+                    return Some(Ipv6UpperLayer {
+                        next_header,
+                        payload: &[],
+                        non_initial_fragment: true,
+                    });
+                }
             }
+            // Authentication Header (51).
             51 => {
                 if packet.len() < 2 {
                     return None;
@@ -299,7 +314,13 @@ fn ipv6_upper_layer(mut packet: &[u8]) -> Option<(u8, &[u8])> {
                 next_header = packet[0];
                 packet = &packet[header_len..];
             }
-            _ => return Some((next_header, packet)),
+            _ => {
+                return Some(Ipv6UpperLayer {
+                    next_header,
+                    payload: packet,
+                    non_initial_fragment: false,
+                });
+            }
         }
     }
     None
@@ -313,11 +334,14 @@ fn critical_ipv6_control(packet: &[u8]) -> bool {
     if high_priority_dscp(traffic_class >> 2) {
         return true;
     }
-    let Some((next_header, payload)) = ipv6_upper_layer(packet) else {
+    let Some(upper) = ipv6_upper_layer(packet) else {
         return false;
     };
-    critical_transport_control(next_header, payload)
-        || (next_header == 17 && udp_ports_are(payload, 546, 547))
+    if upper.non_initial_fragment {
+        return false;
+    }
+    critical_transport_control(upper.next_header, upper.payload)
+        || (upper.next_header == 17 && udp_ports_are(upper.payload, 546, 547))
 }
 
 pub(crate) fn is_critical_l2_control(frame: &[u8]) -> bool {
@@ -341,10 +365,16 @@ pub(crate) fn is_critical_l3_control(packet: &[u8]) -> bool {
 }
 
 pub(crate) fn stamp_critical_control(packet: &mut ZCPacket) -> bool {
+    match packet.control_class() {
+        ControlClass::Critical => return true,
+        ControlClass::Normal => return false,
+        ControlClass::Unchecked => {}
+    }
     let Some(header) = packet.peer_manager_header() else {
         return false;
     };
     if header.is_critical_l2_control() {
+        packet.set_control_class(ControlClass::Critical);
         return true;
     }
     if header.is_encrypted() {
@@ -360,8 +390,13 @@ pub(crate) fn stamp_critical_control(packet: &mut ZCPacket) -> bool {
         }
         _ => false,
     };
-    if critical && let Some(header) = packet.mut_peer_manager_header() {
-        header.set_critical_l2_control(true);
+    if critical {
+        if let Some(header) = packet.mut_peer_manager_header() {
+            header.set_critical_l2_control(true);
+        }
+        packet.set_control_class(ControlClass::Critical);
+    } else {
+        packet.set_control_class(ControlClass::Normal);
     }
     critical
 }
@@ -1241,6 +1276,37 @@ mod tests {
         nd[14 + 41] = 0;
         nd[14 + 48] = 136;
         assert!(is_critical_l2_control(&nd));
+
+        // Mobility (135), HIP (139), Shim6 (140), and Fragment (44) walk cleanly;
+        // non-initial fragments report no L4 header; chains > 8 headers fail safely.
+        let mut ext_tcp = vec![0_u8; 40 + 8 + 8 + 8 + 20];
+        ext_tcp[0] = 0x60;
+        ext_tcp[6] = 135;
+        ext_tcp[40] = 139;
+        ext_tcp[48] = 140;
+        ext_tcp[56] = 6;
+        let upper = super::ipv6_upper_layer(&ext_tcp).unwrap();
+        assert_eq!(upper.next_header, 6);
+        assert_eq!(upper.payload.len(), 20);
+        assert!(!upper.non_initial_fragment);
+
+        let mut non_initial_frag = vec![0_u8; 40 + 8 + 16];
+        non_initial_frag[0] = 0x60;
+        non_initial_frag[6] = 44;
+        non_initial_frag[40] = 6;
+        non_initial_frag[42..44].copy_from_slice(&(8_u16).to_be_bytes());
+        let upper = super::ipv6_upper_layer(&non_initial_frag).unwrap();
+        assert_eq!(upper.next_header, 6);
+        assert!(upper.non_initial_fragment);
+        assert!(upper.payload.is_empty());
+
+        let mut too_deep = vec![0_u8; 40 + 9 * 8 + 20];
+        too_deep[0] = 0x60;
+        too_deep[6] = 60;
+        for hop in 0..9 {
+            too_deep[40 + hop * 8] = if hop == 8 { 6 } else { 60 };
+        }
+        assert!(super::ipv6_upper_layer(&too_deep).is_none());
     }
 
     #[test]
@@ -1277,6 +1343,33 @@ mod tests {
             .unwrap()
             .set_encrypted(true);
         assert!(stamp_critical_control(&mut packet));
+        assert_eq!(
+            packet.control_class(),
+            crate::tunnel::packet_def::ControlClass::Critical
+        );
+
+        // Normal bulk packets cache ControlClass::Normal so repeat calls skip IP/L4 parsing,
+        // while payload or header rebuild invalidates the cache.
+        let mut ordinary = ipv4_transport(6, 50_000, 443, 0);
+        assert!(!stamp_critical_control(&mut ordinary));
+        assert_eq!(
+            ordinary.control_class(),
+            crate::tunnel::packet_def::ControlClass::Normal
+        );
+        ordinary.mut_payload_preserving_flow_hash()[22..24].copy_from_slice(&179_u16.to_be_bytes());
+        assert!(!stamp_critical_control(&mut ordinary));
+        ordinary.mut_payload()[22..24].copy_from_slice(&179_u16.to_be_bytes());
+        assert_eq!(
+            ordinary.control_class(),
+            crate::tunnel::packet_def::ControlClass::Unchecked
+        );
+        assert!(stamp_critical_control(&mut ordinary));
+        ordinary.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+        assert_eq!(
+            ordinary.control_class(),
+            crate::tunnel::packet_def::ControlClass::Unchecked
+        );
+        assert!(stamp_critical_control(&mut ordinary));
     }
 
     #[test]

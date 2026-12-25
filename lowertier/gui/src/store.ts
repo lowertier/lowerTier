@@ -2,7 +2,7 @@
 import { createMemo, createRoot, createSignal } from "solid-js";
 import { api, ApiError, setTarget, type Doc } from "./api";
 import { configured } from "./config";
-import { ipv4, numeric } from "./format";
+import { ipv4, ipv6, numeric } from "./format";
 import { currentIncarnations } from "./incarnations";
 import { aliasFor, noteFor } from "./notes";
 import { offlineRows } from "./offlineMachines";
@@ -20,6 +20,7 @@ export interface PeerRow {
   name: string;
   hostname: string;
   address: string;
+  addressV6: string;
   online: boolean;
   machineId?: string;
   lastSeen?: number;
@@ -40,6 +41,8 @@ export interface PeerRow {
   version: string;
   secure: boolean;
   subnets: string[];
+  delegatedPools: Doc[];
+  delegatedLeases: Doc[];
   raw: Doc;
 }
 
@@ -87,7 +90,13 @@ export const machines = createRoot(() => createMemo(() => {
         return offlineIds.get(identity)!;
       },
       aliasFor,
-    ).map((peer) => ({ ...peer, address: ipv4(peer.raw.route?.ipv4_addr) })),
+    ).map((peer) => ({
+      ...peer,
+      address: ipv4(peer.raw.route?.ipv4_addr),
+      addressV6: ipv6(peer.raw.route?.ipv6_addr),
+      delegatedPools: ((peer.raw.route?.delegated_pools ?? []) as Doc[]),
+      delegatedLeases: ((peer.raw.route?.delegated_leases ?? []) as Doc[]),
+    })),
   ];
 }));
 
@@ -169,6 +178,7 @@ function ingest(doc: Doc, keepHistory = true) {
       name: aliasFor(peer.peer_key ?? "") || hostname,
       hostname,
       address: ipv4(route.ipv4_addr),
+      addressV6: ipv6(route.ipv6_addr),
       online: true,
       lastSeen: at,
       retention: Number(route.offline_retention ?? DEFAULT_RETENTION),
@@ -187,6 +197,8 @@ function ingest(doc: Doc, keepHistory = true) {
       version: route.version ?? "",
       secure: peer.end_to_end_session_ready === true,
       subnets: ((route.proxy_cidrs ?? []) as string[]).filter(Boolean),
+      delegatedPools: ((route.delegated_pools ?? []) as Doc[]),
+      delegatedLeases: ((route.delegated_leases ?? []) as Doc[]),
       raw: peer,
     };
     rows.push(row);

@@ -37,9 +37,9 @@ use crate::rpc_service::control::ControlInstance;
 use super::dns_server::{MAGIC_DNS_FAKE_IP, runner::DnsRunner};
 use super::ip_proxy::IpProxy;
 use super::listeners::ListenerManager;
-use super::public_ipv6_provider::{
-    PublicIpv6ProviderReconcileTask, reconcile_public_ipv6_provider_runtime,
-    run_public_ipv6_provider_reconcile_task, validate_public_ipv6_config,
+use super::delegation_provider::{
+    DelegationProviderReconcileTask, reconcile_delegation_provider_runtime,
+    run_delegation_provider_reconcile_task, validate_delegation_config,
 };
 
 #[cfg(feature = "socks5")]
@@ -95,14 +95,14 @@ impl NicCtxContainer {
 
 #[cfg(feature = "tun")]
 type ArcNicCtx = Arc<Mutex<Option<NicCtxContainer>>>;
-type ArcPublicIpv6ProviderTaskSlot = Arc<PublicIpv6ProviderTaskSlot>;
+type ArcDelegationProviderTaskSlot = Arc<DelegationProviderTaskSlot>;
 
-struct PublicIpv6ProviderTaskSlot {
-    task: Mutex<Option<PublicIpv6ProviderReconcileTask>>,
+struct DelegationProviderTaskSlot {
+    task: Mutex<Option<DelegationProviderReconcileTask>>,
     closing: AtomicBool,
 }
 
-impl PublicIpv6ProviderTaskSlot {
+impl DelegationProviderTaskSlot {
     fn new() -> Self {
         Self {
             task: Mutex::new(None),
@@ -115,7 +115,7 @@ impl PublicIpv6ProviderTaskSlot {
         if self.closing.load(Ordering::Acquire) || task.is_some() {
             return;
         }
-        *task = run_public_ipv6_provider_reconcile_task(global_ctx);
+        *task = Some(run_delegation_provider_reconcile_task(global_ctx));
     }
 
     async fn shutdown(&self) {
@@ -125,13 +125,6 @@ impl PublicIpv6ProviderTaskSlot {
             task.shutdown().await;
         }
     }
-}
-
-async fn ensure_public_ipv6_provider_reconcile_task(
-    global_ctx: &ArcGlobalCtx,
-    task_slot: &ArcPublicIpv6ProviderTaskSlot,
-) {
-    task_slot.ensure_started(global_ctx).await;
 }
 
 pub struct InstanceRpcServerHook {
@@ -209,7 +202,7 @@ pub struct Instance {
     socks5_server: Arc<Socks5Server>,
 
     proxy_cidrs_monitor: Option<AbortOnDropHandle<()>>,
-    public_ipv6_provider_task: ArcPublicIpv6ProviderTaskSlot,
+    delegation_provider_task: ArcDelegationProviderTaskSlot,
 
     global_ctx: ArcGlobalCtx,
 }
@@ -288,7 +281,7 @@ impl Instance {
             socks5_server,
 
             proxy_cidrs_monitor: None,
-            public_ipv6_provider_task: Arc::new(PublicIpv6ProviderTaskSlot::new()),
+            delegation_provider_task: Arc::new(DelegationProviderTaskSlot::new()),
 
             global_ctx,
         }
@@ -305,9 +298,9 @@ impl Instance {
         }
     }
 
-    async fn prepare_public_ipv6_config(&self) -> Result<(), Error> {
-        validate_public_ipv6_config(&self.global_ctx)?;
-        reconcile_public_ipv6_provider_runtime(&self.global_ctx).await;
+    async fn prepare_delegation_config(&self) -> Result<(), Error> {
+        validate_delegation_config(&self.global_ctx)?;
+        reconcile_delegation_provider_runtime(&self.global_ctx).await;
         Ok(())
     }
 
@@ -549,10 +542,17 @@ impl Instance {
                     let _ = output_tx.send(Ok(()));
                 }
 
-                // NOTICE: make sure we do not hold the peer manager here,
-                while close_notifier.notified().now_or_never().is_none() {
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                    if peer_mgr.strong_count() == 0 {
+                // Wait until the NIC closes without 1s busy polling; drop-guard checks peer_mgr periodically only on wakeup.
+                tokio::select! {
+                    _ = close_notifier.notified() => {}
+                    _ = async {
+                        loop {
+                            tokio::time::sleep(Duration::from_secs(30)).await;
+                            if peer_mgr.strong_count() == 0 {
+                                break;
+                            }
+                        }
+                    } => {
                         tracing::warn!("peer manager is dropped, stop static ip check.");
                         return;
                     }
@@ -562,7 +562,7 @@ impl Instance {
     }
 
     pub async fn run(&mut self) -> Result<(), Error> {
-        self.prepare_public_ipv6_config().await?;
+        self.prepare_delegation_config().await?;
         self.listener_manager
             .lock()
             .await
@@ -570,11 +570,9 @@ impl Instance {
             .await?;
         self.listener_manager.lock().await.run().await?;
         self.peer_manager.run().await?;
-        ensure_public_ipv6_provider_reconcile_task(
-            &self.global_ctx,
-            &self.public_ipv6_provider_task,
-        )
-        .await;
+        self.delegation_provider_task
+            .ensure_started(&self.global_ctx)
+            .await;
 
         #[cfg(feature = "tun")]
         {
@@ -733,7 +731,7 @@ impl Instance {
     }
 
     pub async fn clear_resources(&mut self) {
-        self.public_ipv6_provider_task.shutdown().await;
+        self.delegation_provider_task.shutdown().await;
         self.peer_manager.clear_resources().await;
         #[cfg(feature = "tun")]
         let _ = self.nic_ctx.lock().await.take();

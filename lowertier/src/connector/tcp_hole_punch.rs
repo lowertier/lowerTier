@@ -757,6 +757,7 @@ impl Server {
                 route.as_ref().and_then(|r| r.feature_flag.as_ref()),
                 false,
                 flags.p2p_mode(),
+                !flags.relay_config().can_use_relays(),
             )
     }
     #[cfg(test)]

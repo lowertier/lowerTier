@@ -18,6 +18,7 @@ pub(super) const METHODS: &[&str] = &[
     "ListPeers",
     "ListRoutes",
     "ListPaths",
+    "GetSubnets",
     "GetL2",
     "GetDiscovery",
     "ListListeners",
@@ -474,6 +475,413 @@ impl ControlPlaneService {
         Ok(ListPathsResponse {
             paths: instance.peers()?.path_status().await,
             snapshot: Some(snapshot),
+            ..Default::default()
+        })
+    }
+
+    pub(super) async fn get_subnets_inner(
+        &self,
+        _: BaseController,
+        request: GetSubnetsRequest,
+    ) -> anyhow::Result<GetSubnetsResponse> {
+        let (_, instance) = self.resolve(request.meta.as_ref())?;
+        let context = instance.context()?;
+        let peers = instance.peers()?;
+        let snapshot = self.snapshot(&instance).await?;
+        let my_peer_id = peers.my_peer_id();
+        let my_hostname = context.get_hostname();
+        let my_key = context
+            .config
+            .get_secure_mode()
+            .and_then(|cfg| cfg.public_key().ok())
+            .map(|pk| pk.as_bytes().to_vec())
+            .unwrap_or_default();
+
+        let routes = peers.list_routes().await;
+        let peer_infos = ControlInstance::list_peers(&peers).await;
+        let direct_peers: std::collections::HashSet<u32> = peer_infos
+            .iter()
+            .filter(|peer| peer.conns.iter().any(|conn| !conn.is_closed))
+            .map(|peer| peer.peer_id)
+            .collect();
+        let identities = peers.get_peer_map().origin_auth_snapshot();
+        let route_by_peer: BTreeMap<u32, instance::Route> =
+            routes.iter().map(|r| (r.peer_id, r.clone())).collect();
+        let (_, _, control_routes) = peers.control_routes(&[]).await;
+        let path_by_peer: BTreeMap<u32, Vec<u32>> = control_routes
+            .into_iter()
+            .filter_map(|row| Some((row.route.as_ref()?.peer_id, row.path_peer_ids)))
+            .collect();
+
+        let peer_key_for = |peer_id: u32| -> Vec<u8> {
+            if peer_id == my_peer_id {
+                return my_key.clone();
+            }
+            identities
+                .lookup(peer_id)
+                .map(|id| id.noise_static_pubkey.to_vec())
+                .unwrap_or_default()
+        };
+        let hostname_for = |peer_id: u32| -> String {
+            if peer_id == my_peer_id {
+                return my_hostname.clone();
+            }
+            route_by_peer
+                .get(&peer_id)
+                .map(|r| r.hostname.clone())
+                .filter(|h| !h.is_empty())
+                .unwrap_or_else(|| format!("peer {peer_id}"))
+        };
+
+        // 1. Exported subnets (local + remote discovered) with IPv4/IPv6 family and overlap conflict detection.
+        let mut exports: Vec<ExportedSubnetInfo> = Vec::new();
+        let mut parsed_exports: Vec<(usize, cidr::IpCidr, String, u32)> = Vec::new();
+        for local in context.config.get_proxy_cidrs() {
+            let effective = local.mapped_cidr.unwrap_or(local.cidr);
+            let idx = exports.len();
+            exports.push(ExportedSubnetInfo {
+                cidr: crate::common::config::format_cidr(local.cidr),
+                mapped_cidr: local
+                    .mapped_cidr
+                    .map(crate::common::config::format_cidr)
+                    .unwrap_or_default(),
+                allow: local.allow.unwrap_or_default(),
+                family: if effective.is_ipv4() { "ipv4" } else { "ipv6" }.into(),
+                local: true,
+                owner_peer_id: my_peer_id,
+                owner_hostname: my_hostname.clone(),
+                owner_peer_key: my_key.clone(),
+                direct: true,
+                path_peer_ids: vec![my_peer_id],
+                path_index: None,
+                conflicts: Vec::new(),
+            });
+            parsed_exports.push((idx, effective, my_hostname.clone(), my_peer_id));
+        }
+
+        let configured_paths = context.get_flags().path_policy.unwrap_or_default().path;
+        for route in &routes {
+            if route.peer_id == my_peer_id {
+                continue;
+            }
+            let direct = direct_peers.contains(&route.peer_id);
+            let hops = if direct {
+                vec![my_peer_id, route.peer_id]
+            } else {
+                path_by_peer
+                    .get(&route.peer_id)
+                    .cloned()
+                    .unwrap_or_default()
+            };
+            let owner_key = peer_key_for(route.peer_id);
+            let owner_name = hostname_for(route.peer_id);
+            for cidr_str in &route.proxy_cidrs {
+                let Ok(parsed) = cidr_str.parse::<cidr::IpCidr>() else {
+                    continue;
+                };
+                let path_index = configured_paths
+                    .iter()
+                    .position(|rule| rule.to.trim() == cidr_str.trim())
+                    .map(|idx| idx as u32);
+                let idx = exports.len();
+                exports.push(ExportedSubnetInfo {
+                    cidr: cidr_str.clone(),
+                    mapped_cidr: String::new(),
+                    allow: Vec::new(),
+                    family: if parsed.is_ipv4() { "ipv4" } else { "ipv6" }.into(),
+                    local: false,
+                    owner_peer_id: route.peer_id,
+                    owner_hostname: owner_name.clone(),
+                    owner_peer_key: owner_key.clone(),
+                    direct,
+                    path_peer_ids: hops.clone(),
+                    path_index,
+                    conflicts: Vec::new(),
+                });
+                parsed_exports.push((idx, parsed, owner_name.clone(), route.peer_id));
+            }
+        }
+        // Detect CIDR overlaps between different owners.
+        for i in 0..parsed_exports.len() {
+            for j in (i + 1)..parsed_exports.len() {
+                let (idx_a, cidr_a, ref host_a, peer_a) = parsed_exports[i];
+                let (idx_b, cidr_b, ref host_b, peer_b) = parsed_exports[j];
+                if peer_a != peer_b
+                    && crate::peers::subnet_delegation::cidrs_overlap(cidr_a, cidr_b)
+                {
+                    exports[idx_a]
+                        .conflicts
+                        .push(format!("overlaps {cidr_b} on {host_b}"));
+                    exports[idx_b]
+                        .conflicts
+                        .push(format!("overlaps {cidr_a} on {host_a}"));
+                }
+            }
+        }
+
+        // 2. Delegation pools (local + remote advertised) and active/static leases.
+        let mut pools: Vec<DelegationPoolStatus> = Vec::new();
+        let mut mesh_leases: Vec<DelegatedLeaseRecord> = Vec::new();
+        let local_pools = peers.get_local_delegation_pools().await;
+
+        for local_pool in local_pools {
+            let resolved_cidr = local_pool.pool.cidr;
+            let family = match resolved_cidr {
+                Some(cidr::IpCidr::V4(_)) => "ipv4",
+                Some(cidr::IpCidr::V6(_)) => "ipv6",
+                None => "ipv6",
+            };
+            let mut lease_records: Vec<DelegatedLeaseRecord> = Vec::new();
+            let mut matched_static_cidrs = std::collections::HashSet::new();
+            let mut static_slots = 0u64;
+            let mut dynamic_slots = 0u64;
+
+            for lease in &local_pool.leases {
+                if lease.is_static {
+                    static_slots += 1;
+                    matched_static_cidrs.insert(lease.cidr);
+                } else {
+                    dynamic_slots += 1;
+                }
+                let assignee_ref = local_pool
+                    .pool
+                    .assignments
+                    .iter()
+                    .find(|(_, c)| *c == lease.cidr)
+                    .map(|(r, _)| r.clone())
+                    .unwrap_or_default();
+                let record = DelegatedLeaseRecord {
+                    pool_name: local_pool.pool.name.clone(),
+                    pool_cidr: crate::common::config::format_cidr(lease.pool_cidr),
+                    cidr: crate::common::config::format_cidr(lease.cidr),
+                    family: if lease.cidr.is_ipv4() { "ipv4" } else { "ipv6" }.into(),
+                    provider_peer_id: my_peer_id,
+                    provider_hostname: my_hostname.clone(),
+                    assignee_peer_id: lease.peer_id,
+                    assignee_hostname: hostname_for(lease.peer_id),
+                    assignee_peer_key: if lease.peer_key.is_empty() {
+                        peer_key_for(lease.peer_id)
+                    } else {
+                        lease.peer_key.clone()
+                    },
+                    assignee_ref,
+                    is_static: lease.is_static,
+                    active: true,
+                    default_route: lease.default_route,
+                    valid_until_unix_ms: lease
+                        .valid_until
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_millis().min(i64::MAX as u128) as i64),
+                };
+                lease_records.push(record);
+            }
+            // Include static pins whose assignee is currently offline/unleased so UI displays all pins.
+            for (peer_ref, assigned_cidr) in &local_pool.pool.assignments {
+                if matched_static_cidrs.contains(assigned_cidr) {
+                    continue;
+                }
+                static_slots += 1;
+                lease_records.push(DelegatedLeaseRecord {
+                    pool_name: local_pool.pool.name.clone(),
+                    pool_cidr: resolved_cidr
+                        .map(crate::common::config::format_cidr)
+                        .unwrap_or_default(),
+                    cidr: crate::common::config::format_cidr(*assigned_cidr),
+                    family: if assigned_cidr.is_ipv4() {
+                        "ipv4"
+                    } else {
+                        "ipv6"
+                    }
+                    .into(),
+                    provider_peer_id: my_peer_id,
+                    provider_hostname: my_hostname.clone(),
+                    assignee_peer_id: 0,
+                    assignee_hostname: String::new(),
+                    assignee_peer_key: Vec::new(),
+                    assignee_ref: peer_ref.clone(),
+                    is_static: true,
+                    active: false,
+                    default_route: local_pool.pool.config.default_route,
+                    valid_until_unix_ms: 0,
+                });
+            }
+
+            pools.push(DelegationPoolStatus {
+                name: local_pool.pool.name.clone(),
+                cidr: local_pool.pool.config.cidr.clone(),
+                resolved_cidr: resolved_cidr
+                    .map(crate::common::config::format_cidr)
+                    .unwrap_or_default(),
+                family: family.into(),
+                prefix_len: u32::from(local_pool.pool.unit_prefix_len),
+                exclude: local_pool.pool.config.exclude.clone(),
+                auto: local_pool.pool.config.auto,
+                default_route: local_pool.pool.config.default_route,
+                proxy_ndp: local_pool
+                    .pool
+                    .config
+                    .proxy_ndp
+                    .unwrap_or(family == "ipv6"),
+                proxy_arp: local_pool.pool.config.proxy_arp,
+                local: true,
+                provider_peer_id: my_peer_id,
+                provider_hostname: my_hostname.clone(),
+                state: local_pool.state,
+                status_detail: local_pool.status_detail,
+                total_slots: local_pool.pool.total_slots().to_string(),
+                used_slots: static_slots.saturating_add(dynamic_slots),
+                static_slots,
+                dynamic_slots,
+                leases: lease_records,
+            });
+        }
+
+        // Collect all remote advertised pools and mesh-wide delegated leases from peer routes.
+        for route in &routes {
+            if route.peer_id == my_peer_id {
+                continue;
+            }
+            let owner_name = hostname_for(route.peer_id);
+            let owner_key = peer_key_for(route.peer_id);
+            for lease in &route.delegated_leases {
+                let family = lease
+                    .cidr
+                    .parse::<cidr::IpCidr>()
+                    .map(|c| if c.is_ipv4() { "ipv4" } else { "ipv6" })
+                    .unwrap_or("ipv6");
+                mesh_leases.push(DelegatedLeaseRecord {
+                    pool_name: lease.pool_name.clone(),
+                    pool_cidr: lease.pool_cidr.clone(),
+                    cidr: lease.cidr.clone(),
+                    family: family.into(),
+                    provider_peer_id: lease.provider_peer_id,
+                    provider_hostname: hostname_for(lease.provider_peer_id),
+                    assignee_peer_id: route.peer_id,
+                    assignee_hostname: owner_name.clone(),
+                    assignee_peer_key: owner_key.clone(),
+                    assignee_ref: String::new(),
+                    is_static: lease.is_static,
+                    active: true,
+                    default_route: lease.default_route,
+                    valid_until_unix_ms: 0,
+                });
+            }
+            for adv in &route.delegated_pools {
+                let parsed = adv.cidr.parse::<cidr::IpCidr>().ok();
+                let family = parsed
+                    .map(|c| if c.is_ipv4() { "ipv4" } else { "ipv6" })
+                    .unwrap_or("ipv6");
+                let total_slots = parsed
+                    .map(|c| {
+                        let shift = adv.prefix_len.saturating_sub(u32::from(c.network_length()));
+                        let raw = if shift >= 128 { u128::MAX } else { 1u128 << shift };
+                        match c {
+                            cidr::IpCidr::V4(v4) if adv.prefix_len == 32 && v4.network_length() < 31 => {
+                                raw.saturating_sub(2)
+                            }
+                            cidr::IpCidr::V6(v6) if adv.prefix_len == 128 && v6.network_length() < 127 => {
+                                raw.saturating_sub(1)
+                            }
+                            _ => raw,
+                        }
+                    })
+                    .unwrap_or(0);
+                let matching_leases: Vec<DelegatedLeaseRecord> = routes
+                    .iter()
+                    .flat_map(|r| {
+                        r.delegated_leases
+                            .iter()
+                            .filter(|l| {
+                                l.provider_peer_id == route.peer_id && l.pool_name == adv.pool_name
+                            })
+                            .map(|l| DelegatedLeaseRecord {
+                                pool_name: l.pool_name.clone(),
+                                pool_cidr: l.pool_cidr.clone(),
+                                cidr: l.cidr.clone(),
+                                family: family.into(),
+                                provider_peer_id: route.peer_id,
+                                provider_hostname: owner_name.clone(),
+                                assignee_peer_id: r.peer_id,
+                                assignee_hostname: hostname_for(r.peer_id),
+                                assignee_peer_key: peer_key_for(r.peer_id),
+                                assignee_ref: String::new(),
+                                is_static: l.is_static,
+                                active: true,
+                                default_route: l.default_route,
+                                valid_until_unix_ms: 0,
+                            })
+                    })
+                    .collect();
+                let static_slots = matching_leases.iter().filter(|l| l.is_static).count() as u64;
+                let dynamic_slots = matching_leases.iter().filter(|l| !l.is_static).count() as u64;
+                pools.push(DelegationPoolStatus {
+                    name: adv.pool_name.clone(),
+                    cidr: adv.cidr.clone(),
+                    resolved_cidr: adv.cidr.clone(),
+                    family: family.into(),
+                    prefix_len: adv.prefix_len,
+                    exclude: Vec::new(),
+                    auto: adv.auto,
+                    default_route: adv.default_route,
+                    proxy_ndp: false,
+                    proxy_arp: false,
+                    local: false,
+                    provider_peer_id: route.peer_id,
+                    provider_hostname: owner_name.clone(),
+                    state: "active".into(),
+                    status_detail: String::new(),
+                    total_slots: total_slots.to_string(),
+                    used_slots: static_slots + dynamic_slots,
+                    static_slots,
+                    dynamic_slots,
+                    leases: matching_leases,
+                });
+            }
+        }
+
+        // 3. Local node's own client leases.
+        let my_leases: Vec<DelegatedLeaseRecord> = peers
+            .get_my_delegated_leases()
+            .await
+            .into_iter()
+            .map(|lease| DelegatedLeaseRecord {
+                pool_name: lease.pool_name,
+                pool_cidr: crate::common::config::format_cidr(lease.pool_cidr),
+                cidr: crate::common::config::format_cidr(lease.cidr),
+                family: if lease.cidr.is_ipv4() { "ipv4" } else { "ipv6" }.into(),
+                provider_peer_id: lease.provider_peer_id,
+                provider_hostname: hostname_for(lease.provider_peer_id),
+                assignee_peer_id: my_peer_id,
+                assignee_hostname: my_hostname.clone(),
+                assignee_peer_key: my_key.clone(),
+                assignee_ref: String::new(),
+                is_static: lease.is_static,
+                active: true,
+                default_route: lease.default_route,
+                valid_until_unix_ms: lease
+                    .valid_until
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_millis().min(i64::MAX as u128) as i64),
+            })
+            .collect();
+        mesh_leases.extend(my_leases.iter().cloned());
+
+        let manual_routes = context
+            .config
+            .get_routes()
+            .unwrap_or_default()
+            .into_iter()
+            .map(crate::common::config::format_cidr)
+            .collect();
+
+        Ok(GetSubnetsResponse {
+            snapshot: Some(snapshot),
+            accept_delegated: context.config.get_accept_delegated(),
+            manual_routes,
+            exports,
+            pools,
+            my_leases,
+            mesh_leases,
             ..Default::default()
         })
     }

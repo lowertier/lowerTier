@@ -1,7 +1,7 @@
 use std::{
     sync::{
         Arc,
-        atomic::{AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, Ordering},
     },
     time::Duration,
 };
@@ -9,9 +9,9 @@ use std::{
 use quanta::Instant;
 use rand::{Rng, thread_rng};
 use tokio::{
-    sync::broadcast,
+    sync::{Notify, broadcast},
     task::JoinSet,
-    time::{Interval, timeout},
+    time::timeout,
 };
 use tracing::Instrument;
 
@@ -30,10 +30,7 @@ struct PingIntervalController {
     throughput: Arc<Throughput>,
     loss_counter: Arc<AtomicU32>,
 
-    interval: Interval,
-
-    logic_time: u64,
-    last_send_logic_time: u64,
+    last_send_at: Option<tokio::time::Instant>,
 
     backoff_idx: i32,
     max_backoff_idx: i32,
@@ -46,8 +43,7 @@ impl std::fmt::Debug for PingIntervalController {
         f.debug_struct("PingIntervalController")
             .field("throughput", &self.throughput)
             .field("loss_counter", &self.loss_counter)
-            .field("logic_time", &self.logic_time)
-            .field("last_send_logic_time", &self.last_send_logic_time)
+            .field("last_send_at", &self.last_send_at)
             .field("backoff_idx", &self.backoff_idx)
             .field("max_backoff_idx", &self.max_backoff_idx)
             .field("last_throughput", &self.last_throughput)
@@ -62,20 +58,13 @@ impl PingIntervalController {
         Self {
             throughput,
             loss_counter,
-            interval: tokio::time::interval(Duration::from_secs(1)),
-            logic_time: 0,
-            last_send_logic_time: 0,
+            last_send_at: None,
 
             backoff_idx: 0,
             max_backoff_idx: 5,
 
             last_throughput,
         }
-    }
-
-    async fn tick(&mut self) {
-        self.interval.tick().await;
-        self.logic_time += 1;
     }
 
     fn tx_increase(&self) -> bool {
@@ -86,7 +75,7 @@ impl PingIntervalController {
         self.throughput.rx_packets() > self.last_throughput.rx_packets()
     }
 
-    fn should_send_ping(&mut self) -> bool {
+    fn refresh_backoff(&mut self) {
         if self.loss_counter.load(Ordering::Relaxed) > 0 {
             self.backoff_idx = 0;
         } else if self.tx_increase() && !self.rx_increase() {
@@ -95,11 +84,13 @@ impl PingIntervalController {
         }
 
         self.last_throughput = (*self.throughput).clone();
+    }
 
-        if (self.logic_time - self.last_send_logic_time) < (1 << self.backoff_idx) {
-            return false;
-        }
+    fn current_interval(&self) -> Duration {
+        Duration::from_secs(1_u64 << self.backoff_idx)
+    }
 
+    fn record_ping_sent(&mut self, now: tokio::time::Instant) {
         self.backoff_idx = std::cmp::min(self.backoff_idx + 1, self.max_backoff_idx);
 
         // use this makes two peers not pingpong at the same time
@@ -107,8 +98,39 @@ impl PingIntervalController {
             self.backoff_idx -= 1;
         }
 
-        self.last_send_logic_time = self.logic_time;
-        true
+        self.last_send_at = Some(now);
+    }
+
+    /// Sleep directly until the next ping is due, waking immediately on stop or loss events.
+    async fn wait_next_ping(&mut self, stopped: &AtomicBool, wakeup: &Notify) -> bool {
+        loop {
+            let notified = wakeup.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+
+            if stopped.load(Ordering::Acquire) {
+                return false;
+            }
+
+            let now = tokio::time::Instant::now();
+            self.refresh_backoff();
+
+            let Some(last_send_at) = self.last_send_at else {
+                self.record_ping_sent(now);
+                return true;
+            };
+
+            let deadline = last_send_at + self.current_interval();
+            if now >= deadline {
+                self.record_ping_sent(now);
+                return true;
+            }
+
+            tokio::select! {
+                _ = tokio::time::sleep_until(deadline) => {}
+                _ = notified => {}
+            }
+        }
     }
 }
 
@@ -247,30 +269,28 @@ impl PeerConnPinger {
         // disconnect the connection if lost 15 pingpong consecutively
         let loss_counter = Arc::new(AtomicU32::new(0));
 
-        let stopped = Arc::new(AtomicU32::new(0));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let wakeup_notify = Arc::new(Notify::new());
 
-        // generate a pingpong task every 200ms
         let mut pingpong_tasks = JoinSet::new();
         let ctrl_resp_sender = self.ctrl_sender.clone();
         let stopped_clone = stopped.clone();
+        let wakeup_notify_clone = wakeup_notify.clone();
         let mut controller =
             PingIntervalController::new(self.throughput_stats.clone(), loss_counter.clone());
         self.tasks.spawn(
             async move {
                 let mut req_seq = 0;
                 loop {
-                    controller.tick().await;
-
-                    if stopped_clone.load(Ordering::Relaxed) != 0 {
+                    if !controller
+                        .wait_next_ping(&stopped_clone, &wakeup_notify_clone)
+                        .await
+                    {
                         return Ok(());
                     }
 
                     while pingpong_tasks.len() > 5 {
                         pingpong_tasks.join_next().await;
-                    }
-
-                    if !controller.should_send_ping() {
-                        continue;
                     }
 
                     tracing::debug!(
@@ -282,12 +302,11 @@ impl PeerConnPinger {
 
                     let sink = sink.clone();
                     let control_metrics = control_metrics.clone();
-                    let receiver = ctrl_resp_sender.subscribe();
+                    let mut receiver = ctrl_resp_sender.subscribe();
                     let ping_res_sender = ping_res_sender.clone();
                     let rx_packets_at_start = controller.throughput.rx_packets();
                     let tx_data_packets_at_start = controller.throughput.tx_data_packets();
                     pingpong_tasks.spawn(async move {
-                        let mut receiver = receiver.resubscribe();
                         let result = Self::do_pingpong_once(
                             my_node_id,
                             peer_id,
@@ -338,6 +357,9 @@ impl PeerConnPinger {
                     .as_ref()
                     .is_some_and(|signal| signal.load(Ordering::Acquire)),
             );
+            if loss_counter.load(Ordering::Relaxed) > 0 {
+                wakeup_notify.notify_one();
+            }
 
             let loss_rate_1: f64 = loss_rate_stats_1.get_latency_us();
 
@@ -378,7 +400,59 @@ impl PeerConnPinger {
                 .store((loss_rate_1 * 100.0) as u32, Ordering::Relaxed);
         }
 
-        stopped.store(1, Ordering::Relaxed);
+        stopped.store(true, Ordering::Release);
+        wakeup_notify.notify_one();
         ping_res_receiver.close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn ping_interval_controller_sleeps_until_deadline_and_wakes_on_loss_or_stop() {
+        let throughput = Arc::new(Throughput::new());
+        let loss_counter = Arc::new(AtomicU32::new(0));
+        let stopped = Arc::new(AtomicBool::new(false));
+        let wakeup = Arc::new(Notify::new());
+        let mut controller = PingIntervalController::new(throughput, loss_counter.clone());
+
+        // First ping fires immediately and advances backoff to 2s.
+        let started = tokio::time::Instant::now();
+        assert!(controller.wait_next_ping(&stopped, &wakeup).await);
+        assert!(started.elapsed() < Duration::from_millis(200));
+        assert_eq!(controller.current_interval(), Duration::from_secs(2));
+
+        // Simulate a long backoff (32s) whose 1s loss interval has already elapsed:
+        // signaling loss must wake sleep_until immediately rather than waiting 32s.
+        controller.backoff_idx = controller.max_backoff_idx;
+        controller.last_send_at = Some(tokio::time::Instant::now() - Duration::from_secs(2));
+        let loss_wakeup = wakeup.clone();
+        let loss_trigger = loss_counter.clone();
+        let notifier = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            loss_trigger.store(1, Ordering::Relaxed);
+            loss_wakeup.notify_one();
+        });
+        let loss_started = tokio::time::Instant::now();
+        assert!(controller.wait_next_ping(&stopped, &wakeup).await);
+        notifier.await.unwrap();
+        assert!(loss_started.elapsed() < Duration::from_millis(500));
+
+        // Stop must interrupt a pending sleep immediately.
+        loss_counter.store(0, Ordering::Relaxed);
+        controller.backoff_idx = controller.max_backoff_idx;
+        let stop_wakeup = wakeup.clone();
+        let stop_flag = stopped.clone();
+        let stopper = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            stop_flag.store(true, Ordering::Release);
+            stop_wakeup.notify_one();
+        });
+        let stop_started = tokio::time::Instant::now();
+        assert!(!controller.wait_next_ping(&stopped, &wakeup).await);
+        stopper.await.unwrap();
+        assert!(stop_started.elapsed() < Duration::from_millis(500));
     }
 }

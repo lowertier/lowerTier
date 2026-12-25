@@ -70,7 +70,7 @@ The default burst holds one second of traffic or one 256 KiB packet, whichever i
 
 Nodes that run an older version without `relay_semantics_v1` stay reachable as endpoints but cannot carry transit.
 
-## Exit nodes and subnets
+## Exit nodes, subnets, and IP delegation
 
 A node becomes an exit for internet traffic with `routes.serve_exit = true`.
 Other nodes send internet traffic through it with a path:
@@ -81,14 +81,39 @@ to = "internet"
 gateway = "<exit peer key or virtual IP>"
 ```
 
-A node shares a local subnet with `[[export]]` (see [configuration](configuration.md#subnets-forwards-and-access)).
-Peers route to it automatically.
+A node shares a local IPv4 or IPv6 subnet with `[[export]]` (see [configuration](configuration.md#subnets-forwards-and-access)).
+Peers route to it automatically, or can restrict installed OS routes with `routes.manual` (accepting both IPv4 and IPv6 CIDRs).
+
+A node can also delegate individual IPv4/IPv6 addresses or sub-prefixes from a range it owns using `[[delegate]]` pools:
+
+```toml
+[[delegate]]
+name = "dmz-v4"
+cidr = "192.168.50.0/24"
+prefix_len = 32
+exclude = ["192.168.50.1/32"]
+auto = false
+proxy_arp = true
+assignments = ["<peer public key>=192.168.50.10/32"]
+
+[[delegate]]
+name = "site-v6"
+cidr = "2001:db8:ab00::/56" # or "auto" on Linux for an ISP-delegated IPv6 prefix
+prefix_len = 64
+auto = true
+default_route = true
+proxy_ndp = true
+```
+
+Receiving peers enable `address.accept_delegated = true` (live) to accept pinned static assignments or automatic leases, install the delegated address/prefix on their TUN device, and advertise it back across the mesh so peers route directly to it while traffic to the rest of the delegated range returns through the delegating provider.
 
 For IP traffic, a node picks routes in this order:
 
-1. Addresses of peers go to that peer.
-2. A subnet path with a gateway.
-3. Automatic subnet routes from `[[export]]`.
-4. The internet path, for everything else.
+1. Overlay and delegated host addresses of peers go to that peer.
+2. Delegated sub-prefixes go to the assignee peer.
+3. A subnet path with a gateway.
+4. Automatic subnet routes from `[[export]]`.
+5. Delegated pool return routes and delegated default gateways (`default_route = true`).
+6. The internet path, for everything else.
 
 To send traffic through chosen nodes, balance flows across several relays or exits, or pin a subnet to a set of gateways, see [paths and groups](paths.md).

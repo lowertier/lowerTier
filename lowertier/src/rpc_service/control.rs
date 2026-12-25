@@ -236,6 +236,7 @@ control_service! {
     list_peers, ListPeersRequest, ListPeersResponse, list_peers_inner;
     list_routes, ListRoutesRequest, ListRoutesResponse, list_routes_inner;
     list_paths, ListPathsRequest, ListPathsResponse, list_paths_inner;
+    get_subnets, GetSubnetsRequest, GetSubnetsResponse, get_subnets_inner;
     get_l2, GetL2Request, GetL2Response, get_l2_inner;
     get_discovery, GetDiscoveryRequest, GetDiscoveryResponse, get_discovery_inner;
     list_listeners, ListListenersRequest, ListListenersResponse, list_listeners_inner;
@@ -997,7 +998,7 @@ declares = [{ group_name = "admin", group_secret = "rpc-group-secret" }]
             .create_join_code(
                 controller,
                 CreateJoinCodeRequest {
-                    meta: Some(admin_meta),
+                    meta: Some(admin_meta.clone()),
                     peers: vec!["quic://198.51.100.4:11012".into()],
                     ..Default::default()
                 },
@@ -1007,6 +1008,93 @@ declares = [{ group_name = "admin", group_secret = "rpc-group-secret" }]
         assert!(join.error.is_none(), "{:?}", join.error);
         let decoded = crate::common::join_code::JoinCode::decode(&join.code).unwrap();
         assert_eq!(decoded.secret.as_deref(), Some("rpc-test-secret"));
+
+        // Live-patch IPv4/IPv6 [[export]], [[delegate]] pools, and address.accept_delegated, then inspect GetSubnets.
+        let subnets_patch = service
+            .patch_config(
+                BaseController::default(),
+                PatchConfigRequest {
+                    meta: Some(admin_meta.clone()),
+                    patch: Some(ConfigPatch {
+                        expected_revision: 4,
+                        field_mask: vec![
+                            "export".into(),
+                            "delegate".into(),
+                            "address.accept_delegated".into(),
+                        ],
+                        values: values(
+                            r#"
+[address]
+accept_delegated = true
+
+[[export]]
+cidr = "198.51.100.0/24"
+
+[[export]]
+cidr = "fd00:40::/64"
+
+[[delegate]]
+name = "dmz-v4"
+cidr = "203.0.113.0/29"
+prefix_len = 32
+assignments = ["peer-pin-ref=203.0.113.4/32"]
+
+[[delegate]]
+name = "site-v6"
+cidr = "2001:db8:ab00::/56"
+prefix_len = 64
+auto = true
+"#,
+                        ),
+                        stage: true,
+                        ..Default::default()
+                    }),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(subnets_patch.error.is_none(), "{:?}", subnets_patch.error);
+        let subnets = service
+            .get_subnets(
+                BaseController::default(),
+                GetSubnetsRequest {
+                    meta: Some(admin_meta),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(subnets.error.is_none(), "{:?}", subnets.error);
+        assert!(subnets.accept_delegated);
+        assert!(
+            subnets
+                .exports
+                .iter()
+                .any(|e| e.local && e.cidr == "198.51.100.0/24" && e.family == "ipv4")
+        );
+        assert!(
+            subnets
+                .exports
+                .iter()
+                .any(|e| e.local && e.cidr == "fd00:40::/64" && e.family == "ipv6")
+        );
+        let dmz = subnets
+            .pools
+            .iter()
+            .find(|p| p.local && p.name == "dmz-v4")
+            .expect("dmz-v4 pool");
+        assert_eq!(dmz.family, "ipv4");
+        assert_eq!(dmz.total_slots, "6");
+        assert_eq!(dmz.static_slots, 1);
+        assert!(dmz.leases.iter().any(|l| l.is_static && l.cidr == "203.0.113.4/32"));
+        let v6_pool = subnets
+            .pools
+            .iter()
+            .find(|p| p.local && p.name == "site-v6")
+            .expect("site-v6 pool");
+        assert_eq!(v6_pool.family, "ipv6");
+        assert_eq!(v6_pool.prefix_len, 64);
+        assert_eq!(v6_pool.total_slots, "256");
+        assert!(v6_pool.auto);
         let stored = TomlConfigLoader::default();
         let stored_id = stored.get_id();
         let stored_path = dir.path().join("stored.toml");

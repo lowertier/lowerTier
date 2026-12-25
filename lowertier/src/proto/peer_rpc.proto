@@ -140,8 +140,8 @@ message RoutePeerInfo {
   // Trusted credential public keys published by admin nodes (holding network_secret)
   repeated TrustedCredentialPubkeyProof trusted_credential_pubkeys = 19;
 
-  optional common.Ipv6Inet ipv6_public_addr_prefix = 22;
-  optional common.Ipv6Inet ipv6_public_addr_lease = 24;
+  reserved 22, 24;
+  reserved "ipv6_public_addr_prefix", "ipv6_public_addr_lease";
   // Each item contains one IPv4 or IPv6 multicast address in network order.
   repeated bytes multicast_groups = 25;
   PeerIdentityType identity_type = 26;
@@ -156,6 +156,27 @@ message RoutePeerInfo {
   uint64 incarnation_started_unix_ms = 32;
   // Display policy only. This value grants no network authority.
   optional int64 offline_retention = 33;
+  // Advertised IPv4/IPv6 [[delegate]] pools served by this node.
+  repeated DelegatedPoolAdvertisement delegated_pools = 34;
+  // Active delegated IPv4/IPv6 addresses or prefixes held by this node.
+  repeated DelegatedLeaseAdvertisement delegated_leases = 35;
+}
+
+message DelegatedPoolAdvertisement {
+  string pool_name = 1;
+  string cidr = 2;
+  uint32 prefix_len = 3;
+  bool auto = 4;
+  bool default_route = 5;
+}
+
+message DelegatedLeaseAdvertisement {
+  string pool_name = 1;
+  string pool_cidr = 2;
+  uint32 provider_peer_id = 3;
+  string cidr = 4;
+  bool is_static = 5;
+  bool default_route = 6;
 }
 
 message PeerIdVersion {
@@ -243,44 +264,43 @@ service PeerRouteRpc {
   rpc SyncRouteInfo(SyncRouteInfoRequest) returns (SyncRouteInfoResponse);
 }
 
-message AcquireIpv6PublicAddrLeaseRequest {
-  uint32 peer_id = 1;
-  common.UUID inst_id = 2;
+message DelegatedLeaseHint {
+  string pool_name = 1;
+  string cidr = 2;
 }
 
-message RenewIpv6PublicAddrLeaseRequest {
+message SyncDelegatedLeasesRequest {
   uint32 peer_id = 1;
   common.UUID inst_id = 2;
-  common.Ipv6Inet leased_addr = 3;
+  bytes peer_key = 3;
+  repeated DelegatedLeaseHint held_leases = 4;
 }
 
-message ReleaseIpv6PublicAddrLeaseRequest {
-  uint32 peer_id = 1;
-  common.UUID inst_id = 2;
+message DelegatedLeaseGrant {
+  string pool_name = 1;
+  string pool_cidr = 2;
+  string cidr = 3;
+  google.protobuf.Timestamp valid_until = 4;
+  bool is_static = 5;
+  bool default_route = 6;
+  bool reused = 7;
 }
 
-message GetIpv6PublicAddrLeaseRequest {
-  uint32 peer_id = 1;
-  common.UUID inst_id = 2;
-}
-
-message Ipv6PublicAddrLeaseReply {
+message SyncDelegatedLeasesResponse {
   uint32 provider_peer_id = 1;
   common.UUID provider_inst_id = 2;
-  common.Ipv6Inet provider_prefix = 3;
-  common.Ipv6Inet leased_addr = 4;
-  google.protobuf.Timestamp valid_until = 5;
-  bool reused = 6;
-  optional string error_msg = 7;
+  repeated DelegatedLeaseGrant leases = 3;
+  optional string error_msg = 4;
 }
 
-service PublicIpv6AddrRpc {
-  rpc AcquireLease(AcquireIpv6PublicAddrLeaseRequest)
-      returns (Ipv6PublicAddrLeaseReply);
-  rpc RenewLease(RenewIpv6PublicAddrLeaseRequest)
-      returns (Ipv6PublicAddrLeaseReply);
-  rpc ReleaseLease(ReleaseIpv6PublicAddrLeaseRequest) returns (common.Void);
-  rpc GetLease(GetIpv6PublicAddrLeaseRequest) returns (Ipv6PublicAddrLeaseReply);
+message ReleaseDelegatedLeasesRequest {
+  uint32 peer_id = 1;
+  common.UUID inst_id = 2;
+}
+
+service SubnetDelegationRpc {
+  rpc SyncLeases(SyncDelegatedLeasesRequest) returns (SyncDelegatedLeasesResponse);
+  rpc ReleaseLeases(ReleaseDelegatedLeasesRequest) returns (common.Void);
 }
 
 message GetIpListRequest {}

@@ -7,7 +7,7 @@ import { words } from "../format";
 import { selection, snapshot } from "../store";
 import { credentialChanges, guiChanges, guiRules, overlaySubnet, REDACTED, ROUTING_PATHS, secretChanges, secretSource, type Changes, type GuiRule, type SecretSource } from "../settingsModel";
 
-const ORDER = ["node", "network", "identity", "address", "tun", "transport", "peer", "nat", "underlay", "discovery", "relay", "routes", "export", "proxy", "forward", "dns", "acl", "camouflage", "limits", "l2", "log", "control", "gui"];
+const ORDER = ["node", "network", "identity", "address", "tun", "transport", "peer", "nat", "underlay", "discovery", "relay", "routes", "export", "delegate", "proxy", "forward", "dns", "acl", "camouflage", "limits", "l2", "log", "control", "gui"];
 export const PAGES = ["general", "keys", "access", "connectivity", "advanced"] as const;
 export type Page = (typeof PAGES)[number];
 export const PAGE_TITLES: Record<Page, string> = {
@@ -38,7 +38,7 @@ const LAYOUT: Record<Exclude<Page, "advanced">, [string, string[]][]> = {
   connectivity: [
     ["Listeners", ["transport.listen", "transport.advertise", "transport.protocols", "transport.prefer"]],
     ["Bootstrap peers", ["peer"]],
-    ["NAT traversal", ["nat.p2p", "nat.udp_punch", "nat.tcp_punch", "nat.stun"]],
+    ["NAT traversal", ["nat.udp_punch", "nat.tcp_punch", "nat.stun", "nat.stun_v6"]],
     ["Discovery", ["discovery.trackers"]],
   ],
 };
@@ -69,10 +69,10 @@ const LABELS: Record<string, string> = {
   "transport.protocols": "Protocols",
   "transport.prefer": "Preferred protocol",
   peer: "Bootstrap peers",
-  "nat.p2p": "Direct connections",
   "nat.udp_punch": "UDP hole punching",
   "nat.tcp_punch": "TCP hole punching",
   "nat.stun": "STUN servers",
+  "nat.stun_v6": "IPv6 STUN servers",
   "discovery.trackers": "Trackers",
 };
 

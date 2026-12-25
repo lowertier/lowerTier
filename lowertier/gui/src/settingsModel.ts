@@ -3,7 +3,9 @@ import type { Doc } from "./api";
 export const REDACTED = "[REDACTED]";
 export const ROUTING_PATHS = new Set([
   "path", "group", "relay.policy", "relay.use_relays", "relay.transit",
-  "relay.probe_budget_bps", "routes.serve_exit",
+  "relay.probe_budget_bps", "routes.serve_exit", "routes.manual",
+  "export", "delegate", "address.accept_delegated",
+  "proxy.system_forward", "nat.p2p", "limits.max_direct_peers",
 ]);
 
 export type Changes = Record<string, unknown>;
@@ -232,4 +234,240 @@ export function renameGroupInPath(path: PathConfig, previous: string, next: stri
 export function pathUsesGroup(path: PathConfig, groupName: string): boolean {
   const inLayers = (path.layers ?? []).some((stage) => stageNodes(stage).includes(groupName));
   return inLayers || stageNodes(path.gateway).includes(groupName);
+}
+
+export interface ParsedCidr {
+  family: "ipv4" | "ipv6";
+  bits: bigint;
+  network: bigint;
+  prefix: number;
+  maxBits: 32 | 128;
+}
+
+export function parseIpv4Address(text: string): bigint | null {
+  const parts = text.trim().split(".");
+  if (parts.length !== 4) return null;
+  let value = 0n;
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const num = Number(part);
+    if (num < 0 || num > 255) return null;
+    value = (value << 8n) | BigInt(num);
+  }
+  return value;
+}
+
+export function formatIpv4Address(bits: bigint): string {
+  return [24n, 16n, 8n, 0n].map((shift) => Number((bits >> shift) & 255n)).join(".");
+}
+
+export function parseIpv6Address(text: string): bigint | null {
+  const trimmed = text.trim().toLowerCase();
+  if (!trimmed || trimmed.includes(":::") || !/^[0-9a-f:.]+$/.test(trimmed)) return null;
+  const halves = trimmed.split("::");
+  if (halves.length > 2) return null;
+  const parsePart = (part: string): number[] | null => {
+    if (!part) return [];
+    const tokens = part.split(":");
+    const groups: number[] = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const token = tokens[i];
+      if (token.includes(".")) {
+        if (i !== tokens.length - 1) return null;
+        const v4 = parseIpv4Address(token);
+        if (v4 === null) return null;
+        groups.push(Number((v4 >> 16n) & 0xffffn), Number(v4 & 0xffffn));
+      } else {
+        if (!/^[0-9a-f]{1,4}$/.test(token)) return null;
+        groups.push(parseInt(token, 16));
+      }
+    }
+    return groups;
+  };
+  const left = parsePart(halves[0]);
+  if (!left) return null;
+  let full: number[];
+  if (halves.length === 2) {
+    const right = parsePart(halves[1]);
+    if (!right) return null;
+    const missing = 8 - left.length - right.length;
+    if (missing < 1) return null;
+    full = [...left, ...new Array<number>(missing).fill(0), ...right];
+  } else {
+    if (left.length !== 8) return null;
+    full = left;
+  }
+  let bits = 0n;
+  for (const group of full) bits = (bits << 16n) | BigInt(group);
+  return bits;
+}
+
+export function formatIpv6Address(bits: bigint): string {
+  const groups: number[] = [];
+  for (let shift = 112n; shift >= 0n; shift -= 16n) {
+    groups.push(Number((bits >> shift) & 0xffffn));
+  }
+  let bestStart = -1;
+  let bestLen = 0;
+  let curStart = -1;
+  let curLen = 0;
+  for (let i = 0; i < 8; i++) {
+    if (groups[i] === 0) {
+      if (curStart === -1) curStart = i;
+      curLen++;
+      if (curLen > bestLen) {
+        bestStart = curStart;
+        bestLen = curLen;
+      }
+    } else {
+      curStart = -1;
+      curLen = 0;
+    }
+  }
+  if (bestLen >= 2) {
+    const left = groups.slice(0, bestStart).map((g) => g.toString(16)).join(":");
+    const right = groups.slice(bestStart + bestLen).map((g) => g.toString(16)).join(":");
+    return `${left}::${right}`;
+  }
+  return groups.map((g) => g.toString(16)).join(":");
+}
+
+export function parseIpCidr(text: string): ParsedCidr | null {
+  const trimmed = text.trim();
+  const slash = trimmed.lastIndexOf("/");
+  if (slash <= 0 || slash === trimmed.length - 1) return null;
+  const addrText = trimmed.slice(0, slash);
+  const prefixText = trimmed.slice(slash + 1);
+  if (!/^\d{1,3}$/.test(prefixText)) return null;
+  const prefix = Number(prefixText);
+  const v4 = parseIpv4Address(addrText);
+  if (v4 !== null) {
+    if (prefix < 0 || prefix > 32) return null;
+    const mask = prefix === 0 ? 0n : ((1n << BigInt(prefix)) - 1n) << BigInt(32 - prefix);
+    return { family: "ipv4", bits: v4, network: v4 & mask, prefix, maxBits: 32 };
+  }
+  const v6 = parseIpv6Address(addrText);
+  if (v6 !== null) {
+    if (prefix < 0 || prefix > 128) return null;
+    const mask = prefix === 0 ? 0n : ((1n << BigInt(prefix)) - 1n) << BigInt(128 - prefix);
+    return { family: "ipv6", bits: v6, network: v6 & mask, prefix, maxBits: 128 };
+  }
+  return null;
+}
+
+export function parseIpOrCidr(text: string, defaultPrefix?: number): ParsedCidr | null {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  if (trimmed.includes("/")) return parseIpCidr(trimmed);
+  const v4 = parseIpv4Address(trimmed);
+  if (v4 !== null) return parseIpCidr(`${trimmed}/${defaultPrefix ?? 32}`);
+  const v6 = parseIpv6Address(trimmed);
+  if (v6 !== null) return parseIpCidr(`${trimmed}/${defaultPrefix ?? 128}`);
+  return null;
+}
+
+export function cidrContainsCidr(outer: ParsedCidr, inner: ParsedCidr): boolean {
+  if (outer.family !== inner.family || inner.prefix < outer.prefix) return false;
+  const shift = BigInt(outer.maxBits - outer.prefix);
+  const mask = outer.prefix === 0 ? 0n : ((1n << BigInt(outer.prefix)) - 1n) << shift;
+  return (inner.network & mask) === outer.network;
+}
+
+export function cidrsOverlap(a: ParsedCidr, b: ParsedCidr): boolean {
+  return cidrContainsCidr(a, b) || cidrContainsCidr(b, a);
+}
+
+export function poolCapacity(cidrText: string, unitPrefixLen?: number): bigint | null {
+  const parsed = parseIpCidr(cidrText);
+  if (!parsed) return null;
+  const unit = unitPrefixLen ?? parsed.maxBits;
+  if (unit < parsed.prefix || unit > parsed.maxBits) return null;
+  const shift = unit - parsed.prefix;
+  const raw = 1n << BigInt(shift);
+  if (parsed.family === "ipv4" && unit === 32 && parsed.prefix < 31) return raw > 2n ? raw - 2n : 0n;
+  if (parsed.family === "ipv6" && unit === 128 && parsed.prefix < 127) return raw > 1n ? raw - 1n : 0n;
+  return raw;
+}
+
+/** Suggest the next free IP/prefix inside a delegation pool, skipping boundaries, exclusions, and used entries. */
+export function suggestNextPoolSlot(
+  poolCidrText: string,
+  unitPrefixLen: number | undefined,
+  excludeTexts: string[],
+  usedTexts: string[],
+): string | null {
+  const pool = parseIpCidr(poolCidrText);
+  if (!pool) return null;
+  const unit = unitPrefixLen ?? pool.maxBits;
+  if (unit < pool.prefix || unit > pool.maxBits) return null;
+  const blocked = [...excludeTexts, ...usedTexts]
+    .map((text) => parseIpOrCidr(text))
+    .filter((entry): entry is ParsedCidr => entry !== null);
+  const hostBits = BigInt(pool.maxBits - unit);
+  const step = 1n << hostBits;
+  const totalRaw = 1n << BigInt(unit - pool.prefix);
+  const limit = totalRaw < 4096n ? totalRaw : 4096n;
+  const broadcast = pool.network + ((1n << BigInt(pool.maxBits - pool.prefix)) - 1n);
+
+  for (let i = 0n; i < limit; i++) {
+    const start = pool.network + i * step;
+    if (pool.family === "ipv4" && unit === 32 && pool.prefix < 31 && (start === pool.network || start === broadcast)) {
+      continue;
+    }
+    if (pool.family === "ipv6" && unit === 128 && pool.prefix < 127 && start === pool.network) {
+      continue;
+    }
+    const candidate: ParsedCidr = {
+      family: pool.family,
+      bits: start,
+      network: start,
+      prefix: unit,
+      maxBits: pool.maxBits,
+    };
+    if (blocked.some((entry) => cidrsOverlap(candidate, entry))) continue;
+    const formatted = pool.family === "ipv4" ? formatIpv4Address(start) : formatIpv6Address(start);
+    return `${formatted}/${unit}`;
+  }
+  return null;
+}
+
+export interface DelegatePoolConfig {
+  name?: string;
+  cidr: string;
+  prefix_len?: number;
+  exclude?: string[];
+  auto?: boolean;
+  default_route?: boolean;
+  proxy_ndp?: boolean;
+  proxy_arp?: boolean;
+  assignments?: string[];
+}
+
+export function parseAssignmentEntry(entry: string): { peer: string; cidr: string } | null {
+  const idx = entry.lastIndexOf("=");
+  if (idx <= 0 || idx === entry.length - 1) return null;
+  const peer = entry.slice(0, idx).trim();
+  const cidr = entry.slice(idx + 1).trim();
+  if (!peer || !cidr) return null;
+  return { peer, cidr };
+}
+
+export function tidyDelegatePool(pool: DelegatePoolConfig): DelegatePoolConfig {
+  const cidr = pool.cidr.trim();
+  const out: DelegatePoolConfig = { cidr };
+  if (pool.name?.trim()) out.name = pool.name.trim();
+  const parsed = cidr.toLowerCase() === "auto" ? null : parseIpCidr(cidr);
+  const defaultLen = parsed ? parsed.maxBits : 128;
+  if (pool.prefix_len != null && pool.prefix_len !== defaultLen) {
+    out.prefix_len = pool.prefix_len;
+  }
+  const exclude = (pool.exclude ?? []).map((item) => item.trim()).filter(Boolean);
+  if (exclude.length) out.exclude = exclude;
+  if (pool.auto) out.auto = true;
+  if (pool.default_route) out.default_route = true;
+  if (pool.proxy_ndp !== undefined) out.proxy_ndp = pool.proxy_ndp;
+  if (pool.proxy_arp) out.proxy_arp = true;
+  const assignments = (pool.assignments ?? []).map((item) => item.trim()).filter(Boolean);
+  if (assignments.length) out.assignments = assignments;
+  return out;
 }

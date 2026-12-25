@@ -3619,16 +3619,42 @@ impl PeerManager {
         self.get_route().list_proxy_cidrs_v6().await
     }
 
-    pub async fn list_public_ipv6_routes(&self) -> BTreeSet<cidr::Ipv6Inet> {
-        self.get_route().list_public_ipv6_routes().await
+    pub async fn list_delegated_routes(&self) -> BTreeSet<cidr::IpCidr> {
+        self.get_route().list_delegated_routes().await
     }
 
-    pub async fn get_my_public_ipv6_addr(&self) -> Option<cidr::Ipv6Inet> {
-        self.get_route().get_my_public_ipv6_addr().await
+    pub async fn get_my_delegated_addrs(
+        &self,
+    ) -> Vec<crate::common::global_ctx::DelegatedTunAddr> {
+        self.get_route().get_my_delegated_addrs().await
     }
 
-    pub async fn get_local_public_ipv6_info(&self) -> instance::ListPublicIpv6InfoResponse {
-        self.get_route().get_local_public_ipv6_info().await
+    pub async fn get_my_delegated_pool_advertisements(
+        &self,
+    ) -> Vec<crate::proto::peer_rpc::DelegatedPoolAdvertisement> {
+        self.get_route()
+            .get_my_delegated_pool_advertisements()
+            .await
+    }
+
+    pub async fn get_my_delegated_lease_advertisements(
+        &self,
+    ) -> Vec<crate::proto::peer_rpc::DelegatedLeaseAdvertisement> {
+        self.get_route()
+            .get_my_delegated_lease_advertisements()
+            .await
+    }
+
+    pub(crate) async fn get_local_delegation_pools(
+        &self,
+    ) -> Vec<crate::peers::subnet_delegation::LocalPoolSnapshot> {
+        self.get_route().get_local_delegation_pools().await
+    }
+
+    pub(crate) async fn get_my_delegated_leases(
+        &self,
+    ) -> Vec<crate::peers::subnet_delegation::ClientLease> {
+        self.get_route().get_my_delegated_leases().await
     }
 
     pub async fn dump_route(&self) -> String {
@@ -3687,14 +3713,16 @@ impl PeerManager {
 
     async fn run_nic_packet_process_pipeline_batch(&self, mut batch: PacketBatch) -> PacketBatch {
         let pipelines = self.nic_packet_process_pipeline.read().await;
-        for pipeline in pipelines.iter().rev() {
-            batch = pipeline.try_process_batch_from_nic(batch).await;
-            if batch.is_empty() {
-                break;
+        if !pipelines.is_empty() {
+            for pipeline in pipelines.iter().rev() {
+                batch = pipeline.try_process_batch_from_nic(batch).await;
+                if batch.is_empty() {
+                    break;
+                }
             }
-        }
-        for packet in batch.iter_mut() {
-            packet.refresh_peer_manager_hdr_len();
+            for packet in batch.iter_mut() {
+                packet.refresh_peer_manager_hdr_len();
+            }
         }
         self.global_ctx
             .get_acl_filter()
@@ -5443,8 +5471,15 @@ impl PeerManager {
             return HybridBatchRoute::peer(peer_id, false, rule);
         }
 
+        if matches!(ip_addr, IpAddr::V4(_))
+            && !same_network
+            && let Some(peer_id) = snapshot.delegated_ipv4_gateway_peer_id()
+        {
+            return HybridBatchRoute::peer(peer_id, false, rule);
+        }
+
         if matches!(ip_addr, IpAddr::V6(address) if !address.is_unicast_link_local())
-            && let Some(peer_id) = snapshot.public_ipv6_gateway_peer_id()
+            && let Some(peer_id) = snapshot.delegated_ipv6_gateway_peer_id()
         {
             return HybridBatchRoute::peer(peer_id, false, rule);
         }
@@ -6266,8 +6301,12 @@ impl PeerManager {
     }
 
     async fn run_credential_gc_routine(&self) {
+        if self.global_ctx.get_network_identity().network_secret.is_none() {
+            return;
+        }
         let global_ctx = self.global_ctx.clone();
         let peer_map = self.peers.clone();
+        let mut events = global_ctx.subscribe();
         self.tasks.lock().await.spawn(async move {
             loop {
                 if global_ctx.get_network_identity().network_secret.is_some() {
@@ -6280,7 +6319,26 @@ impl PeerManager {
 
                     Self::close_untrusted_credential_peers(&peer_map, &global_ctx).await;
                 }
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                let has_credentials = !global_ctx
+                    .get_credential_manager()
+                    .list_credentials()
+                    .is_empty();
+                let wait = if has_credentials {
+                    Duration::from_secs(2)
+                } else {
+                    Duration::from_secs(30)
+                };
+                tokio::select! {
+                    _ = tokio::time::sleep(wait) => {}
+                    ev = events.recv() => match ev {
+                        Ok(GlobalCtxEvent::CredentialChanged) => {}
+                        Ok(_) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            events = events.resubscribe();
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                    }
+                }
             }
         });
     }
@@ -6326,6 +6384,7 @@ impl PeerManager {
         let global_ctx = self.global_ctx.clone();
         let peers = self.peers.clone();
         let recent_data_traffic = self.recent_data_traffic.clone();
+        let mut events = global_ctx.subscribe();
         self.tasks.lock().await.spawn(async move {
             let mut active_config = None;
             let mut budget = None;
@@ -6338,7 +6397,17 @@ impl PeerManager {
                 {
                     active_config = None;
                     budget = None;
-                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    loop {
+                        match events.recv().await {
+                            Ok(GlobalCtxEvent::ConfigPatched) => break,
+                            Ok(_) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                events = events.resubscribe();
+                                break;
+                            }
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+                        }
+                    }
                     continue;
                 }
 
@@ -6546,8 +6615,12 @@ impl PeerManager {
                 .get_proxy_cidrs()
                 .into_iter()
                 .map(|x| match x.mapped_cidr {
-                    None => x.cidr.to_string(),
-                    Some(mapped) => format!("{}->{}", x.cidr, mapped),
+                    None => crate::common::config::format_cidr(x.cidr),
+                    Some(mapped) => format!(
+                        "{}->{}",
+                        crate::common::config::format_cidr(x.cidr),
+                        crate::common::config::format_cidr(mapped)
+                    ),
                 })
                 .collect(),
             hostname: self.global_ctx.get_hostname(),
@@ -6562,15 +6635,13 @@ impl PeerManager {
             version: LOWTIER_VERSION.to_string(),
             feature_flag: Some(self.global_ctx.get_feature_flags()),
             ip_list: Some(self.global_ctx.get_ip_collector().collect_ip_addrs().await),
-            public_ipv6_addr: self.get_my_public_ipv6_addr().await.map(Into::into),
-            ipv6_public_addr_prefix: self
+            ipv6_addr: self
                 .global_ctx
-                .get_advertised_ipv6_public_addr_prefix()
-                .map(|prefix| {
-                    cidr::Ipv6Inet::new(prefix.first_address(), prefix.network_length())
-                        .unwrap()
-                        .into()
-                }),
+                .get_ipv6()
+                .map(|x| x.to_string())
+                .unwrap_or_default(),
+            delegated_pools: self.get_my_delegated_pool_advertisements().await,
+            delegated_leases: self.get_my_delegated_lease_advertisements().await,
         }
     }
 

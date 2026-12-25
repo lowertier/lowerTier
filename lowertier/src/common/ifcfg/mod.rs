@@ -181,6 +181,12 @@ pub type IfConfiger = DummyIfConfiger;
 pub use windows::RegistryManager;
 
 #[cfg(target_os = "linux")]
+pub(crate) fn list_ipv4_route_messages()
+-> Result<Vec<netlink_packet_route::route::RouteMessage>, Error> {
+    netlink::NetlinkIfConfiger::list_ipv4_route_messages()
+}
+
+#[cfg(target_os = "linux")]
 pub(crate) fn list_ipv6_route_messages()
 -> Result<Vec<netlink_packet_route::route::RouteMessage>, Error> {
     netlink::NetlinkIfConfiger::list_ipv6_route_messages()
@@ -189,6 +195,23 @@ pub(crate) fn list_ipv6_route_messages()
 #[cfg(target_os = "linux")]
 pub(crate) fn get_interface_index(name: &str) -> Result<u32, Error> {
     netlink::NetlinkIfConfiger::get_interface_index(name)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn add_ipv4_arp_proxy(name: &str, address: Ipv4Addr) -> Result<(), Error> {
+    netlink::NetlinkIfConfiger::add_ipv4_arp_proxy(name, address)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn remove_ipv4_arp_proxy(name: &str, address: Ipv4Addr) -> Result<(), Error> {
+    netlink::NetlinkIfConfiger::remove_ipv4_arp_proxy(name, address)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn list_ipv4_arp_proxy(
+    name: &str,
+) -> Result<std::collections::BTreeSet<Ipv4Addr>, Error> {
+    netlink::NetlinkIfConfiger::list_ipv4_arp_proxy(name)
 }
 
 #[cfg(target_os = "linux")]

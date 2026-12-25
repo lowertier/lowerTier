@@ -17,7 +17,7 @@ mod linux_tun;
 #[cfg(all(target_os = "linux", feature = "tun"))]
 mod linux_tun_uring;
 
-mod public_ipv6_provider;
+mod delegation_provider;
 
 pub mod proxy_cidrs_monitor;
 

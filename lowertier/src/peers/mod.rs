@@ -18,7 +18,7 @@ pub mod peer_route;
 pub mod peer_rpc;
 pub mod peer_rpc_service;
 pub mod peer_session;
-pub(crate) mod public_ipv6;
+pub mod subnet_delegation;
 pub(crate) mod receiver_pacing;
 pub mod relay_peer_map;
 pub(crate) mod replay_window;

@@ -11,13 +11,14 @@ use parking_lot::Mutex;
 use pnet::packet::ipv6::Ipv6Packet;
 use pnet::packet::{
     Packet as _,
-    ip::IpNextHeaderProtocols,
+    ip::{IpNextHeaderProtocol, IpNextHeaderProtocols},
     ipv4::Ipv4Packet,
     tcp::{TcpFlags, TcpPacket},
     udp::UdpPacket,
 };
 use quanta::Instant;
 
+use super::flow::ipv6_upper_layer;
 use crate::proto::acl::{AclStats, Protocol};
 use crate::tunnel::{
     batch::PacketBatch,
@@ -31,10 +32,6 @@ use crate::{
 use tokio_util::task::AbortOnDropHandle;
 
 static EMPTY_GROUPS: LazyLock<Arc<Vec<String>>> = LazyLock::new(|| Arc::new(Vec::new()));
-
-fn packet_batch_contains_acl_data(batch: &PacketBatch) -> bool {
-    batch.iter().any(packet_has_acl_ip_payload)
-}
 
 fn packet_type(packet: &ZCPacket) -> Option<u8> {
     packet
@@ -56,16 +53,6 @@ fn ethernet_ip_payload(packet: &ZCPacket) -> Option<&[u8]> {
         return None;
     }
     packet.payload().get(network.payload_offset..)
-}
-
-fn packet_has_acl_ip_payload(packet: &ZCPacket) -> bool {
-    match packet_type(packet) {
-        Some(packet_type) if packet_type == PacketType::Data as u8 => true,
-        Some(packet_type) if packet_type == PacketType::Ethernet as u8 => {
-            ethernet_ip_payload(packet).is_some()
-        }
-        _ => false,
-    }
 }
 
 fn packet_ip_payload(packet: &ZCPacket) -> Option<&[u8]> {
@@ -215,12 +202,11 @@ impl AclFilter {
     fn extract_packet_info(
         &self,
         packet: &ZCPacket,
+        payload: &[u8],
         route: &(dyn super::route_trait::Route + Send + Sync + 'static),
         needs_src_groups: bool,
         needs_dst_groups: bool,
     ) -> Option<(PacketInfo, bool)> {
-        let payload = packet_ip_payload(packet)?;
-
         let src_ip;
         let dst_ip;
         let src_port;
@@ -228,66 +214,85 @@ impl AclFilter {
         let protocol;
         let tcp_is_initial_syn;
 
-        let ipv4_packet = Ipv4Packet::new(payload)?;
-        if ipv4_packet.get_version() == 4 {
-            src_ip = IpAddr::V4(ipv4_packet.get_source());
-            dst_ip = IpAddr::V4(ipv4_packet.get_destination());
-            protocol = ipv4_packet.get_next_level_protocol();
+        match payload.first().map(|byte| byte >> 4) {
+            Some(4) => {
+                let ipv4_packet = Ipv4Packet::new(payload)?;
+                src_ip = IpAddr::V4(ipv4_packet.get_source());
+                dst_ip = IpAddr::V4(ipv4_packet.get_destination());
+                protocol = ipv4_packet.get_next_level_protocol();
 
-            (src_port, dst_port) = match protocol {
-                IpNextHeaderProtocols::Tcp => {
-                    let tcp_packet = TcpPacket::new(ipv4_packet.payload())?;
-                    let flags = tcp_packet.get_flags();
-                    tcp_is_initial_syn = flags & TcpFlags::SYN != 0 && flags & TcpFlags::ACK == 0;
-                    (
-                        Some(tcp_packet.get_source()),
-                        Some(tcp_packet.get_destination()),
-                    )
-                }
-                IpNextHeaderProtocols::Udp => {
-                    let udp_packet = UdpPacket::new(ipv4_packet.payload())?;
-                    tcp_is_initial_syn = false;
-                    (
-                        Some(udp_packet.get_source()),
-                        Some(udp_packet.get_destination()),
-                    )
-                }
-                _ => {
-                    tcp_is_initial_syn = false;
-                    (None, None)
-                }
-            };
-        } else if ipv4_packet.get_version() == 6 {
-            let ipv6_packet = Ipv6Packet::new(payload)?;
-            src_ip = IpAddr::V6(ipv6_packet.get_source());
-            dst_ip = IpAddr::V6(ipv6_packet.get_destination());
-            protocol = ipv6_packet.get_next_header();
+                (src_port, dst_port) = match protocol {
+                    IpNextHeaderProtocols::Tcp => {
+                        let tcp_packet = TcpPacket::new(ipv4_packet.payload())?;
+                        let flags = tcp_packet.get_flags();
+                        tcp_is_initial_syn =
+                            flags & TcpFlags::SYN != 0 && flags & TcpFlags::ACK == 0;
+                        (
+                            Some(tcp_packet.get_source()),
+                            Some(tcp_packet.get_destination()),
+                        )
+                    }
+                    IpNextHeaderProtocols::Udp => {
+                        let udp_packet = UdpPacket::new(ipv4_packet.payload())?;
+                        tcp_is_initial_syn = false;
+                        (
+                            Some(udp_packet.get_source()),
+                            Some(udp_packet.get_destination()),
+                        )
+                    }
+                    _ => {
+                        tcp_is_initial_syn = false;
+                        (None, None)
+                    }
+                };
+            }
+            Some(6) => {
+                let ipv6_packet = Ipv6Packet::new(payload)?;
+                src_ip = IpAddr::V6(ipv6_packet.get_source());
+                dst_ip = IpAddr::V6(ipv6_packet.get_destination());
 
-            (src_port, dst_port) = match protocol {
-                IpNextHeaderProtocols::Tcp => {
-                    let tcp_packet = TcpPacket::new(ipv6_packet.payload())?;
-                    let flags = tcp_packet.get_flags();
-                    tcp_is_initial_syn = flags & TcpFlags::SYN != 0 && flags & TcpFlags::ACK == 0;
-                    (
-                        Some(tcp_packet.get_source()),
-                        Some(tcp_packet.get_destination()),
-                    )
-                }
-                IpNextHeaderProtocols::Udp => {
-                    let udp_packet = UdpPacket::new(ipv6_packet.payload())?;
+                if let Some(upper) = ipv6_upper_layer(payload) {
+                    protocol = IpNextHeaderProtocol(upper.next_header);
+                    if upper.non_initial_fragment {
+                        // Non-initial fragments lack an L4 header; do not treat them as
+                        // verified non-SYN TCP replies.
+                        tcp_is_initial_syn = protocol == IpNextHeaderProtocols::Tcp;
+                        (src_port, dst_port) = (None, None);
+                    } else {
+                        (src_port, dst_port) = match protocol {
+                            IpNextHeaderProtocols::Tcp => {
+                                let tcp_packet = TcpPacket::new(upper.payload)?;
+                                let flags = tcp_packet.get_flags();
+                                tcp_is_initial_syn =
+                                    flags & TcpFlags::SYN != 0 && flags & TcpFlags::ACK == 0;
+                                (
+                                    Some(tcp_packet.get_source()),
+                                    Some(tcp_packet.get_destination()),
+                                )
+                            }
+                            IpNextHeaderProtocols::Udp => {
+                                let udp_packet = UdpPacket::new(upper.payload)?;
+                                tcp_is_initial_syn = false;
+                                (
+                                    Some(udp_packet.get_source()),
+                                    Some(udp_packet.get_destination()),
+                                )
+                            }
+                            _ => {
+                                tcp_is_initial_syn = false;
+                                (None, None)
+                            }
+                        };
+                    }
+                } else {
+                    // Malformed or overly deep extension-header chains still evaluate IP rules
+                    // instead of failing open.
+                    protocol = ipv6_packet.get_next_header();
                     tcp_is_initial_syn = false;
-                    (
-                        Some(udp_packet.get_source()),
-                        Some(udp_packet.get_destination()),
-                    )
+                    (src_port, dst_port) = (None, None);
                 }
-                _ => {
-                    tcp_is_initial_syn = false;
-                    (None, None)
-                }
-            };
-        } else {
-            return None;
+            }
+            _ => return None,
         }
 
         let acl_protocol = match protocol {
@@ -416,12 +421,20 @@ impl AclFilter {
             return true;
         }
 
-        if !packet_has_acl_ip_payload(packet) {
+        let Some(payload) = packet_ip_payload(packet) else {
             return true;
-        }
+        };
 
         let processor = self.acl_processor.load();
-        self.process_packet_with_processor(packet, is_in, my_ipv4, is_local_ipv6, route, &processor)
+        self.process_packet_with_processor(
+            packet,
+            payload,
+            is_in,
+            my_ipv4,
+            is_local_ipv6,
+            route,
+            &processor,
+        )
     }
 
     pub fn process_packet_batch_with_acl(
@@ -432,32 +445,34 @@ impl AclFilter {
         is_local_ipv6: impl Fn(Ipv6Addr) -> bool + Copy,
         route: &(dyn super::route_trait::Route + Send + Sync + 'static),
     ) -> PacketBatch {
-        if !self.acl_enabled.load(Ordering::Relaxed) {
+        if batch.is_empty() || !self.acl_enabled.load(Ordering::Relaxed) {
             return batch;
         }
 
-        if !packet_batch_contains_acl_data(&batch) {
-            return batch;
-        }
-
-        let processor = self.acl_processor.load();
+        let mut processor = None;
         batch.retain_mut(|packet| {
-            !packet_has_acl_ip_payload(packet)
-                || self.process_packet_with_processor(
-                    packet,
-                    is_in,
-                    my_ipv4,
-                    is_local_ipv6,
-                    route,
-                    &processor,
-                )
+            let Some(payload) = packet_ip_payload(packet) else {
+                return true;
+            };
+            let processor = processor.get_or_insert_with(|| self.acl_processor.load());
+            self.process_packet_with_processor(
+                packet,
+                payload,
+                is_in,
+                my_ipv4,
+                is_local_ipv6,
+                route,
+                processor,
+            )
         });
         batch
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn process_packet_with_processor(
         &self,
         packet: &ZCPacket,
+        payload: &[u8],
         is_in: bool,
         my_ipv4: Option<Ipv4Addr>,
         is_local_ipv6: impl Fn(Ipv6Addr) -> bool,
@@ -466,6 +481,7 @@ impl AclFilter {
     ) -> bool {
         let (packet_info, tcp_is_initial_syn) = match self.extract_packet_info(
             packet,
+            payload,
             route,
             processor.needs_src_groups(),
             processor.needs_dst_groups(),
@@ -606,5 +622,120 @@ mod tests {
         assert_eq!(stats["PacketsTotal"], 4);
         assert_eq!(stats["InboundPacketsDropped"], 2);
         assert_eq!(stats["ForwardPacketsAllowed"], 2);
+
+        // IPv6 extension headers (Hop-by-Hop + Destination Options) must not bypass L4 port rules,
+        // and non-initial TCP fragments must not bypass inbound Drop via untracked TCP reply logic.
+        let ipv6_dst = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 1);
+        let ipv6_src = Ipv6Addr::new(0xfd00, 0, 0, 0, 0, 0, 0, 2);
+        let port_filter = AclFilter::new();
+        port_filter.reload_rules(Some(&Acl {
+            acl_v1: Some(AclV1 {
+                chains: vec![Chain {
+                    enabled: true,
+                    chain_type: ChainType::Inbound as i32,
+                    default_action: Action::Allow as i32,
+                    rules: vec![
+                        crate::proto::acl::Rule {
+                            name: "drop-tcp-22".to_owned(),
+                            enabled: true,
+                            protocol: Protocol::Tcp as i32,
+                            ports: vec!["22".to_owned()],
+                            action: Action::Drop as i32,
+                            priority: 10,
+                            ..Default::default()
+                        },
+                        crate::proto::acl::Rule {
+                            name: "drop-udp-53".to_owned(),
+                            enabled: true,
+                            protocol: Protocol::Udp as i32,
+                            ports: vec!["53".to_owned()],
+                            action: Action::Drop as i32,
+                            priority: 11,
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }),
+        }));
+
+        let build_ipv6_with_exts = |l4_proto: u8, l4: &[u8]| {
+            let mut buf = vec![0_u8; 40 + 8 + 8 + l4.len()];
+            buf[0] = 0x60;
+            buf[4..6].copy_from_slice(&((16 + l4.len()) as u16).to_be_bytes());
+            buf[6] = 0; // Hop-by-Hop
+            buf[7] = 64;
+            buf[8..24].copy_from_slice(&ipv6_src.octets());
+            buf[24..40].copy_from_slice(&ipv6_dst.octets());
+            buf[40] = 60; // Destination Options
+            buf[41] = 0; // 8 bytes
+            buf[48] = l4_proto;
+            buf[49] = 0; // 8 bytes
+            buf[56..].copy_from_slice(l4);
+            let mut pkt = ZCPacket::new_with_payload(&buf);
+            pkt.fill_peer_manager_hdr(2, 1, PacketType::Data as u8);
+            pkt
+        };
+
+        let mut tcp_syn_22 = [0_u8; 20];
+        tcp_syn_22[0..2].copy_from_slice(&40_000_u16.to_be_bytes());
+        tcp_syn_22[2..4].copy_from_slice(&22_u16.to_be_bytes());
+        tcp_syn_22[12] = 0x50;
+        tcp_syn_22[13] = TcpFlags::SYN;
+        let mut tcp_syn_443 = tcp_syn_22;
+        tcp_syn_443[2..4].copy_from_slice(&443_u16.to_be_bytes());
+
+        let mut udp_53 = [0_u8; 8];
+        udp_53[0..2].copy_from_slice(&50_000_u16.to_be_bytes());
+        udp_53[2..4].copy_from_slice(&53_u16.to_be_bytes());
+        udp_53[4..6].copy_from_slice(&8_u16.to_be_bytes());
+        let mut udp_5353 = udp_53;
+        udp_5353[2..4].copy_from_slice(&5353_u16.to_be_bytes());
+
+        let mut v6_batch = PacketBatch::new();
+        v6_batch
+            .try_push(build_ipv6_with_exts(6, &tcp_syn_22))
+            .unwrap();
+        v6_batch
+            .try_push(build_ipv6_with_exts(6, &tcp_syn_443))
+            .unwrap();
+        v6_batch
+            .try_push(build_ipv6_with_exts(17, &udp_53))
+            .unwrap();
+        v6_batch
+            .try_push(build_ipv6_with_exts(17, &udp_5353))
+            .unwrap();
+
+        let kept_v6 = port_filter.process_packet_batch_with_acl(
+            v6_batch,
+            true,
+            None,
+            |ip| ip == ipv6_dst,
+            &MockRoute {},
+        );
+        assert_eq!(kept_v6.len(), 2);
+        assert_eq!(u16::from_be_bytes([kept_v6[0].payload()[58], kept_v6[0].payload()[59]]), 443);
+        assert_eq!(u16::from_be_bytes([kept_v6[1].payload()[58], kept_v6[1].payload()[59]]), 5353);
+
+        // Non-initial IPv6 TCP fragment must be dropped by default-drop inbound chain.
+        let mut non_initial_frag = vec![0_u8; 40 + 8 + 20];
+        non_initial_frag[0] = 0x60;
+        non_initial_frag[4..6].copy_from_slice(&28_u16.to_be_bytes());
+        non_initial_frag[6] = 44; // Fragment
+        non_initial_frag[7] = 64;
+        non_initial_frag[8..24].copy_from_slice(&ipv6_src.octets());
+        non_initial_frag[24..40].copy_from_slice(&ipv6_dst.octets());
+        non_initial_frag[40] = 6; // TCP
+        non_initial_frag[42..44].copy_from_slice(&(8_u16).to_be_bytes()); // offset != 0
+        let mut frag_pkt = ZCPacket::new_with_payload(&non_initial_frag);
+        frag_pkt.fill_peer_manager_hdr(2, 1, PacketType::Data as u8);
+        assert!(!filter.process_packet_with_acl(
+            &frag_pkt,
+            true,
+            None,
+            |ip| ip == ipv6_dst,
+            &MockRoute {},
+        ));
     }
 }

@@ -67,7 +67,7 @@ start_node() {
           --set transport.listen=quic://0.0.0.0:11010 \
           --set peer=quic://172.30.0.10:11010 \
           --set nat.symmetric_punch=false \
-          --set nat.p2p=required \
+          --set relay.use_relays=false \
           --set relay.policy=latency \
           --set nat.stun=172.30.0.10:3478,172.30.0.10:3479 \
           --log-level debug \

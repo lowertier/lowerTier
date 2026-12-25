@@ -147,8 +147,8 @@ message FlagsInConfig {
     on = 0;
     // Wait for traffic unless the remote peer requires a direct path.
     lazy = 1;
-    // Advertise a direct-path requirement. Permit attempts when a peer disables P2P.
-    required = 2;
+    reserved 2;
+    reserved "required";
     // Avoid optional direct paths. A remote requirement can permit an attempt.
     off = 3;
   }
@@ -358,7 +358,8 @@ message PeerFeatureFlag {
   bool is_credential_peer = 8;
   bool need_p2p = 9;
   bool disable_p2p = 10;
-  bool ipv6_public_addr_provider = 11;
+  reserved 11;
+  reserved "ipv6_public_addr_provider";
   bool ethernet_input = 12;
   bool speed_routing = 13;
   bool hybrid_l3 = 14;
@@ -375,6 +376,8 @@ message PeerFeatureFlag {
   bool quic_hole_punch = 22;
   bool tcp_hole_punch = 23;
   bool wss_hole_punch = 24;
+  // Advertises one or more IPv4/IPv6 [[delegate]] pools.
+  bool delegation_provider = 25;
 }
 
 enum SocketType {

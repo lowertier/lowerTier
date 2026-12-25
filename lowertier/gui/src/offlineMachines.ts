@@ -27,6 +27,7 @@ export function offlineRows(
       name: alias(record.peer_key) || hostname,
       hostname,
       address: typeof route.ipv4_addr === "string" ? route.ipv4_addr : "",
+      addressV6: "",
       online: false,
       machineId: record.id,
       lastSeen: Number(record.last_seen_unix_ms),
@@ -42,6 +43,8 @@ export function offlineRows(
       version: route.version ?? "",
       secure: false,
       subnets: route.proxy_cidrs ?? [],
+      delegatedPools: [],
+      delegatedLeases: [],
       raw: { route },
     };
   });

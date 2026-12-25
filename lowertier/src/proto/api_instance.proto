@@ -64,8 +64,8 @@ message Route {
   optional int32 path_latency_latency_first = 14;
 
   common.Ipv6Inet ipv6_addr = 15;
-  common.Ipv6Inet public_ipv6_addr = 16;
-  common.Ipv6Inet ipv6_public_addr_prefix = 17;
+  reserved 16, 17;
+  reserved "public_ipv6_addr", "ipv6_public_addr_prefix";
 
   optional uint32 next_hop_peer_id_speed_first = 18;
   optional uint64 path_delivery_bps_speed_first = 19;
@@ -75,6 +75,8 @@ message Route {
   peer_rpc.PeerIdentityType peer_identity_type = 23;
   peer_rpc.SecureAuthLevel secure_auth_level = 24;
   optional int64 offline_retention = 25;
+  repeated peer_rpc.DelegatedPoolAdvertisement delegated_pools = 26;
+  repeated peer_rpc.DelegatedLeaseAdvertisement delegated_leases = 27;
 }
 
 message PeerRoutePair {
@@ -95,21 +97,11 @@ message NodeInfo {
   string version = 9;
   common.PeerFeatureFlag feature_flag = 10;
   peer_rpc.GetIpListResponse ip_list = 11;
-  common.Ipv6Inet public_ipv6_addr = 12;
-  common.Ipv6Inet ipv6_public_addr_prefix = 13;
-}
-
-message PublicIpv6LeaseInfo {
-  uint32 peer_id = 1;
-  string inst_id = 2;
-  common.Ipv6Inet leased_addr = 3;
-  int64 valid_until_unix_seconds = 4;
-  bool reused = 5;
-}
-
-message ListPublicIpv6InfoResponse {
-  common.Ipv6Inet provider_prefix = 1;
-  repeated PublicIpv6LeaseInfo provider_leases = 2;
+  reserved 12, 13;
+  reserved "public_ipv6_addr", "ipv6_public_addr_prefix";
+  string ipv6_addr = 14;
+  repeated peer_rpc.DelegatedPoolAdvertisement delegated_pools = 15;
+  repeated peer_rpc.DelegatedLeaseAdvertisement delegated_leases = 16;
 }
 
 enum TrustedKeySourcePb {

@@ -405,16 +405,11 @@ fn validate_values(config: &TomlConfigLoader, document: &Value) -> anyhow::Resul
             ));
         }
     }
-    for (path, kind) in [
-        ("address.ipv4", 4),
-        ("address.ipv6", 6),
-        ("address.public_ipv6.prefix", 0),
-    ] {
+    for (path, kind) in [("address.ipv4", 4), ("address.ipv6", 6)] {
         if let Some(value) = document.pointer(&pointer(path)).and_then(Value::as_str) {
             let valid = match kind {
                 4 => value.parse::<cidr::Ipv4Inet>().is_ok(),
-                6 => value.parse::<cidr::Ipv6Inet>().is_ok(),
-                _ => value.parse::<cidr::Ipv6Cidr>().is_ok(),
+                _ => value.parse::<cidr::Ipv6Inet>().is_ok(),
             };
             if !valid {
                 return Err(failure(
@@ -1535,6 +1530,7 @@ impl ControlPlaneService {
         if let Some((_, route, connectors)) = runtime {
             connectors.sync_configuration(&old_peers, &candidate);
             route.refresh_acl_groups().await;
+            route.refresh_delegation().await;
             if let Some(level) = candidate.get_log_config().console {
                 if let Err(error) = super::read::apply_log_level(&level) {
                     self.manager

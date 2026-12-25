@@ -2,7 +2,7 @@ use hickory_proto::rr;
 use hickory_proto::rr::RData;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::net::{IpAddr, Ipv4Addr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::str::FromStr;
 use std::time::Duration;
 
@@ -98,6 +98,10 @@ impl TryFrom<&Record> for rr::Record {
             RecordType::A => {
                 let addr: Ipv4Addr = value.value.parse()?;
                 record.set_data(RData::A(rr::rdata::a::A(addr)));
+            }
+            RecordType::AAAA => {
+                let addr: Ipv6Addr = value.value.parse()?;
+                record.set_data(RData::AAAA(rr::rdata::aaaa::AAAA(addr)));
             }
             RecordType::SOA => {
                 let soa = value.value.split_whitespace().collect::<Vec<_>>();

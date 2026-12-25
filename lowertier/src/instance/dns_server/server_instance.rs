@@ -81,25 +81,55 @@ impl MagicDnsServerInstanceData {
             if route.hostname.is_empty() {
                 continue;
             }
+            let fqdn = format!("{}.{}", route.hostname, zone);
 
-            let Some(ipv4_addr) = route.ipv4_addr.unwrap_or_default().address else {
-                continue;
-            };
-
-            let record = RecordBuilder::default()
-                .rr_type(RecordType::A)
-                .name(format!("{}.{}", route.hostname, zone))
-                .value(ipv4_addr.to_string())
-                .ttl(Duration::from_secs(1))
-                .build()?;
-
-            // check record name valid for dns
-            if let Err(e) = record.name() {
-                tracing::error!("Invalid subdomain label: {}", e);
-                continue;
+            if let Some(ipv4_addr) = route.ipv4_addr.unwrap_or_default().address {
+                let record = RecordBuilder::default()
+                    .rr_type(RecordType::A)
+                    .name(fqdn.clone())
+                    .value(ipv4_addr.to_string())
+                    .ttl(Duration::from_secs(1))
+                    .build()?;
+                if record.name().is_ok() {
+                    records.push(record);
+                }
             }
 
-            records.push(record);
+            if let Some(ipv6_addr) = route.ipv6_addr.unwrap_or_default().address {
+                let addr: std::net::Ipv6Addr = ipv6_addr.into();
+                let record = RecordBuilder::default()
+                    .rr_type(RecordType::AAAA)
+                    .name(fqdn.clone())
+                    .value(addr.to_string())
+                    .ttl(Duration::from_secs(1))
+                    .build()?;
+                if record.name().is_ok() {
+                    records.push(record);
+                }
+            }
+
+            for lease in &route.delegated_leases {
+                if let Ok(cidr) = lease.cidr.parse::<cidr::IpCidr>() {
+                    let (rr_type, value) = match cidr {
+                        cidr::IpCidr::V4(v4) if v4.network_length() == 32 => {
+                            (RecordType::A, v4.first_address().to_string())
+                        }
+                        cidr::IpCidr::V6(v6) if v6.network_length() == 128 => {
+                            (RecordType::AAAA, v6.first_address().to_string())
+                        }
+                        _ => continue,
+                    };
+                    let record = RecordBuilder::default()
+                        .rr_type(rr_type)
+                        .name(fqdn.clone())
+                        .value(value)
+                        .ttl(Duration::from_secs(1))
+                        .build()?;
+                    if record.name().is_ok() {
+                        records.push(record);
+                    }
+                }
+            }
         }
 
         let soa_record = RecordBuilder::default()

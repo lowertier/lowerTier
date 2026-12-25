@@ -1,6 +1,5 @@
 use arc_swap::ArcSwapOption;
-use cidr::Ipv6Inet;
-use cidr::{Ipv4Cidr, Ipv6Cidr};
+use cidr::{IpCidr, Ipv4Cidr, Ipv6Cidr};
 use dashmap::DashMap;
 use prefix_trie::PrefixMap;
 use quanta::Instant;
@@ -12,12 +11,16 @@ use std::{
 };
 
 use super::service_route::{ServiceRoute, ServiceRouteAction, ServiceRouteSnapshot};
+use super::subnet_delegation::{ClientLease, LocalPoolSnapshot};
 use crate::{
-    common::{PeerId, global_ctx::NetworkIdentity},
+    common::{
+        PeerId,
+        global_ctx::{DelegatedTunAddr, NetworkIdentity},
+    },
     proto::{
-        api::instance::ListPublicIpv6InfoResponse,
         common::PeerFeatureFlag,
         peer_rpc::{
+            DelegatedLeaseAdvertisement, DelegatedPoolAdvertisement,
             ForeignNetworkRouteInfoEntry, ForeignNetworkRouteInfoKey, PeerIdentityType,
             RouteForeignNetworkInfos, RouteForeignNetworkSummary, RoutePeerInfo, SecureAuthLevel,
         },
@@ -283,7 +286,8 @@ pub struct ForwardingDecisionSnapshot {
     generation: u64,
     capabilities: ForwardingPeerSnapshot,
     suppressed_peer_ids: Arc<HashSet<PeerId>>,
-    public_ipv6_gateway_peer_id: Option<PeerId>,
+    delegated_ipv4_gateway_peer_id: Option<PeerId>,
+    delegated_ipv6_gateway_peer_id: Option<PeerId>,
     least_hop: Arc<HashMap<PeerId, ForwardingNextHop>>,
     control_hop: Arc<HashMap<PeerId, ForwardingNextHop>>,
     least_cost: Arc<HashMap<PeerId, ForwardingNextHop>>,
@@ -376,7 +380,8 @@ impl ForwardingDecisionSnapshot {
             generation,
             capabilities,
             suppressed_peer_ids,
-            public_ipv6_gateway_peer_id,
+            delegated_ipv4_gateway_peer_id: None,
+            delegated_ipv6_gateway_peer_id: public_ipv6_gateway_peer_id,
             control_hop: least_hop.clone(),
             least_hop,
             least_cost,
@@ -387,6 +392,14 @@ impl ForwardingDecisionSnapshot {
             proxy_ipv6,
             service_routes,
         })
+    }
+
+    pub(crate) fn with_delegated_ipv4_gateway(
+        mut self: Arc<Self>,
+        gateway_peer_id: Option<PeerId>,
+    ) -> Arc<Self> {
+        Arc::make_mut(&mut self).delegated_ipv4_gateway_peer_id = gateway_peer_id;
+        self
     }
 
     pub fn generation(&self) -> u64 {
@@ -422,8 +435,12 @@ impl ForwardingDecisionSnapshot {
         self.capabilities.is_authorized_bridge(peer_id)
     }
 
-    pub fn public_ipv6_gateway_peer_id(&self) -> Option<PeerId> {
-        self.public_ipv6_gateway_peer_id
+    pub fn delegated_ipv4_gateway_peer_id(&self) -> Option<PeerId> {
+        self.delegated_ipv4_gateway_peer_id
+    }
+
+    pub fn delegated_ipv6_gateway_peer_id(&self) -> Option<PeerId> {
+        self.delegated_ipv6_gateway_peer_id
     }
 
     pub fn next_hop(&self, peer_id: PeerId, policy: NextHopPolicy) -> Option<ForwardingNextHop> {
@@ -1121,21 +1138,31 @@ pub trait Route {
     // TODO: rewrite route management, remove this
     async fn list_proxy_cidrs_v6(&self) -> BTreeSet<Ipv6Cidr>;
 
-    async fn list_public_ipv6_routes(&self) -> BTreeSet<Ipv6Inet> {
+    async fn list_delegated_routes(&self) -> BTreeSet<IpCidr> {
         BTreeSet::new()
     }
 
-    async fn get_my_public_ipv6_addr(&self) -> Option<Ipv6Inet> {
-        None
+    async fn get_my_delegated_addrs(&self) -> Vec<DelegatedTunAddr> {
+        Vec::new()
     }
 
-    async fn get_public_ipv6_gateway_peer_id(&self) -> Option<PeerId> {
-        None
+    async fn get_my_delegated_pool_advertisements(&self) -> Vec<DelegatedPoolAdvertisement> {
+        Vec::new()
     }
 
-    async fn get_local_public_ipv6_info(&self) -> ListPublicIpv6InfoResponse {
-        ListPublicIpv6InfoResponse::default()
+    async fn get_my_delegated_lease_advertisements(&self) -> Vec<DelegatedLeaseAdvertisement> {
+        Vec::new()
     }
+
+    async fn get_local_delegation_pools(&self) -> Vec<LocalPoolSnapshot> {
+        Vec::new()
+    }
+
+    async fn get_my_delegated_leases(&self) -> Vec<ClientLease> {
+        Vec::new()
+    }
+
+    async fn refresh_delegation(&self) {}
 
     async fn get_peer_id_by_ipv4(&self, _ipv4: &Ipv4Addr) -> Option<PeerId> {
         None
@@ -1272,12 +1299,12 @@ impl Route for MockRoute {
         unimplemented!()
     }
 
-    async fn list_public_ipv6_routes(&self) -> BTreeSet<Ipv6Inet> {
-        unimplemented!()
+    async fn list_delegated_routes(&self) -> BTreeSet<IpCidr> {
+        BTreeSet::new()
     }
 
-    async fn get_my_public_ipv6_addr(&self) -> Option<Ipv6Inet> {
-        panic!("mock route")
+    async fn get_my_delegated_addrs(&self) -> Vec<DelegatedTunAddr> {
+        Vec::new()
     }
 
     async fn get_peer_info(&self, _peer_id: PeerId) -> Option<RoutePeerInfo> {

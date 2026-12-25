@@ -171,17 +171,20 @@ impl PeerManagerForDirectConnector for PeerManager {
         let flags = self.get_global_ctx().get_flags();
         let now = Instant::now();
 
+        let require_p2p = !flags.relay_config().can_use_relays();
         let routes = self.list_routes().await;
         for route in routes.iter() {
             let static_allowed = should_background_p2p_with_peer(
                 route.feature_flag.as_ref(),
                 allow_public_server,
                 flags.p2p_mode(),
+                require_p2p,
             );
             let dynamic_allowed = should_try_p2p_with_peer(
                 route.feature_flag.as_ref(),
                 allow_public_server,
                 flags.p2p_mode(),
+                require_p2p,
             ) && self.has_recent_traffic(route.peer_id, now);
             if static_allowed || dynamic_allowed {
                 ret.push(route.peer_id);

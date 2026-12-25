@@ -395,6 +395,7 @@ impl QuicHolePunchRpc for PunchServer {
                     route.as_ref().and_then(|r| r.feature_flag.as_ref()),
                     false,
                     flags.p2p_mode(),
+                    !flags.relay_config().can_use_relays(),
                 ),
             "peer policy denies QUIC punching",
         )?;

@@ -30,7 +30,11 @@ ssh -L 18080:127.0.0.1:18080 host 'sudo lowertier gui --listen 127.0.0.1:18080 -
   Each row can be renamed and annotated, and opens a detail sheet with live figures, the route, the path editor, and connections.
   The **Offline** filter shows saved machines and their last online times.
   Offline records do not provide routes or network access.
-- **Routes.** Paths, groups, relay policy, transit, probe budget, and exit service.
+- **Routes.** Organized into four perspectives:
+  - **Topology & Policy**: live mesh graph, relay policy, speed tests, relay fallback (`relay.use_relays`), transit, exit service, direct peer dialing (`nat.p2p`), and `limits.max_direct_peers`.
+  - **Subnets & Exports**: IPv4 and IPv6 `[[export]]` management with NAT remapping, overlap/conflict detection, system router forwarding, and `routes.manual` overrides.
+  - **IP Delegation**: IPv4 and IPv6 `[[delegate]]` pools with utilization bars, static per-peer IP/sub-prefix pinning (with next-free suggestion), live dynamic leases, and the `address.accept_delegated` client switch.
+  - **Paths & Routing Table**: `[[path]]` rules, `[[group]]` pools, and a unified filterable IPv4/IPv6 routing table covering peers, exported subnets, and delegated ranges.
 - **Logs.** Recent log lines.
 - **Settings.** General, Keys, Access, Connectivity, and All options, which lists every option with search and a TOML view.
 

@@ -1132,6 +1132,27 @@ impl VirtualNic {
         Ok(())
     }
 
+    pub async fn add_ipv4_route_with_cost(
+        &self,
+        address: Ipv4Addr,
+        cidr: u8,
+        cost: Option<i32>,
+    ) -> Result<(), Error> {
+        let _g = self.global_ctx.net_ns.guard();
+        self.ifcfg
+            .add_ipv4_route(self.ifname(), address, cidr, cost)
+            .await?;
+        Ok(())
+    }
+
+    pub async fn remove_ipv4_route(&self, address: Ipv4Addr, cidr: u8) -> Result<(), Error> {
+        let _g = self.global_ctx.net_ns.guard();
+        self.ifcfg
+            .remove_ipv4_route(self.ifname(), address, cidr)
+            .await?;
+        Ok(())
+    }
+
     pub async fn add_ipv6_route(&self, address: Ipv6Addr, cidr: u8) -> Result<(), Error> {
         self.add_ipv6_route_with_cost(address, cidr, None).await
     }
@@ -1581,21 +1602,29 @@ impl NicCtx {
         ifcfg: &impl IfConfiguerTrait,
         ifname: &str,
         net_ns: &crate::common::netns::NetNS,
-        cur_proxy_cidrs: &mut BTreeSet<cidr::Ipv4Cidr>,
-        added: Vec<cidr::Ipv4Cidr>,
-        removed: Vec<cidr::Ipv4Cidr>,
+        cur_proxy_cidrs: &mut BTreeSet<cidr::IpCidr>,
+        added: Vec<cidr::IpCidr>,
+        removed: Vec<cidr::IpCidr>,
     ) {
         tracing::debug!(?added, ?removed, "applying proxy_cidrs route changes");
 
-        // Remove routes
         for cidr in removed {
             if !cur_proxy_cidrs.contains(&cidr) {
                 continue;
             }
             let _g = net_ns.guard();
-            let ret = ifcfg
-                .remove_ipv4_route(ifname, cidr.first_address(), cidr.network_length())
-                .await;
+            let ret = match cidr {
+                cidr::IpCidr::V4(v4) => {
+                    ifcfg
+                        .remove_ipv4_route(ifname, v4.first_address(), v4.network_length())
+                        .await
+                }
+                cidr::IpCidr::V6(v6) => {
+                    ifcfg
+                        .remove_ipv6_route(ifname, v6.first_address(), v6.network_length())
+                        .await
+                }
+            };
 
             if ret.is_err() {
                 tracing::trace!(
@@ -1607,15 +1636,23 @@ impl NicCtx {
             cur_proxy_cidrs.remove(&cidr);
         }
 
-        // Add routes
         for cidr in added {
             if cur_proxy_cidrs.contains(&cidr) {
                 continue;
             }
             let _g = net_ns.guard();
-            let ret = ifcfg
-                .add_ipv4_route(ifname, cidr.first_address(), cidr.network_length(), None)
-                .await;
+            let ret = match cidr {
+                cidr::IpCidr::V4(v4) => {
+                    ifcfg
+                        .add_ipv4_route(ifname, v4.first_address(), v4.network_length(), None)
+                        .await
+                }
+                cidr::IpCidr::V6(v6) => {
+                    ifcfg
+                        .add_ipv6_route(ifname, v6.first_address(), v6.network_length(), None)
+                        .await
+                }
+            };
 
             if ret.is_err() {
                 tracing::trace!(
@@ -1628,24 +1665,33 @@ impl NicCtx {
         }
     }
 
-    async fn apply_public_ipv6_route_changes(
+    async fn apply_delegated_route_changes(
         ifcfg: &impl IfConfiguerTrait,
         ifname: &str,
         net_ns: &crate::common::netns::NetNS,
-        cur_routes: &mut BTreeSet<cidr::Ipv6Inet>,
-        added: Vec<cidr::Ipv6Inet>,
-        removed: Vec<cidr::Ipv6Inet>,
+        cur_routes: &mut BTreeSet<cidr::IpCidr>,
+        added: Vec<cidr::IpCidr>,
+        removed: Vec<cidr::IpCidr>,
     ) {
         for route in removed {
             if !cur_routes.contains(&route) {
                 continue;
             }
             let _g = net_ns.guard();
-            let ret = ifcfg
-                .remove_ipv6_route(ifname, route.address(), route.network_length())
-                .await;
+            let ret = match route {
+                cidr::IpCidr::V4(v4) => {
+                    ifcfg
+                        .remove_ipv4_route(ifname, v4.first_address(), v4.network_length())
+                        .await
+                }
+                cidr::IpCidr::V6(v6) => {
+                    ifcfg
+                        .remove_ipv6_route(ifname, v6.first_address(), v6.network_length())
+                        .await
+                }
+            };
             if ret.is_err() {
-                tracing::trace!(route = ?route, err = ?ret, "remove public ipv6 route failed");
+                tracing::trace!(route = ?route, err = ?ret, "remove delegated route failed");
             }
             cur_routes.remove(&route);
         }
@@ -1655,11 +1701,20 @@ impl NicCtx {
                 continue;
             }
             let _g = net_ns.guard();
-            let ret = ifcfg
-                .add_ipv6_route(ifname, route.address(), route.network_length(), None)
-                .await;
+            let ret = match route {
+                cidr::IpCidr::V4(v4) => {
+                    ifcfg
+                        .add_ipv4_route(ifname, v4.first_address(), v4.network_length(), None)
+                        .await
+                }
+                cidr::IpCidr::V6(v6) => {
+                    ifcfg
+                        .add_ipv6_route(ifname, v6.first_address(), v6.network_length(), None)
+                        .await
+                }
+            };
             if ret.is_err() {
-                tracing::trace!(route = ?route, err = ?ret, "add public ipv6 route failed");
+                tracing::trace!(route = ?route, err = ?ret, "add delegated route failed");
             } else {
                 cur_routes.insert(route);
             }
@@ -1678,7 +1733,7 @@ impl NicCtx {
         let mut event_receiver = global_ctx.subscribe();
 
         self.tasks.spawn(async move {
-            let mut cur_proxy_cidrs = BTreeSet::<cidr::Ipv4Cidr>::new();
+            let mut cur_proxy_cidrs = BTreeSet::<cidr::IpCidr>::new();
 
             // Initial sync: get current proxy_cidrs state and apply routes
             let (_, added, removed) = ProxyCidrsMonitor::diff_proxy_cidrs(
@@ -1709,7 +1764,6 @@ impl NicCtx {
                             "event bus lagged in proxy_cidrs route updater, doing full sync"
                         );
                         event_receiver = event_receiver.resubscribe();
-                        // Full sync after lagged to recover consistent state
                         let (_, added, removed) = ProxyCidrsMonitor::diff_proxy_cidrs(
                             peer_mgr.as_ref(),
                             &global_ctx,
@@ -1720,7 +1774,6 @@ impl NicCtx {
                     }
                 };
 
-                // Only handle ProxyCidrsUpdated events
                 let (added, removed) = match event {
                     GlobalCtxEvent::ProxyCidrsUpdated(added, removed) => (added, removed),
                     _ => continue,
@@ -1741,7 +1794,7 @@ impl NicCtx {
         Ok(())
     }
 
-    async fn run_public_ipv6_route_updater(&mut self) -> Result<(), Error> {
+    async fn run_delegated_route_updater(&mut self) -> Result<(), Error> {
         let Some(peer_mgr) = self.peer_mgr.upgrade() else {
             return Err(anyhow::anyhow!("peer manager not available").into());
         };
@@ -1753,10 +1806,10 @@ impl NicCtx {
         let mut event_receiver = global_ctx.subscribe();
 
         self.tasks.spawn(async move {
-            let mut cur_routes = BTreeSet::<cidr::Ipv6Inet>::new();
-            let initial_routes = peer_mgr.list_public_ipv6_routes().await;
+            let mut cur_routes = BTreeSet::<cidr::IpCidr>::new();
+            let initial_routes = peer_mgr.list_delegated_routes().await;
             let initial_added = initial_routes.iter().copied().collect::<Vec<_>>();
-            Self::apply_public_ipv6_route_changes(
+            Self::apply_delegated_route_changes(
                 &ifcfg,
                 &ifname,
                 &net_ns,
@@ -1772,19 +1825,19 @@ impl NicCtx {
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         event_receiver = event_receiver.resubscribe();
-                        let latest = peer_mgr.list_public_ipv6_routes().await;
+                        let latest = peer_mgr.list_delegated_routes().await;
                         let added = latest.difference(&cur_routes).copied().collect::<Vec<_>>();
                         let removed = cur_routes.difference(&latest).copied().collect::<Vec<_>>();
-                        GlobalCtxEvent::PublicIpv6RoutesUpdated(added, removed)
+                        GlobalCtxEvent::DelegatedRoutesUpdated(added, removed)
                     }
                 };
 
                 let (added, removed) = match event {
-                    GlobalCtxEvent::PublicIpv6RoutesUpdated(added, removed) => (added, removed),
+                    GlobalCtxEvent::DelegatedRoutesUpdated(added, removed) => (added, removed),
                     _ => continue,
                 };
 
-                Self::apply_public_ipv6_route_changes(
+                Self::apply_delegated_route_changes(
                     &ifcfg,
                     &ifname,
                     &net_ns,
@@ -1799,7 +1852,7 @@ impl NicCtx {
         Ok(())
     }
 
-    async fn run_public_ipv6_addr_updater(&mut self) -> Result<(), Error> {
+    async fn run_delegated_addr_updater(&mut self) -> Result<(), Error> {
         let Some(peer_mgr) = self.peer_mgr.upgrade() else {
             return Err(anyhow::anyhow!("peer manager not available").into());
         };
@@ -1808,20 +1861,39 @@ impl NicCtx {
         let mut event_receiver = global_ctx.subscribe();
 
         self.tasks.spawn(async move {
-            let mut current_addr = peer_mgr.get_my_public_ipv6_addr().await;
-            if let Some(addr) = current_addr {
+            let mut current: BTreeSet<crate::common::global_ctx::DelegatedTunAddr> = BTreeSet::new();
+            let initial = peer_mgr.get_my_delegated_addrs().await;
+            if !initial.is_empty() {
                 let nic = nic.lock().await;
-                if let Err(err) = nic.link_up().await {
-                    tracing::warn!(?err, "failed to bring public ipv6 nic link up");
-                }
-                if let Err(err) = nic.add_ipv6(addr.address(), addr.network_length() as i32).await {
-                    tracing::warn!(addr = ?addr, ?err, "failed to add public ipv6 address");
-                }
-                if let Err(err) = nic
-                    .add_ipv6_route_with_cost(Ipv6Addr::UNSPECIFIED, 0, Some(5))
-                    .await
-                {
-                    tracing::warn!(route = %Ipv6Addr::UNSPECIFIED, prefix = 0, ?err, "failed to add default public ipv6 route");
+                let _ = nic.link_up().await;
+                for entry in initial {
+                    match entry.tun_inet() {
+                        cidr::IpInet::V4(v4) => {
+                            if let Err(err) =
+                                nic.add_ip(v4.address(), v4.network_length() as i32).await
+                            {
+                                tracing::warn!(addr = ?v4, ?err, "failed to add delegated ipv4 address");
+                            }
+                            if entry.default_route {
+                                let _ = nic
+                                    .add_ipv4_route_with_cost(Ipv4Addr::UNSPECIFIED, 0, Some(5))
+                                    .await;
+                            }
+                        }
+                        cidr::IpInet::V6(v6) => {
+                            if let Err(err) =
+                                nic.add_ipv6(v6.address(), v6.network_length() as i32).await
+                            {
+                                tracing::warn!(addr = ?v6, ?err, "failed to add delegated ipv6 address");
+                            }
+                            if entry.default_route {
+                                let _ = nic
+                                    .add_ipv6_route_with_cost(Ipv6Addr::UNSPECIFIED, 0, Some(5))
+                                    .await;
+                            }
+                        }
+                    }
+                    current.insert(entry);
                 }
             }
 
@@ -1831,40 +1903,66 @@ impl NicCtx {
                     Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                         event_receiver = event_receiver.resubscribe();
-                        let latest = peer_mgr.get_my_public_ipv6_addr().await;
-                        GlobalCtxEvent::PublicIpv6Changed(current_addr, latest)
+                        let latest: BTreeSet<_> =
+                            peer_mgr.get_my_delegated_addrs().await.into_iter().collect();
+                        let added = latest.difference(&current).cloned().collect();
+                        let removed = current.difference(&latest).cloned().collect();
+                        GlobalCtxEvent::DelegatedAddrsChanged(added, removed)
                     }
                 };
 
-                let (old, new) = match event {
-                    GlobalCtxEvent::PublicIpv6Changed(old, new) => (old, new),
+                let (added, removed) = match event {
+                    GlobalCtxEvent::DelegatedAddrsChanged(added, removed) => (added, removed),
                     _ => continue,
                 };
 
-                current_addr = new;
                 let nic = nic.lock().await;
-                if let Err(err) = nic.link_up().await {
-                    tracing::warn!(?err, "failed to bring public ipv6 nic link up");
+                let _ = nic.link_up().await;
+                for old in removed {
+                    match old.tun_inet() {
+                        cidr::IpInet::V4(v4) => {
+                            if old.default_route {
+                                let _ = nic.remove_ipv4_route(Ipv4Addr::UNSPECIFIED, 0).await;
+                            }
+                            let _ = nic.remove_ip(Some(v4)).await;
+                        }
+                        cidr::IpInet::V6(v6) => {
+                            if old.default_route {
+                                let _ = nic.remove_ipv6_route(Ipv6Addr::UNSPECIFIED, 0).await;
+                            }
+                            let _ = nic.remove_ipv6(Some(v6)).await;
+                        }
+                    }
+                    current.remove(&old);
                 }
-                if let Some(old) = old {
-                    if let Err(err) = nic.remove_ipv6_route(Ipv6Addr::UNSPECIFIED, 0).await {
-                        tracing::warn!(route = %Ipv6Addr::UNSPECIFIED, prefix = 0, ?err, "failed to remove default public ipv6 route");
+                for new_entry in added {
+                    match new_entry.tun_inet() {
+                        cidr::IpInet::V4(v4) => {
+                            if let Err(err) =
+                                nic.add_ip(v4.address(), v4.network_length() as i32).await
+                            {
+                                tracing::warn!(addr = ?v4, ?err, "failed to add delegated ipv4 address");
+                            }
+                            if new_entry.default_route {
+                                let _ = nic
+                                    .add_ipv4_route_with_cost(Ipv4Addr::UNSPECIFIED, 0, Some(5))
+                                    .await;
+                            }
+                        }
+                        cidr::IpInet::V6(v6) => {
+                            if let Err(err) =
+                                nic.add_ipv6(v6.address(), v6.network_length() as i32).await
+                            {
+                                tracing::warn!(addr = ?v6, ?err, "failed to add delegated ipv6 address");
+                            }
+                            if new_entry.default_route {
+                                let _ = nic
+                                    .add_ipv6_route_with_cost(Ipv6Addr::UNSPECIFIED, 0, Some(5))
+                                    .await;
+                            }
+                        }
                     }
-                    if let Err(err) = nic.remove_ipv6(Some(old)).await {
-                        tracing::warn!(addr = ?old, ?err, "failed to remove old public ipv6 address");
-                    }
-                }
-                if let Some(new) = new {
-                    if let Err(err) = nic.add_ipv6(new.address(), new.network_length() as i32).await
-                    {
-                        tracing::warn!(addr = ?new, ?err, "failed to add public ipv6 address");
-                    }
-                    if let Err(err) = nic
-                        .add_ipv6_route_with_cost(Ipv6Addr::UNSPECIFIED, 0, Some(5))
-                        .await
-                    {
-                        tracing::warn!(route = %Ipv6Addr::UNSPECIFIED, prefix = 0, ?err, "failed to add default public ipv6 route");
-                    }
+                    current.insert(new_entry);
                 }
             }
         });
@@ -1999,10 +2097,8 @@ impl NicCtx {
         }
 
         self.run_proxy_cidrs_route_updater().await?;
-        self.run_public_ipv6_route_updater().await?;
-        // Keep the updater running so runtime config patches can enable auto mode
-        // without recreating the NIC.
-        self.run_public_ipv6_addr_updater().await?;
+        self.run_delegated_route_updater().await?;
+        self.run_delegated_addr_updater().await?;
         self.start_multicast_membership_expiry_task();
 
         Ok(())

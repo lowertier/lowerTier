@@ -726,16 +726,22 @@ fn handle_event(
                         event!(info, ?ip, "[{}] dhcp ip conflict", instance_id);
                     }
 
-                    GlobalCtxEvent::PublicIpv6Changed(old, new) => {
-                        event!(info, ?old, ?new, "[{}] public ipv6 changed", instance_id);
-                    }
-
-                    GlobalCtxEvent::PublicIpv6RoutesUpdated(added, removed) => {
+                    GlobalCtxEvent::DelegatedAddrsChanged(added, removed) => {
                         event!(
                             info,
                             ?added,
                             ?removed,
-                            "[{}] public ipv6 routes updated",
+                            "[{}] delegated addresses changed",
+                            instance_id
+                        );
+                    }
+
+                    GlobalCtxEvent::DelegatedRoutesUpdated(added, removed) => {
+                        event!(
+                            info,
+                            ?added,
+                            ?removed,
+                            "[{}] delegated routes updated",
                             instance_id
                         );
                     }

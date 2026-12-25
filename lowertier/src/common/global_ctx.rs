@@ -280,6 +280,41 @@ impl ProcessMemoryGovernor {
     }
 }
 
+/// One delegated address or sub-prefix installed on the local TUN device.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+pub struct DelegatedTunAddr {
+    pub pool_name: String,
+    pub pool_cidr: cidr::IpCidr,
+    pub cidr: cidr::IpCidr,
+    pub default_route: bool,
+}
+
+impl DelegatedTunAddr {
+    /// Local host address to assign to the TUN device.
+    /// For host prefixes (/32 v4, /128 v6) this is the exact address;
+    /// for delegated sub-prefixes (e.g. /29 or /64) this uses the first host address in the prefix.
+    pub fn tun_inet(&self) -> cidr::IpInet {
+        match self.cidr {
+            cidr::IpCidr::V4(c) => {
+                let addr = if c.network_length() < 31 {
+                    std::net::Ipv4Addr::from(u32::from(c.first_address()).saturating_add(1))
+                } else {
+                    c.first_address()
+                };
+                cidr::IpInet::V4(cidr::Ipv4Inet::new(addr, c.network_length()).unwrap())
+            }
+            cidr::IpCidr::V6(c) => {
+                let addr = if c.network_length() < 127 {
+                    std::net::Ipv6Addr::from(u128::from(c.first_address()).saturating_add(1))
+                } else {
+                    c.first_address()
+                };
+                cidr::IpInet::V6(cidr::Ipv6Inet::new(addr, c.network_length()).unwrap())
+            }
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum GlobalCtxEvent {
     TunDeviceReady(String),
@@ -302,15 +337,15 @@ pub enum GlobalCtxEvent {
 
     DhcpIpv4Changed(Option<cidr::Ipv4Inet>, Option<cidr::Ipv4Inet>), // (old, new)
     DhcpIpv4Conflicted(Option<cidr::Ipv4Inet>),
-    PublicIpv6Changed(Option<cidr::Ipv6Inet>, Option<cidr::Ipv6Inet>), // (old, new)
-    PublicIpv6RoutesUpdated(Vec<cidr::Ipv6Inet>, Vec<cidr::Ipv6Inet>), // (added, removed)
+    DelegatedAddrsChanged(Vec<DelegatedTunAddr>, Vec<DelegatedTunAddr>), // (added, removed)
+    DelegatedRoutesUpdated(Vec<cidr::IpCidr>, Vec<cidr::IpCidr>),        // (added, removed)
 
     PortForwardAdded(PortForwardConfigPb),
 
     /// Runtime flags were published. Subscribers read the current configuration and runtime flags.
     ConfigPatched,
 
-    ProxyCidrsUpdated(Vec<cidr::Ipv4Cidr>, Vec<cidr::Ipv4Cidr>), // (added, removed)
+    ProxyCidrsUpdated(Vec<cidr::IpCidr>, Vec<cidr::IpCidr>), // (added, removed)
 
     UdpBroadcastRelayStartResult {
         capture_backend: Option<String>,
@@ -454,8 +489,8 @@ pub struct GlobalCtx {
 
     cached_ipv4: AtomicCell<Option<cidr::Ipv4Inet>>,
     cached_ipv6: AtomicCell<Option<cidr::Ipv6Inet>>,
-    public_ipv6_lease: AtomicCell<Option<cidr::Ipv6Inet>>,
-    public_ipv6_routes: Mutex<BTreeSet<std::net::Ipv6Addr>>,
+    delegated_addrs: Mutex<Vec<DelegatedTunAddr>>,
+    delegated_routes: Mutex<BTreeSet<cidr::IpCidr>>,
     multicast_membership_state: Mutex<MulticastMembershipState>,
 
     ip_collector: Mutex<Option<Arc<IPCollector>>>,
@@ -474,7 +509,8 @@ pub struct GlobalCtx {
         >,
     >,
     discovery_observations: Mutex<Vec<crate::connector::tracker_discovery::DiscoveryObservation>>,
-    advertised_ipv6_public_addr_prefix: Mutex<Option<cidr::Ipv6Cidr>>,
+    resolved_auto_ipv6_prefix: Mutex<Option<cidr::Ipv6Cidr>>,
+    delegation_pool_statuses: Mutex<std::collections::BTreeMap<String, (String, String)>>,
     tun_device: Mutex<TunDeviceState>,
 
     flags: ArcSwap<Flags>,
@@ -729,7 +765,8 @@ impl GlobalCtx {
 
     fn derive_feature_flags(flags: &Flags, mut feature_flags: PeerFeatureFlag) -> PeerFeatureFlag {
         feature_flags.support_conn_list_sync = true;
-        feature_flags.need_p2p = flags.p2p_mode() == crate::common::config::P2pMode::Required;
+        feature_flags.need_p2p = !flags.relay_config().can_use_relays()
+            && flags.p2p_mode() != crate::common::config::P2pMode::Off;
         feature_flags.disable_p2p = flags.p2p_mode() == crate::common::config::P2pMode::Off;
         let interface_adapter = InterfaceAdapter::automatic();
         feature_flags.ethernet_input = interface_adapter.uses_native_ethernet();
@@ -867,8 +904,8 @@ impl GlobalCtx {
             transport_retries: Arc::default(),
             cached_ipv4: AtomicCell::new(None),
             cached_ipv6: AtomicCell::new(None),
-            public_ipv6_lease: AtomicCell::new(None),
-            public_ipv6_routes: Mutex::new(BTreeSet::new()),
+            delegated_addrs: Mutex::new(Vec::new()),
+            delegated_routes: Mutex::new(BTreeSet::new()),
             multicast_membership_state: Mutex::new(MulticastMembershipState::new()),
             proxy_cidrs: OnceLock::new(),
 
@@ -886,7 +923,8 @@ impl GlobalCtx {
             discovery_listeners: Mutex::new(HashMap::new()),
             discovery_sources: Mutex::new(HashMap::new()),
             discovery_observations: Mutex::new(Vec::new()),
-            advertised_ipv6_public_addr_prefix: Mutex::new(None),
+            resolved_auto_ipv6_prefix: Mutex::new(None),
+            delegation_pool_statuses: Mutex::new(std::collections::BTreeMap::new()),
             tun_device: Mutex::new(TunDeviceState::default()),
 
             transit_budget: std::sync::Mutex::new(super::transit_budget::TransitBudget::new(
@@ -1169,43 +1207,69 @@ impl GlobalCtx {
         self.cached_ipv6.store(None);
     }
 
-    pub fn get_public_ipv6_lease(&self) -> Option<cidr::Ipv6Inet> {
-        self.public_ipv6_lease.load()
+    pub fn get_delegated_addrs(&self) -> Vec<DelegatedTunAddr> {
+        self.delegated_addrs.lock().unwrap().clone()
     }
 
-    pub fn set_public_ipv6_lease(&self, addr: Option<cidr::Ipv6Inet>) {
-        self.public_ipv6_lease.store(addr);
+    pub fn set_delegated_addrs(&self, addrs: Vec<DelegatedTunAddr>) {
+        *self.delegated_addrs.lock().unwrap() = addrs;
     }
 
-    pub fn set_public_ipv6_routes(&self, routes: BTreeSet<cidr::Ipv6Inet>) {
-        *self.public_ipv6_routes.lock().unwrap() =
-            routes.into_iter().map(|route| route.address()).collect();
+    pub fn set_delegated_routes(&self, routes: BTreeSet<cidr::IpCidr>) {
+        *self.delegated_routes.lock().unwrap() = routes;
+    }
+
+    pub fn get_delegated_routes(&self) -> BTreeSet<cidr::IpCidr> {
+        self.delegated_routes.lock().unwrap().clone()
     }
 
     pub fn is_ip_local_ipv6(&self, ip: &std::net::Ipv6Addr) -> bool {
         self.get_ipv6().map(|x| x.address() == *ip).unwrap_or(false)
-            || self
-                .get_public_ipv6_lease()
-                .map(|x| x.address() == *ip)
-                .unwrap_or(false)
+            || self.delegated_addrs.lock().unwrap().iter().any(|entry| {
+                matches!(entry.cidr, cidr::IpCidr::V6(v6) if v6.contains(ip))
+            })
     }
 
     pub fn is_ip_lowertier_managed_ipv6(&self, ip: &std::net::Ipv6Addr) -> bool {
-        self.is_ip_local_ipv6(ip) || self.public_ipv6_routes.lock().unwrap().contains(ip)
+        self.is_ip_local_ipv6(ip)
+            || self.delegated_routes.lock().unwrap().iter().any(|cidr| {
+                matches!(cidr, cidr::IpCidr::V6(v6) if v6.contains(ip))
+            })
     }
 
-    pub fn get_advertised_ipv6_public_addr_prefix(&self) -> Option<cidr::Ipv6Cidr> {
-        *self.advertised_ipv6_public_addr_prefix.lock().unwrap()
+    pub fn get_resolved_auto_ipv6_prefix(&self) -> Option<cidr::Ipv6Cidr> {
+        *self.resolved_auto_ipv6_prefix.lock().unwrap()
     }
 
-    pub fn set_advertised_ipv6_public_addr_prefix(&self, prefix: Option<cidr::Ipv6Cidr>) -> bool {
-        let mut guard = self.advertised_ipv6_public_addr_prefix.lock().unwrap();
+    pub fn set_resolved_auto_ipv6_prefix(&self, prefix: Option<cidr::Ipv6Cidr>) -> bool {
+        let mut guard = self.resolved_auto_ipv6_prefix.lock().unwrap();
         if *guard == prefix {
             return false;
         }
-
         *guard = prefix;
         true
+    }
+
+    pub fn set_delegation_pool_status(&self, pool_name: String, state: String, detail: String) {
+        self.delegation_pool_statuses
+            .lock()
+            .unwrap()
+            .insert(pool_name, (state, detail));
+    }
+
+    pub fn retain_delegation_pool_statuses(&self, active_names: &std::collections::HashSet<String>) {
+        self.delegation_pool_statuses
+            .lock()
+            .unwrap()
+            .retain(|name, _| active_names.contains(name));
+    }
+
+    pub fn get_delegation_pool_status(&self, pool_name: &str) -> Option<(String, String)> {
+        self.delegation_pool_statuses
+            .lock()
+            .unwrap()
+            .get(pool_name)
+            .cloned()
     }
 
     pub fn get_id(&self) -> uuid::Uuid {
@@ -1634,19 +1698,19 @@ impl GlobalCtx {
         ));
     }
 
-    /// Set the runtime IPv6-provider advertised bit without touching
+    /// Set the runtime subnet-delegation-provider advertised bit without touching
     /// config-derived feature flags.
-    pub fn set_ipv6_public_addr_provider_feature_flag(&self, enabled: bool) -> bool {
+    pub fn set_delegation_provider_feature_flag(&self, enabled: bool) -> bool {
         let mut base_feature_flags = self.base_feature_flags.load();
-        base_feature_flags.ipv6_public_addr_provider = enabled;
+        base_feature_flags.delegation_provider = enabled;
         self.base_feature_flags.store(base_feature_flags);
 
         let mut feature_flags = self.feature_flags.load();
-        if feature_flags.ipv6_public_addr_provider == enabled {
+        if feature_flags.delegation_provider == enabled {
             return false;
         }
 
-        feature_flags.ipv6_public_addr_provider = enabled;
+        feature_flags.delegation_provider = enabled;
         self.feature_flags.store(feature_flags);
         true
     }

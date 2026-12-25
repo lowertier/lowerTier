@@ -58,11 +58,12 @@ To make discovery fast in every case, keep one member reachable from the interne
 
 ```toml
 [nat]
-p2p = "on"              # on | lazy (only when traffic needs it) | required (never relay) | off
+p2p = "on"              # on | lazy (only when traffic needs it) | off (set relay.use_relays = false to prohibit relaying)
 udp_punch = true
 tcp_punch = true
 symmetric_punch = true  # port search toward NATs that change ports
 # stun = ["192.0.2.20:3478"]       # built-in lists when absent
+# stun_v6 = ["[2001:db8::1]:3478"]
 # stun_tcp = ["192.0.2.20:3478"]
 ```
 

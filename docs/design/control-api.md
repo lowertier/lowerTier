@@ -27,7 +27,7 @@ Paginate lists with `Page { limit, page_token }`. Bind page tokens to the resour
 
 ## Instances, node, peers, and routes
 
-Methods: `ListInstances`, `CreateInstance`, `StartInstance`, `StopInstance`, `DeleteInstance`, `GetNode`, `ListPeers`, `ListRoutes`.
+Methods: `ListInstances`, `CreateInstance`, `StartInstance`, `StopInstance`, `DeleteInstance`, `GetNode`, `ListPeers`, `ListRoutes`, `ListPaths`, `GetSubnets`.
 Retain `NetworkInstanceManager` and `--daemon`. Instance deletion requires a stopped instance.
 
 Peer snapshots contain peer key, peer ID, connections, transport, lanes, NAT types, RTT in microseconds,

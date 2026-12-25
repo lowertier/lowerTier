@@ -48,7 +48,7 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{Context as TaskContext, Poll},
-    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime},
 };
 use tokio::{
     net::UdpSocket,
@@ -3002,23 +3002,32 @@ impl QuicDecoySocket {
                 last_cleanup: Instant::now(),
             }),
             decoy_tx,
-            last_route_cleanup_seconds: AtomicU64::new(0),
+            last_route_cleanup_seconds: AtomicU64::new(Self::now_seconds()),
         })
     }
 
     fn now_seconds() -> u64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs()
+        static EPOCH: OnceLock<quanta::Instant> = OnceLock::new();
+        EPOCH.get_or_init(quanta::Instant::now).elapsed().as_secs()
     }
 
+    #[cfg(test)]
     fn route(&self, client: SocketAddr, packet: &[u8]) -> Option<QuicSocketRoute> {
-        let now_seconds = Self::now_seconds();
+        self.route_at(client, packet, Self::now_seconds())
+    }
+
+    fn route_at(
+        &self,
+        client: SocketAddr,
+        packet: &[u8],
+        now_seconds: u64,
+    ) -> Option<QuicSocketRoute> {
         if let Some(entry) = self.routes.get(&client) {
-            entry
-                .last_seen_seconds
-                .store(now_seconds, Ordering::Relaxed);
+            if entry.last_seen_seconds.load(Ordering::Relaxed) != now_seconds {
+                entry
+                    .last_seen_seconds
+                    .store(now_seconds, Ordering::Relaxed);
+            }
             return Some(entry.route);
         }
         // Rebinding changes the tuple but keeps the connection ID. Quinn checks the
@@ -3114,11 +3123,23 @@ impl QuicDecoySocket {
         }
     }
 
+    #[cfg(test)]
     fn route_received(&self, received: quinn::udp::RecvMeta, bytes: &mut [u8]) -> usize {
+        self.route_received_at(received, bytes, Self::now_seconds())
+    }
+
+    fn route_received_at(
+        &self,
+        received: quinn::udp::RecvMeta,
+        bytes: &mut [u8],
+        now_seconds: u64,
+    ) -> usize {
         if let Some(entry) = self.routes.get(&received.addr) {
-            entry
-                .last_seen_seconds
-                .store(Self::now_seconds(), Ordering::Relaxed);
+            if entry.last_seen_seconds.load(Ordering::Relaxed) != now_seconds {
+                entry
+                    .last_seen_seconds
+                    .store(now_seconds, Ordering::Relaxed);
+            }
             match entry.route {
                 QuicSocketRoute::Local => return received.len,
                 QuicSocketRoute::Decoy => {
@@ -3132,7 +3153,7 @@ impl QuicDecoySocket {
         // A GRO buffer can mix established traffic and a new Initial packet.
         for offset in (0..received.len).step_by(stride) {
             let end = (offset + stride).min(received.len);
-            match self.route(received.addr, &bytes[offset..end]) {
+            match self.route_at(received.addr, &bytes[offset..end], now_seconds) {
                 Some(QuicSocketRoute::Local) => {
                     if offset != local_len {
                         bytes.copy_within(offset..end, local_len);
@@ -3182,10 +3203,11 @@ impl AsyncUdpSocket for QuicDecoySocket {
                 Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
                 Poll::Ready(Ok(count)) => count,
             };
+            let now_seconds = Self::now_seconds();
             let mut local_count = 0;
             for index in 0..count {
                 let mut received = meta[index];
-                let local_len = self.route_received(received, &mut bufs[index]);
+                let local_len = self.route_received_at(received, &mut bufs[index], now_seconds);
                 if local_len != 0 {
                     received.len = local_len;
                     if local_count != index {
@@ -4675,7 +4697,7 @@ mod tests {
     #[test]
     fn routing_connection_ids_validate_and_reject_changes() {
         let secret = b"routing-test-secret-material";
-        let now = UNIX_EPOCH + Duration::from_secs(1_800);
+        let now = std::time::UNIX_EPOCH + Duration::from_secs(1_800);
         let cid = quic_routing_cid(secret, now);
         let mut packet = vec![0xc0, 0, 0, 0, 1, cid.len() as u8];
         packet.extend_from_slice(&cid);

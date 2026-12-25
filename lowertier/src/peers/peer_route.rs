@@ -10,7 +10,7 @@ use std::{
 };
 
 use arc_swap::ArcSwap;
-use cidr::{IpCidr, Ipv4Cidr, Ipv6Cidr, Ipv6Inet};
+use cidr::{IpCidr, Ipv4Cidr, Ipv6Cidr};
 use crossbeam::atomic::AtomicCell;
 use dashmap::DashMap;
 use hmac::{Hmac, Mac};
@@ -52,13 +52,14 @@ use crate::{
         acl::GroupIdentity,
         common::{Ipv4Inet, NatType, StunInfo},
         peer_rpc::{
+            DelegatedLeaseAdvertisement, DelegatedPoolAdvertisement,
             ForeignNetworkRouteInfoEntry, ForeignNetworkRouteInfoKey, PeerGroupInfo, PeerIdVersion,
             PeerIdentityType, PeerRouteRpc, PeerRouteRpcClientFactory, PeerRouteRpcServer,
-            PublicIpv6AddrRpcServer, RouteForeignNetworkInfos, RouteForeignNetworkSummary,
-            RoutePeerInfo, RoutePeerInfos, SecureAuthLevel, SyncRouteInfoError,
-            SyncRouteInfoRequest, SyncRouteInfoResponse, TrustedCredentialPubkey,
-            TrustedCredentialPubkeyProof, route_foreign_network_infos,
-            route_foreign_network_summary, sync_route_info_request::ConnInfo,
+            RouteForeignNetworkInfos, RouteForeignNetworkSummary, RoutePeerInfo, RoutePeerInfos,
+            SecureAuthLevel, SubnetDelegationRpcServer, SyncRouteInfoError, SyncRouteInfoRequest,
+            SyncRouteInfoResponse, TrustedCredentialPubkey, TrustedCredentialPubkeyProof,
+            route_foreign_network_infos, route_foreign_network_summary,
+            sync_route_info_request::ConnInfo,
         },
         rpc_types::{
             self,
@@ -71,14 +72,15 @@ use crate::{
 use super::{
     graph_algo::{dijkstra_with_first_hop, dijkstra_with_first_hop_filtered},
     peer_rpc::PeerRpcManager,
-    public_ipv6::{
-        PublicIpv6PeerRouteInfo, PublicIpv6RouteControl, PublicIpv6Service, PublicIpv6SyncTrigger,
-    },
     route_trait::{
         DefaultRouteCostCalculator, ForeignNetworkRouteInfoMap, NextHopPolicy, RouteCostCalculator,
         RouteCostCalculatorInterface, RouteQuality,
     },
     service_route::{ServiceRoute, ServiceRouteAction, ServiceRouteSnapshot},
+    subnet_delegation::{
+        ClientLease, DelegationPeerRouteInfo, LocalPoolSnapshot, SubnetDelegationRouteControl,
+        SubnetDelegationService, SubnetDelegationSyncTrigger,
+    },
 };
 use crate::peers::PUBLIC_SERVER_HOSTNAME_PREFIX;
 
@@ -654,8 +656,6 @@ impl RoutePeerInfo {
 
             noise_static_pubkey: Vec::new(),
             trusted_credential_pubkeys: Vec::new(),
-            ipv6_public_addr_prefix: None,
-            ipv6_public_addr_lease: None,
             multicast_groups: Vec::new(),
             identity_type: PeerIdentityType::Admin as i32,
             bridge_attestation_hmac: Vec::new(),
@@ -664,6 +664,8 @@ impl RoutePeerInfo {
             relay_link_cost: Vec::new(),
             incarnation_started_unix_ms: 0,
             offline_retention: None,
+            delegated_pools: Vec::new(),
+            delegated_leases: Vec::new(),
         }
     }
 
@@ -681,7 +683,8 @@ impl RoutePeerInfo {
         peer_route_id: u64,
         incarnation_started_unix_ms: u64,
         global_ctx: &ArcGlobalCtx,
-        public_ipv6_addr_lease: Option<Ipv6Inet>,
+        delegated_pools: Vec<DelegatedPoolAdvertisement>,
+        delegated_leases: Vec<DelegatedLeaseAdvertisement>,
     ) -> Self {
         let stun_info = global_ctx.get_stun_info_collector().get_stun_info();
         let noise_static_pubkey = global_ctx
@@ -714,8 +717,7 @@ impl RoutePeerInfo {
                 .config
                 .get_proxy_cidrs()
                 .iter()
-                .map(|x| x.mapped_cidr.unwrap_or(x.cidr))
-                .map(|x| x.to_string())
+                .map(|x| crate::common::config::format_cidr(x.mapped_cidr.unwrap_or(x.cidr)))
                 .collect()
         };
         let groups = if matches!(identity_type, PeerIdentityType::ForeignRelay) {
@@ -748,14 +750,16 @@ impl RoutePeerInfo {
                 .unwrap_or(24),
 
             ipv6_addr: global_ctx.get_ipv6().map(|x| x.into()),
-            ipv6_public_addr_prefix: global_ctx.get_advertised_ipv6_public_addr_prefix().map(
-                |prefix| {
-                    Ipv6Inet::new(prefix.first_address(), prefix.network_length())
-                        .unwrap()
-                        .into()
-                },
-            ),
-            ipv6_public_addr_lease: public_ipv6_addr_lease.map(Into::into),
+            delegated_pools: if matches!(identity_type, PeerIdentityType::ForeignRelay) {
+                Vec::new()
+            } else {
+                delegated_pools
+            },
+            delegated_leases: if matches!(identity_type, PeerIdentityType::ForeignRelay) {
+                Vec::new()
+            } else {
+                delegated_leases
+            },
 
             groups,
 
@@ -866,8 +870,8 @@ impl From<RoutePeerInfo> for crate::proto::api::instance::Route {
             path_latency_latency_first: None,
 
             ipv6_addr: val.ipv6_addr,
-            public_ipv6_addr: val.ipv6_public_addr_lease,
-            ipv6_public_addr_prefix: val.ipv6_public_addr_prefix,
+            delegated_pools: val.delegated_pools,
+            delegated_leases: val.delegated_leases,
             next_hop_peer_id_speed_first: None,
             path_delivery_bps_speed_first: None,
             path_latency_speed_first: None,
@@ -2401,7 +2405,8 @@ impl SyncedRouteInfo {
         my_peer_route_id: u64,
         my_incarnation_started_unix_ms: u64,
         global_ctx: &ArcGlobalCtx,
-        public_ipv6_addr_lease: Option<Ipv6Inet>,
+        delegated_pools: Vec<DelegatedPoolAdvertisement>,
+        delegated_leases: Vec<DelegatedLeaseAdvertisement>,
     ) -> bool {
         let _topology_guard = self.topology_state_lock();
         let mut new = RoutePeerInfo::new_updated_self(
@@ -2409,7 +2414,8 @@ impl SyncedRouteInfo {
             my_peer_route_id,
             my_incarnation_started_unix_ms,
             global_ctx,
-            public_ipv6_addr_lease,
+            delegated_pools,
+            delegated_leases,
         );
         let mut guard = self.peer_infos.upgradable_read();
         let old = guard.get(&my_peer_id);
@@ -4284,19 +4290,68 @@ impl RouteTable {
                     .or_insert(peer_id_and_version);
             }
 
-            if let Some(ipv6_addr) = info
-                .ipv6_public_addr_lease
-                .as_ref()
-                .and_then(|addr| addr.address)
-            {
-                ipv6_peer_id_map
-                    .entry(ipv6_addr.into())
-                    .and_modify(|value| {
-                        if is_new_peer_better(value) {
-                            *value = peer_id_and_version;
-                        }
-                    })
-                    .or_insert(peer_id_and_version);
+            for lease in &info.delegated_leases {
+                let Ok(cidr) = lease.cidr.parse::<IpCidr>() else {
+                    continue;
+                };
+                match cidr {
+                    IpCidr::V4(v4) if v4.network_length() == 32 => {
+                        ipv4_peer_id_map
+                            .entry(v4.first_address())
+                            .and_modify(|value| {
+                                if is_new_peer_better(value) {
+                                    *value = peer_id_and_version;
+                                }
+                            })
+                            .or_insert(peer_id_and_version);
+                    }
+                    IpCidr::V6(v6) if v6.network_length() == 128 => {
+                        ipv6_peer_id_map
+                            .entry(v6.first_address())
+                            .and_modify(|value| {
+                                if is_new_peer_better(value) {
+                                    *value = peer_id_and_version;
+                                }
+                            })
+                            .or_insert(peer_id_and_version);
+                    }
+                    IpCidr::V4(v4) => {
+                        service_routes.push(ServiceRoute {
+                            prefix: IpCidr::V4(v4),
+                            gateway: *peer_id,
+                            preference: 120,
+                            metric: 0,
+                            path_id: u64::from(*peer_id),
+                            action: ServiceRouteAction::Forward,
+                        });
+                        cidr_peer_id_map
+                            .entry(v4)
+                            .and_modify(|value| {
+                                if *peer_id == my_peer_id || is_new_peer_better(value) {
+                                    *value = peer_id_and_version;
+                                }
+                            })
+                            .or_insert(peer_id_and_version);
+                    }
+                    IpCidr::V6(v6) => {
+                        service_routes.push(ServiceRoute {
+                            prefix: IpCidr::V6(v6),
+                            gateway: *peer_id,
+                            preference: 120,
+                            metric: 0,
+                            path_id: u64::from(*peer_id),
+                            action: ServiceRouteAction::Forward,
+                        });
+                        cidr_v6_peer_id_map
+                            .entry(v6)
+                            .and_modify(|value| {
+                                if *peer_id == my_peer_id || is_new_peer_better(value) {
+                                    *value = peer_id_and_version;
+                                }
+                            })
+                            .or_insert(peer_id_and_version);
+                    }
+                }
             }
 
             for cidr in &info.proxy_cidrs {
@@ -5059,8 +5114,9 @@ struct PeerRouteServiceImpl {
     foreign_network_owner_map: DashMap<NetworkIdentity, Vec<PeerId>>,
     foreign_network_my_peer_id_map: DashMap<(String, PeerId), PeerId>,
     synced_route_info: SyncedRouteInfo,
-    public_ipv6_service: std::sync::Mutex<Weak<PublicIpv6Service>>,
-    self_public_ipv6_addr_lease: std::sync::Mutex<Option<Ipv6Inet>>,
+    delegation_service: std::sync::Mutex<Weak<SubnetDelegationService>>,
+    self_delegated_pools: std::sync::Mutex<Vec<DelegatedPoolAdvertisement>>,
+    self_delegated_leases: std::sync::Mutex<Vec<DelegatedLeaseAdvertisement>>,
     cached_interface_peer_snapshot: std::sync::Mutex<Arc<InterfacePeerSnapshot>>,
     interface_peers_generation: AtomicU64,
     applied_interface_peers_generation: AtomicU64,
@@ -5221,8 +5277,9 @@ impl PeerRouteServiceImpl {
                 locally_authenticated_peers: DashMap::new(),
                 version: AtomicVersion::new(),
             },
-            public_ipv6_service: std::sync::Mutex::new(Weak::new()),
-            self_public_ipv6_addr_lease: std::sync::Mutex::new(None),
+            delegation_service: std::sync::Mutex::new(Weak::new()),
+            self_delegated_pools: std::sync::Mutex::new(Vec::new()),
+            self_delegated_leases: std::sync::Mutex::new(Vec::new()),
             cached_interface_peer_snapshot: std::sync::Mutex::new(Arc::new(
                 InterfacePeerSnapshot::default(),
             )),
@@ -5262,16 +5319,16 @@ impl PeerRouteServiceImpl {
         }
     }
 
-    fn set_public_ipv6_service(&self, service: Weak<PublicIpv6Service>) {
-        *self.public_ipv6_service.lock().unwrap() = service;
+    fn set_delegation_service(&self, service: Weak<SubnetDelegationService>) {
+        *self.delegation_service.lock().unwrap() = service;
     }
 
-    fn public_ipv6_service(&self) -> Option<Arc<PublicIpv6Service>> {
-        self.public_ipv6_service.lock().unwrap().upgrade()
+    fn delegation_service(&self) -> Option<Arc<SubnetDelegationService>> {
+        self.delegation_service.lock().unwrap().upgrade()
     }
 
-    fn notify_public_ipv6_route_change(&self) -> bool {
-        self.public_ipv6_service()
+    fn notify_delegation_route_change(&self) -> bool {
+        self.delegation_service()
             .map(|service| service.handle_route_change())
             .unwrap_or(false)
     }
@@ -5622,12 +5679,15 @@ impl PeerRouteServiceImpl {
     }
 
     fn update_my_peer_info(&self) -> bool {
+        let pools = self.self_delegated_pools.lock().unwrap().clone();
+        let leases = self.self_delegated_leases.lock().unwrap().clone();
         self.synced_route_info.update_my_peer_info(
             self.my_peer_id,
             self.my_peer_route_id,
             self.my_incarnation_started_unix_ms,
             &self.global_ctx,
-            *self.self_public_ipv6_addr_lease.lock().unwrap(),
+            pools,
+            leases,
         )
     }
 
@@ -6469,34 +6529,86 @@ impl PeerRouteServiceImpl {
         } else {
             previous.foreign_network_my_peer_id_map.clone()
         };
-        let public_ipv6_gateway_peer_id = self
-            .public_ipv6_service()
-            .and_then(|service| service.provider_peer_id_for_client())
+        let delegated_ipv4_gateway_peer_id = self
+            .delegation_service()
+            .and_then(|service| service.delegated_ipv4_gateway_peer_id())
             .filter(|peer_id| {
                 (*peer_id == self.my_peer_id || route_table.peer_reachable(*peer_id))
-                    && route_table.peer_infos.get(peer_id).is_some_and(|info| {
-                        info.feature_flag
-                            .as_ref()
-                            .is_some_and(|features| features.ipv6_public_addr_provider)
-                            && info.ipv6_public_addr_prefix.is_some()
-                    })
+                    && route_table
+                        .peer_infos
+                        .get(peer_id)
+                        .is_some_and(|info| !info.delegated_pools.is_empty())
             });
+        let delegated_ipv6_gateway_peer_id = self
+            .delegation_service()
+            .and_then(|service| service.delegated_ipv6_gateway_peer_id())
+            .filter(|peer_id| {
+                (*peer_id == self.my_peer_id || route_table.peer_reachable(*peer_id))
+                    && route_table
+                        .peer_infos
+                        .get(peer_id)
+                        .is_some_and(|info| !info.delegated_pools.is_empty())
+            });
+
+        // Merge any return routes for parent pools of our own active delegated leases.
+        let pool_return_routes = self
+            .delegation_service()
+            .map(|service| service.delegated_pool_return_routes())
+            .unwrap_or_default();
+        let (service_routes, cidr_v4_map, cidr_v6_map) = if pool_return_routes.is_empty() {
+            (
+                route_table.service_routes.clone(),
+                route_table.cidr_peer_id_map.clone(),
+                route_table.cidr_v6_peer_id_map.clone(),
+            )
+        } else {
+            let mut routes_vec = route_table.service_routes.routes().to_vec();
+            let mut v4_map = (*route_table.cidr_peer_id_map).clone();
+            let mut v6_map = (*route_table.cidr_v6_peer_id_map).clone();
+            for (pool_cidr, provider_peer_id) in pool_return_routes {
+                if !route_table.peer_reachable(provider_peer_id) {
+                    continue;
+                }
+                routes_vec.push(ServiceRoute {
+                    prefix: pool_cidr,
+                    gateway: provider_peer_id,
+                    preference: 80,
+                    metric: 0,
+                    path_id: u64::from(provider_peer_id),
+                    action: ServiceRouteAction::Forward,
+                });
+                match pool_cidr {
+                    IpCidr::V4(v4) => {
+                        v4_map.entry(v4).or_insert(provider_peer_id);
+                    }
+                    IpCidr::V6(v6) => {
+                        v6_map.entry(v6).or_insert(provider_peer_id);
+                    }
+                }
+            }
+            (
+                Arc::new(ServiceRouteSnapshot::from_routes(generation, routes_vec)),
+                Arc::new(v4_map),
+                Arc::new(v6_map),
+            )
+        };
 
         let control_hop = self.control_hop.lock().unwrap().clone();
         let decision_snapshot = ForwardingDecisionSnapshot::from_parts_with_service_routes(
             generation,
             forwarding_peers.clone(),
             route_table.suppressed_peer_ids.clone(),
-            public_ipv6_gateway_peer_id,
+            delegated_ipv6_gateway_peer_id,
             route_table.next_hop_map.clone(),
             route_table_with_cost.next_hop_map.clone(),
             route_table_with_speed.next_hop_map.clone(),
             route_table.ipv4_peer_id_map.clone(),
             route_table.ipv6_peer_id_map.clone(),
-            route_table.cidr_peer_id_map.clone(),
-            route_table.cidr_v6_peer_id_map.clone(),
-            route_table.service_routes.clone(),
+            cidr_v4_map,
+            cidr_v6_map,
+            service_routes,
         )
+        .with_delegated_ipv4_gateway(delegated_ipv4_gateway_peer_id)
         .with_control_hop(control_hop.clone());
 
         let has_route_input = route_input.is_some();
@@ -6784,7 +6896,7 @@ impl PeerRouteServiceImpl {
                 let domains = RouteRebuildDomains::from_bits(bits);
                 self.rebuild_domains(domains);
                 if domains.topology {
-                    self.notify_public_ipv6_route_change();
+                    self.notify_delegation_route_change();
                 }
             }
         }
@@ -7079,12 +7191,12 @@ impl PeerRouteServiceImpl {
             self.rebuild_domains(RouteRebuildDomains::foreign());
         }
 
-        let mut public_ipv6_state_updated = false;
+        let mut delegation_state_updated = false;
         if untrusted_changed {
             self.update_route_table_and_cached_local_conn_bitmap();
-            public_ipv6_state_updated = self.notify_public_ipv6_route_change();
+            delegation_state_updated = self.notify_delegation_route_change();
         } else if my_peer_info_updated || my_conn_info_updated {
-            public_ipv6_state_updated = self.notify_public_ipv6_route_change();
+            delegation_state_updated = self.notify_delegation_route_change();
         }
         if my_peer_info_updated {
             self.update_peer_info_last_update();
@@ -7092,7 +7204,7 @@ impl PeerRouteServiceImpl {
         my_peer_info_updated
             || my_conn_info_updated
             || my_foreign_network_updated
-            || public_ipv6_state_updated
+            || delegation_state_updated
     }
 
     async fn refresh_acl_groups(&self) -> bool {
@@ -7119,16 +7231,16 @@ impl PeerRouteServiceImpl {
         let untrusted = self.refresh_credential_trusts_with_current_topology();
         self.disconnect_untrusted_peers(&untrusted).await;
 
-        let mut public_ipv6_state_updated = false;
+        let mut delegation_state_updated = false;
         if my_peer_info_updated || !untrusted.is_empty() {
             self.update_route_table_and_cached_local_conn_bitmap();
-            public_ipv6_state_updated = self.notify_public_ipv6_route_change();
+            delegation_state_updated = self.notify_delegation_route_change();
         }
         if my_peer_info_updated {
             self.update_peer_info_last_update();
         }
 
-        my_peer_info_updated || !untrusted.is_empty() || public_ipv6_state_updated
+        my_peer_info_updated || !untrusted.is_empty() || delegation_state_updated
     }
 
     fn refresh_credential_trusts_with_current_topology(&self) -> Vec<PeerId> {
@@ -8633,11 +8745,11 @@ impl RouteSessionManager {
     }
 }
 
-struct PeerRoutePublicIpv6Handle {
+struct PeerRouteDelegationHandle {
     service_impl: Weak<PeerRouteServiceImpl>,
 }
 
-impl PublicIpv6RouteControl for PeerRoutePublicIpv6Handle {
+impl SubnetDelegationRouteControl for PeerRouteDelegationHandle {
     fn my_peer_id(&self) -> PeerId {
         self.service_impl
             .upgrade()
@@ -8645,7 +8757,7 @@ impl PublicIpv6RouteControl for PeerRoutePublicIpv6Handle {
             .unwrap_or_default()
     }
 
-    fn peer_route_snapshot(&self) -> Vec<PublicIpv6PeerRouteInfo> {
+    fn peer_route_snapshot(&self) -> Vec<DelegationPeerRouteInfo> {
         let Some(service_impl) = self.service_impl.upgrade() else {
             return Vec::new();
         };
@@ -8656,36 +8768,38 @@ impl PublicIpv6RouteControl for PeerRoutePublicIpv6Handle {
             .peer_infos
             .read()
             .iter()
-            .map(|(peer_id, info)| PublicIpv6PeerRouteInfo {
+            .map(|(peer_id, info)| DelegationPeerRouteInfo {
                 peer_id: *peer_id,
                 inst_id: route_peer_inst_id(info),
-                is_provider: info
-                    .feature_flag
-                    .as_ref()
-                    .map(|flags| flags.ipv6_public_addr_provider)
-                    .unwrap_or(false),
-                prefix: info
-                    .ipv6_public_addr_prefix
-                    .map(Into::into)
-                    .map(|prefix: Ipv6Inet| prefix.network()),
-                lease: info.ipv6_public_addr_lease.map(Into::into),
+                peer_key: info.noise_static_pubkey.clone(),
+                ipv4_addr: info.ipv4_addr.map(Into::into),
+                hostname: info.hostname.clone().unwrap_or_default(),
+                advertised_pools: info.delegated_pools.clone(),
+                delegated_leases: info.delegated_leases.clone(),
                 reachable: *peer_id == service_impl.my_peer_id
                     || snapshot.route_table.peer_reachable(*peer_id),
             })
             .collect()
     }
 
-    fn publish_self_public_ipv6_lease(&self, lease: Option<Ipv6Inet>) -> bool {
+    fn publish_self_delegation(
+        &self,
+        pools: Vec<DelegatedPoolAdvertisement>,
+        leases: Vec<DelegatedLeaseAdvertisement>,
+    ) -> bool {
         let Some(service_impl) = self.service_impl.upgrade() else {
             return false;
         };
 
-        let mut current = service_impl.self_public_ipv6_addr_lease.lock().unwrap();
-        if *current == lease {
+        let mut pools_guard = service_impl.self_delegated_pools.lock().unwrap();
+        let mut leases_guard = service_impl.self_delegated_leases.lock().unwrap();
+        if *pools_guard == pools && *leases_guard == leases {
             return false;
         }
-        *current = lease;
-        drop(current);
+        *pools_guard = pools;
+        *leases_guard = leases;
+        drop(leases_guard);
+        drop(pools_guard);
 
         let changed = service_impl.update_my_peer_info();
         if changed {
@@ -8696,11 +8810,11 @@ impl PublicIpv6RouteControl for PeerRoutePublicIpv6Handle {
 }
 
 #[derive(Clone)]
-struct PeerRoutePublicIpv6SyncTrigger {
+struct PeerRouteDelegationSyncTrigger {
     session_mgr: RouteSessionManager,
 }
 
-impl PublicIpv6SyncTrigger for PeerRoutePublicIpv6SyncTrigger {
+impl SubnetDelegationSyncTrigger for PeerRouteDelegationSyncTrigger {
     fn sync_now(&self, reason: &str) {
         self.session_mgr.sync_now(reason);
     }
@@ -8712,7 +8826,7 @@ pub struct PeerRoute {
     peer_rpc: Weak<PeerRpcManager>,
 
     service_impl: Arc<PeerRouteServiceImpl>,
-    public_ipv6_service: Arc<PublicIpv6Service>,
+    delegation_service: Arc<SubnetDelegationService>,
     session_mgr: RouteSessionManager,
 
     tasks: std::sync::Mutex<JoinSet<()>>,
@@ -8736,17 +8850,17 @@ impl PeerRoute {
     ) -> Arc<Self> {
         let service_impl = Arc::new(PeerRouteServiceImpl::new(my_peer_id, global_ctx.clone()));
         let session_mgr = RouteSessionManager::new(service_impl.clone(), peer_rpc.clone());
-        let public_ipv6_service = Arc::new(PublicIpv6Service::new(
+        let delegation_service = Arc::new(SubnetDelegationService::new(
             global_ctx.clone(),
             Arc::downgrade(&peer_rpc),
-            Arc::new(PeerRoutePublicIpv6Handle {
+            Arc::new(PeerRouteDelegationHandle {
                 service_impl: Arc::downgrade(&service_impl),
             }),
-            Arc::new(PeerRoutePublicIpv6SyncTrigger {
+            Arc::new(PeerRouteDelegationSyncTrigger {
                 session_mgr: session_mgr.clone(),
             }),
         ));
-        service_impl.set_public_ipv6_service(Arc::downgrade(&public_ipv6_service));
+        service_impl.set_delegation_service(Arc::downgrade(&delegation_service));
 
         Arc::new(PeerRoute {
             my_peer_id,
@@ -8754,7 +8868,7 @@ impl PeerRoute {
             peer_rpc: Arc::downgrade(&peer_rpc),
 
             service_impl,
-            public_ipv6_service,
+            delegation_service,
             session_mgr,
 
             tasks: std::sync::Mutex::new(JoinSet::new()),
@@ -8782,6 +8896,7 @@ impl PeerRoute {
         session_mgr: RouteSessionManager,
     ) {
         let mut global_event_receiver = service_impl.global_ctx.subscribe();
+        let mut config_rx = service_impl.global_ctx.config.config_watch();
         service_impl.mark_interface_peers_dirty();
         loop {
             if service_impl.expire_verified_bridge_attestations() {
@@ -8804,14 +8919,26 @@ impl PeerRoute {
                 .map_or(bridge_attestation_sleep, |speed_expiry| {
                     bridge_attestation_sleep.min(speed_expiry)
                 })
-                // Local configuration changes (ipv4, proxy cidrs, ...) have no
-                // global event. Keep the one-second resync cadence so
-                // update_my_infos observes them promptly.
-                .min(Duration::from_secs(1));
+                .min(Duration::from_secs(5));
             select! {
+                changed = config_rx.changed() => {
+                    if changed.is_ok()
+                        && let Some(svc) = service_impl.delegation_service()
+                        && svc.handle_config_or_provider_change()
+                    {
+                        session_mgr.sync_now("delegation_config_change");
+                    }
+                }
                 ev = global_event_receiver.recv() => {
                     if let Ok(ev_ref) = &ev {
                         service_impl.handle_global_ctx_event(ev_ref);
+                        if matches!(ev_ref, GlobalCtxEvent::ConfigPatched) {
+                            if let Some(svc) = service_impl.delegation_service() {
+                                if svc.handle_config_or_provider_change() {
+                                    session_mgr.sync_now("delegation_config_patched");
+                                }
+                            }
+                        }
                     } else {
                         service_impl.mark_interface_peers_dirty();
                         global_event_receiver = global_event_receiver.resubscribe();
@@ -8830,14 +8957,15 @@ impl PeerRoute {
 
         // make sure my_peer_id is in the peer_infos.
         self.service_impl.update_my_infos().await;
-        self.public_ipv6_service.handle_route_change();
+        self.delegation_service.handle_config_or_provider_change();
+        self.delegation_service.handle_route_change();
 
         peer_rpc.rpc_server().registry().register(
             PeerRouteRpcServer::new(self.session_mgr.clone()),
             &self.global_ctx.get_network_name(),
         );
         peer_rpc.rpc_server().registry().register(
-            PublicIpv6AddrRpcServer::new(self.public_ipv6_service.rpc_server()),
+            SubnetDelegationRpcServer::new(self.delegation_service.rpc_server()),
             &self.global_ctx.get_network_name(),
         );
 
@@ -8870,12 +8998,12 @@ impl PeerRoute {
         self.tasks
             .lock()
             .unwrap()
-            .spawn(self.public_ipv6_service.clone().provider_gc_routine());
+            .spawn(self.delegation_service.clone().provider_gc_routine());
 
         self.tasks
             .lock()
             .unwrap()
-            .spawn(self.public_ipv6_service.clone().client_routine());
+            .spawn(self.delegation_service.clone().client_routine());
     }
 }
 
@@ -8897,7 +9025,7 @@ impl Drop for PeerRoute {
             &self.global_ctx.get_network_name(),
         );
         peer_rpc.rpc_server().registry().unregister(
-            PublicIpv6AddrRpcServer::new(self.public_ipv6_service.rpc_server()),
+            SubnetDelegationRpcServer::new(self.delegation_service.rpc_server()),
             &self.global_ctx.get_network_name(),
         );
     }
@@ -9017,7 +9145,7 @@ impl Route for PeerRoute {
                 &self.global_ctx.get_network_name(),
             );
             peer_rpc.rpc_server().registry().unregister(
-                PublicIpv6AddrRpcServer::new(self.public_ipv6_service.rpc_server()),
+                SubnetDelegationRpcServer::new(self.delegation_service.rpc_server()),
                 &self.global_ctx.get_network_name(),
             );
         }
@@ -9221,48 +9349,33 @@ impl Route for PeerRoute {
             .collect()
     }
 
-    async fn list_public_ipv6_routes(&self) -> BTreeSet<Ipv6Inet> {
-        self.public_ipv6_service.list_routes()
+    async fn list_delegated_routes(&self) -> BTreeSet<IpCidr> {
+        self.delegation_service.list_routes()
     }
 
-    async fn get_my_public_ipv6_addr(&self) -> Option<Ipv6Inet> {
-        self.public_ipv6_service.my_addr()
+    async fn get_my_delegated_addrs(&self) -> Vec<crate::common::global_ctx::DelegatedTunAddr> {
+        self.delegation_service.my_delegated_addrs()
     }
 
-    async fn get_public_ipv6_gateway_peer_id(&self) -> Option<PeerId> {
-        self.public_ipv6_service.provider_peer_id_for_client()
+    async fn get_my_delegated_pool_advertisements(&self) -> Vec<DelegatedPoolAdvertisement> {
+        self.delegation_service.advertised_pools()
     }
 
-    async fn get_local_public_ipv6_info(
-        &self,
-    ) -> crate::proto::api::instance::ListPublicIpv6InfoResponse {
-        let Some((provider, leases)) = self.public_ipv6_service.local_provider_state() else {
-            return crate::proto::api::instance::ListPublicIpv6InfoResponse::default();
-        };
+    async fn get_my_delegated_lease_advertisements(&self) -> Vec<DelegatedLeaseAdvertisement> {
+        self.delegation_service.self_lease_advertisements()
+    }
 
-        crate::proto::api::instance::ListPublicIpv6InfoResponse {
-            provider_prefix: Some(
-                Ipv6Inet::new(
-                    provider.prefix.first_address(),
-                    provider.prefix.network_length(),
-                )
-                .unwrap()
-                .into(),
-            ),
-            provider_leases: leases
-                .into_iter()
-                .map(|lease| crate::proto::api::instance::PublicIpv6LeaseInfo {
-                    peer_id: lease.peer_id,
-                    inst_id: lease.inst_id.to_string(),
-                    leased_addr: Some(lease.addr.into()),
-                    valid_until_unix_seconds: lease
-                        .valid_until
-                        .duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default()
-                        .as_secs() as i64,
-                    reused: lease.reused,
-                })
-                .collect(),
+    async fn get_local_delegation_pools(&self) -> Vec<LocalPoolSnapshot> {
+        self.delegation_service.local_pools_snapshot()
+    }
+
+    async fn get_my_delegated_leases(&self) -> Vec<ClientLease> {
+        self.delegation_service.client_leases_snapshot()
+    }
+
+    async fn refresh_delegation(&self) {
+        if self.delegation_service.handle_config_or_provider_change() {
+            self.session_mgr.sync_now("refresh_delegation");
         }
     }
 

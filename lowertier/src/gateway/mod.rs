@@ -20,25 +20,44 @@ pub mod socks5;
 
 pub(crate) mod transport_proxy;
 
-fn cidr_mappings(cidrs: &[ProxyNetworkConfig]) -> Vec<(cidr::Ipv4Cidr, cidr::Ipv4Cidr)> {
-    let mut mappings = Vec::with_capacity(cidrs.len());
-    for cidr in cidrs {
-        let mapped = cidr.mapped_cidr.unwrap_or(cidr.cidr);
-        if let Some((_, real)) = mappings.iter_mut().find(|(network, _)| *network == mapped) {
-            // Preserve the last translation without changing first-match network order.
-            if mapped != cidr.cidr {
-                *real = cidr.cidr;
+#[derive(Debug, Default, PartialEq, Eq)]
+struct CidrMappings {
+    v4: Vec<(cidr::Ipv4Cidr, cidr::Ipv4Cidr)>,
+    v6: Vec<(cidr::Ipv6Cidr, cidr::Ipv6Cidr)>,
+}
+
+fn cidr_mappings(cidrs: &[ProxyNetworkConfig]) -> CidrMappings {
+    let mut v4 = Vec::new();
+    let mut v6 = Vec::new();
+    for entry in cidrs {
+        match (entry.cidr, entry.mapped_cidr.unwrap_or(entry.cidr)) {
+            (cidr::IpCidr::V4(real), cidr::IpCidr::V4(mapped)) => {
+                if let Some((_, existing_real)) = v4.iter_mut().find(|(net, _)| *net == mapped) {
+                    if mapped != real {
+                        *existing_real = real;
+                    }
+                } else {
+                    v4.push((mapped, real));
+                }
             }
-        } else {
-            mappings.push((mapped, cidr.cidr));
+            (cidr::IpCidr::V6(real), cidr::IpCidr::V6(mapped)) => {
+                if let Some((_, existing_real)) = v6.iter_mut().find(|(net, _)| *net == mapped) {
+                    if mapped != real {
+                        *existing_real = real;
+                    }
+                } else {
+                    v6.push((mapped, real));
+                }
+            }
+            _ => {}
         }
     }
-    mappings
+    CidrMappings { v4, v6 }
 }
 
 #[derive(Debug)]
 pub(crate) struct CidrSet {
-    cidr_set: Arc<ArcSwap<Vec<(cidr::Ipv4Cidr, cidr::Ipv4Cidr)>>>,
+    cidr_set: Arc<ArcSwap<CidrMappings>>,
     _updater: AbortOnDropHandle<()>,
 }
 
@@ -47,13 +66,13 @@ impl CidrSet {
         global_ctx
             .proxy_cidrs
             .get_or_init(|| {
+                let mut config_rx = global_ctx.config.config_watch();
                 let mut last_cidrs = global_ctx.config.get_proxy_cidrs();
                 let cidr_set = Arc::new(ArcSwap::from_pointee(cidr_mappings(&last_cidrs)));
                 let snapshot = cidr_set.clone();
                 let context = Arc::downgrade(&global_ctx);
                 let updater = tokio::spawn(async move {
-                    loop {
-                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                    while config_rx.changed().await.is_ok() {
                         let Some(context) = context.upgrade() else {
                             break;
                         };
@@ -75,7 +94,7 @@ impl CidrSet {
     pub fn contains_v4(&self, ipv4: std::net::Ipv4Addr, real_ip: &mut std::net::Ipv4Addr) -> bool {
         let ip = ipv4;
         let s = self.cidr_set.load();
-        for (cidr, real_cidr) in s.iter() {
+        for (cidr, real_cidr) in s.v4.iter() {
             if cidr.contains(&ip) {
                 if cidr != real_cidr {
                     let origin_network_bits = real_cidr.first().address().to_bits();
@@ -95,8 +114,28 @@ impl CidrSet {
         false
     }
 
+    #[allow(dead_code)]
+    pub fn contains_v6(&self, ipv6: std::net::Ipv6Addr, real_ip: &mut std::net::Ipv6Addr) -> bool {
+        let s = self.cidr_set.load();
+        for (cidr, real_cidr) in s.v6.iter() {
+            if cidr.contains(&ipv6) {
+                if cidr != real_cidr {
+                    let origin_network_bits = real_cidr.first().address().to_bits();
+                    let network_mask = cidr.mask().to_bits();
+                    let converted = (ipv6.to_bits() & !network_mask) | origin_network_bits;
+                    *real_ip = std::net::Ipv6Addr::from(converted);
+                } else {
+                    *real_ip = ipv6;
+                }
+                return true;
+            }
+        }
+        false
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.cidr_set.load().is_empty()
+        let s = self.cidr_set.load();
+        s.v4.is_empty() && s.v6.is_empty()
     }
 }
 
@@ -110,22 +149,53 @@ mod tests {
             crate::common::config::TomlConfigLoader::default(),
         ));
         let set = CidrSet::new(global_ctx);
-        let mapped = "172.20.0.0/16".parse().unwrap();
-        let old_real = "10.20.0.0/16".parse().unwrap();
-        let new_real = "10.30.0.0/16".parse().unwrap();
-        let cidrs = [old_real, new_real, mapped].map(|cidr| ProxyNetworkConfig {
-            cidr,
-            mapped_cidr: Some(mapped),
-            allow: None,
-        });
-        assert_eq!(cidr_mappings(&cidrs), vec![(mapped, new_real)]);
-        set.cidr_set.store(Arc::new(vec![(mapped, old_real)]));
+        let mapped: cidr::Ipv4Cidr = "172.20.0.0/16".parse().unwrap();
+        let old_real: cidr::Ipv4Cidr = "10.20.0.0/16".parse().unwrap();
+        let new_real: cidr::Ipv4Cidr = "10.30.0.0/16".parse().unwrap();
+        let v6_mapped: cidr::Ipv6Cidr = "fd20:1::/64".parse().unwrap();
+        let v6_real: cidr::Ipv6Cidr = "fd10:1::/64".parse().unwrap();
+        let cidrs = vec![
+            ProxyNetworkConfig {
+                cidr: old_real.into(),
+                mapped_cidr: Some(mapped.into()),
+                allow: None,
+            },
+            ProxyNetworkConfig {
+                cidr: new_real.into(),
+                mapped_cidr: Some(mapped.into()),
+                allow: None,
+            },
+            ProxyNetworkConfig {
+                cidr: mapped.into(),
+                mapped_cidr: Some(mapped.into()),
+                allow: None,
+            },
+            ProxyNetworkConfig {
+                cidr: v6_real.into(),
+                mapped_cidr: Some(v6_mapped.into()),
+                allow: None,
+            },
+        ];
+        assert_eq!(
+            cidr_mappings(&cidrs),
+            CidrMappings {
+                v4: vec![(mapped, new_real)],
+                v6: vec![(v6_mapped, v6_real)],
+            }
+        );
+        set.cidr_set.store(Arc::new(CidrMappings {
+            v4: vec![(mapped, old_real)],
+            v6: vec![(v6_mapped, v6_real)],
+        }));
         let old_snapshot = set.cidr_set.load_full();
         let mappings = set.cidr_set.clone();
         let writer = std::thread::spawn(move || {
             for index in 0..10_000 {
                 let real = if index % 2 == 0 { old_real } else { new_real };
-                mappings.store(Arc::new(vec![(mapped, real)]));
+                mappings.store(Arc::new(CidrMappings {
+                    v4: vec![(mapped, real)],
+                    v6: vec![(v6_mapped, v6_real)],
+                }));
             }
         });
         let ip = "172.20.0.5".parse().unwrap();
@@ -137,8 +207,12 @@ mod tests {
                     || real == std::net::Ipv4Addr::new(10, 30, 0, 5)
             );
         }
+        let v6_ip: std::net::Ipv6Addr = "fd20:1::42".parse().unwrap();
+        let mut real_v6 = v6_ip;
+        assert!(set.contains_v6(v6_ip, &mut real_v6));
+        assert_eq!(real_v6, "fd10:1::42".parse::<std::net::Ipv6Addr>().unwrap());
         writer.join().unwrap();
-        assert_eq!(*old_snapshot, vec![(mapped, old_real)]);
+        assert_eq!(old_snapshot.v4, vec![(mapped, old_real)]);
     }
 
     #[tokio::test]
@@ -149,8 +223,8 @@ mod tests {
         };
 
         let config = TomlConfigLoader::default();
-        let mapped = "172.20.0.0/16".parse().unwrap();
-        let real = "10.20.0.0/16".parse().unwrap();
+        let mapped: cidr::IpCidr = "172.20.0.0/16".parse().unwrap();
+        let real: cidr::IpCidr = "10.20.0.0/16".parse().unwrap();
         config.add_proxy_cidr(real, Some(mapped)).unwrap();
         let context = Arc::new(GlobalCtx::new(config));
         let tcp = CidrSet::new(context.clone());

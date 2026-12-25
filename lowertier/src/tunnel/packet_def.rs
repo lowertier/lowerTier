@@ -675,6 +675,14 @@ pub(crate) struct ParsedPacketMetadata {
     pub(crate) ethernet_network: Option<EthernetNetworkMetadata>,
 }
 
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) enum ControlClass {
+    #[default]
+    Unchecked,
+    Normal,
+    Critical,
+}
+
 #[derive(Debug)]
 pub struct ZCPacket {
     // Preserve transit classification when local encapsulation changes the source.
@@ -689,6 +697,7 @@ pub struct ZCPacket {
     inner: BytesMut,
     packet_type: ZCPacketType,
     lossy_hint: Option<bool>,
+    control_class: ControlClass,
     authenticated_peer_id: Option<PeerId>,
     authenticated_peer_identity_type: Option<PeerIdentityType>,
     authenticated_peer_secure_auth_level: Option<SecureAuthLevel>,
@@ -720,6 +729,7 @@ impl Clone for ZCPacket {
             multipath_seq: self.multipath_seq,
             packet_type: self.packet_type,
             lossy_hint: self.lossy_hint,
+            control_class: self.control_class,
             authenticated_peer_id: self.authenticated_peer_id,
             authenticated_peer_identity_type: self.authenticated_peer_identity_type,
             authenticated_peer_secure_auth_level: self.authenticated_peer_secure_auth_level,
@@ -798,6 +808,7 @@ impl ZCPacket {
             multipath_seq: None,
             packet_type: ZCPacketType::NIC,
             lossy_hint: None,
+            control_class: ControlClass::Unchecked,
             authenticated_peer_id: None,
             authenticated_peer_identity_type: None,
             authenticated_peer_secure_auth_level: None,
@@ -832,6 +843,7 @@ impl ZCPacket {
             inner: buf,
             packet_type,
             lossy_hint: None,
+            control_class: ControlClass::Unchecked,
             authenticated_peer_id: None,
             authenticated_peer_identity_type: None,
             authenticated_peer_secure_auth_level: None,
@@ -878,6 +890,7 @@ impl ZCPacket {
             inner: buf,
             packet_type,
             lossy_hint: None,
+            control_class: ControlClass::Unchecked,
             authenticated_peer_id: None,
             authenticated_peer_identity_type: None,
             authenticated_peer_secure_auth_level: None,
@@ -1027,6 +1040,7 @@ impl ZCPacket {
     pub fn mut_payload(&mut self) -> &mut [u8] {
         self.flow_hash = None;
         self.parsed_metadata = None;
+        self.control_class = ControlClass::Unchecked;
         let offset = self.payload_offset();
         &mut self.inner[offset..]
     }
@@ -1097,6 +1111,14 @@ impl ZCPacket {
         self.flow_hash = Some(flow_hash);
     }
 
+    pub(crate) fn control_class(&self) -> ControlClass {
+        self.control_class
+    }
+
+    pub(crate) fn set_control_class(&mut self, class: ControlClass) {
+        self.control_class = class;
+    }
+
     pub(crate) fn batch_key(&self) -> Option<usize> {
         self.batch_key
     }
@@ -1117,6 +1139,7 @@ impl ZCPacket {
         self.advance_inner(prefix_len);
         self.flow_hash = None;
         self.parsed_metadata = None;
+        self.control_class = ControlClass::Unchecked;
         Ok(())
     }
 
@@ -1170,6 +1193,7 @@ impl ZCPacket {
         self.inner[payload_offset..payload_offset + prefix.len()].copy_from_slice(prefix);
         self.flow_hash = None;
         self.parsed_metadata = None;
+        self.control_class = ControlClass::Unchecked;
         Ok(())
     }
 
@@ -1199,6 +1223,7 @@ impl ZCPacket {
         self.inner.extend_from_slice(suffix);
         self.flow_hash = None;
         self.parsed_metadata = None;
+        self.control_class = ControlClass::Unchecked;
         Ok(())
     }
 
@@ -1223,6 +1248,7 @@ impl ZCPacket {
         self.inner.truncate(self.inner.len() - suffix_len);
         self.flow_hash = None;
         self.parsed_metadata = None;
+        self.control_class = ControlClass::Unchecked;
         Ok(())
     }
 
@@ -1478,6 +1504,7 @@ impl ZCPacket {
 
     pub fn fill_peer_manager_hdr(&mut self, from_peer_id: u32, to_peer_id: u32, packet_type: u8) {
         self.flow_hash = None;
+        self.control_class = ControlClass::Unchecked;
         let payload_len = self.payload_len();
         let foreign_flags = (packet_type == PacketType::ForeignNetworkPacket as u8)
             .then(|| self.peer_manager_header().map(|hdr| hdr.flags))
@@ -1625,6 +1652,7 @@ impl ZCPacket {
             buf.extend_from_slice(tunnel_payload);
             let mut packet = Self::new_from_buf(buf, target_packet_type);
             packet.lossy_hint = self.lossy_hint;
+            packet.control_class = self.control_class;
             packet.authenticated_peer_id = self.authenticated_peer_id;
             packet.authenticated_peer_identity_type = self.authenticated_peer_identity_type;
             packet.authenticated_peer_secure_auth_level = self.authenticated_peer_secure_auth_level;
@@ -1680,6 +1708,7 @@ impl ZCPacket {
     pub fn mut_inner(&mut self) -> &mut BytesMut {
         self.flow_hash = None;
         self.parsed_metadata = None;
+        self.control_class = ControlClass::Unchecked;
         &mut self.inner
     }
 
@@ -1918,6 +1947,7 @@ impl ZCPacket {
         }
         self.advance_inner(foreign_hdr_len + self.payload_offset());
         self.packet_type = ZCPacketType::DummyTunnel;
+        self.control_class = ControlClass::Unchecked;
         Some(self)
     }
 

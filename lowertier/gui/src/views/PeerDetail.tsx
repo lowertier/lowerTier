@@ -146,6 +146,14 @@ function SelfDetail() {
         <dl class="facts">
           <dt>Address</dt>
           <dd class="mono">{node().ipv4_addr || NONE}</dd>
+          <Show when={node().ipv6_addr}>
+            <dt>IPv6 address</dt>
+            <dd class="mono">{node().ipv6_addr}</dd>
+          </Show>
+          <Show when={((node().delegated_leases ?? []) as Doc[]).length > 0}>
+            <dt>Delegated IPs</dt>
+            <dd class="mono pre">{((node().delegated_leases ?? []) as Doc[]).map((l) => `${l.cidr} (${l.pool_name})`).join("\n")}</dd>
+          </Show>
           <dt>Public key</dt>
           <dd>
             <Show when={key()} fallback={NONE}>
@@ -195,6 +203,10 @@ export default function PeerDetail(props: { id: number; onClose: () => void; onE
             <Show when={props.id !== SELF && row() && row()!.name !== row()!.hostname}>{row()!.hostname} · </Show>
             <Show when={address()} fallback={"no address"}>
               <span class="mono">{address()}</span>
+            </Show>
+            <Show when={props.id === SELF ? node().ipv6_addr : row()?.addressV6}>
+              {" · "}
+              <span class="mono">{props.id === SELF ? node().ipv6_addr : row()?.addressV6}</span>
             </Show>
           </p>
         </div>

@@ -2343,6 +2343,377 @@ details.settings-group:not([open]) > summary {
   color: var(--muted);
 }
 
+/* Perspective tabs (single-row scroll, border-block-end indicator, hidden=until-found panels) */
+.perspective-tabs {
+  display: grid;
+  gap: 16px;
+}
+
+.perspective-tablist {
+  display: flex;
+  flex-wrap: nowrap;
+  gap: 4px;
+  overflow-x: auto;
+  scroll-snap-type: inline proximity;
+  border-bottom: 1px solid var(--edge);
+  padding-block-end: 2px;
+  scrollbar-width: none;
+}
+
+.perspective-tablist::-webkit-scrollbar {
+  display: none;
+}
+
+.perspective-tablist [role="tab"] {
+  position: relative;
+  flex: none;
+  scroll-snap-align: start;
+  padding: 9px 14px 11px;
+  background: transparent;
+  border: 0;
+  color: var(--muted);
+  font-weight: 500;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.perspective-tablist [role="tab"]:hover {
+  color: var(--ink);
+}
+
+.perspective-tablist [role="tab"][aria-selected="true"] {
+  color: var(--ink);
+}
+
+.perspective-tablist [role="tab"][aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  inset: auto 8px 0;
+  border-block-end: 3px solid var(--accent);
+}
+
+.perspective-panels {
+  display: grid;
+}
+
+.perspective-panels > [role="tabpanel"] {
+  grid-area: 1 / 1;
+}
+
+/* Responsive data tables with sticky headers and @container stacked card fallback */
+.table-wrapper {
+  overflow: auto;
+  max-inline-size: 100%;
+  max-block-size: min(560px, 78vh);
+  container-type: inline-size;
+  border-radius: 10px;
+  background: var(--surface);
+  box-shadow: 0 0 0 1px var(--edge);
+}
+
+.table-wrapper.compact {
+  max-block-size: min(320px, 55vh);
+}
+
+table.responsive-table {
+  width: 100%;
+  border-collapse: separate;
+  border-spacing: 0;
+}
+
+table.responsive-table thead {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 2;
+}
+
+table.responsive-table tbody th {
+  position: sticky;
+  inset-inline-start: 0;
+  z-index: 1;
+  background: var(--surface);
+  font-weight: 500;
+  color: var(--ink);
+  border-top: 1px solid var(--edge);
+  text-align: left;
+}
+
+table.subnets-table {
+  --label-1: "Subnet CIDR";
+  --label-2: "Family";
+  --label-3: "Owner";
+  --label-4: "Mapping / Policy";
+  --label-5: "Status";
+  --label-6: "Actions";
+}
+
+table.leases-table {
+  --label-1: "Delegated CIDR";
+  --label-2: "Assignee";
+  --label-3: "Mode";
+  --label-4: "Status";
+  --label-5: "Actions";
+}
+
+table.routes-perspective-table {
+  --label-1: "Destination";
+  --label-2: "Type";
+  --label-3: "Owner / Gateway";
+  --label-4: "Effective Hops";
+  --label-5: "Cost";
+  --label-6: "Policy / Action";
+}
+
+@container (width < 600px) {
+  table.responsive-table,
+  table.responsive-table thead,
+  table.responsive-table tbody,
+  table.responsive-table tr,
+  table.responsive-table th,
+  table.responsive-table td {
+    display: block;
+  }
+
+  table.responsive-table thead {
+    display: none;
+  }
+
+  table.responsive-table tr {
+    margin: 10px;
+    border: 1px solid var(--edge);
+    border-radius: 8px;
+    overflow: hidden;
+  }
+
+  table.responsive-table tbody th {
+    position: sticky;
+    inset-block-start: 0;
+    z-index: 2;
+    background: color-mix(in srgb, var(--sunk) 65%, var(--surface));
+    border-top: 0;
+    padding: 9px 12px;
+  }
+
+  table.responsive-table td {
+    padding: 7px 12px;
+    text-align: left;
+  }
+
+  table.responsive-table td:nth-child(2)::before { content: var(--label-2) ": "; color: var(--muted); font-size: 12px; }
+  table.responsive-table td:nth-child(3)::before { content: var(--label-3) ": "; color: var(--muted); font-size: 12px; }
+  table.responsive-table td:nth-child(4)::before { content: var(--label-4) ": "; color: var(--muted); font-size: 12px; }
+  table.responsive-table td:nth-child(5)::before { content: var(--label-5) ": "; color: var(--muted); font-size: 12px; }
+  table.responsive-table td:nth-child(6)::before { content: var(--label-6) ": "; color: var(--muted); font-size: 12px; }
+}
+
+/* After-interaction form validation (:user-invalid with fallback class via :is()) */
+.editor-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+  gap: 12px 16px;
+}
+
+.field-validated {
+  display: grid;
+  gap: 4px;
+  align-content: start;
+}
+
+.editor-sub-label {
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--ink);
+}
+
+.field-validated :is(:user-invalid, .user-invalid-fallback) {
+  border-color: var(--loss);
+  background: color-mix(in srgb, var(--loss) 8%, var(--surface));
+}
+
+.field-validated :is(:user-valid, .user-valid-fallback) {
+  border-color: var(--accent);
+}
+
+.error-msg {
+  display: none;
+  color: var(--loss);
+  font-size: 12px;
+  margin-top: 2px;
+}
+
+.field-validated :is(:user-invalid, .user-invalid-fallback) + .error-msg:not([hidden]) {
+  display: block;
+}
+
+.toggle-grid {
+  display: grid;
+  gap: 8px;
+}
+
+/* Delegation pool cards, utilization progress bar, and peer pin bar */
+.pool-list {
+  display: grid;
+  gap: 14px;
+}
+
+.pool-card {
+  display: grid;
+  gap: 12px;
+  padding: 14px 16px;
+  border-radius: 10px;
+  background: color-mix(in srgb, var(--sunk) 30%, var(--surface));
+  box-shadow: 0 0 0 1px var(--edge);
+}
+
+.pool-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+.pool-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.pool-title h3 {
+  margin: 0;
+  font-size: 15px;
+}
+
+.pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11.5px;
+  font-weight: 500;
+  background: color-mix(in srgb, var(--sunk) 85%, var(--surface));
+  color: var(--ink-2);
+}
+
+.pill.family-ipv4 {
+  background: color-mix(in srgb, var(--accent) 14%, var(--surface));
+  color: var(--accent);
+}
+
+.pill.family-ipv6 {
+  background: color-mix(in srgb, var(--relay) 16%, var(--surface));
+  color: var(--relay);
+}
+
+.pill.warn,
+.pill.state-error {
+  background: color-mix(in srgb, var(--loss) 14%, var(--surface));
+  color: var(--loss);
+}
+
+.pill.state-pending {
+  background: color-mix(in srgb, var(--relay) 14%, var(--surface));
+  color: var(--relay);
+}
+
+.pill.local,
+.pill.state-active {
+  background: color-mix(in srgb, var(--accent) 14%, var(--surface));
+  color: var(--accent);
+}
+
+.pool-utilization {
+  display: grid;
+  gap: 6px;
+}
+
+.pool-utilization-meta {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 6px 14px;
+  font-size: 12.5px;
+}
+
+/* Native <progress> utilization bar with non-grouped browser pseudo-elements */
+progress.pool-meter {
+  appearance: none;
+  border: 0 solid;
+  inline-size: 100%;
+  block-size: 8px;
+  --progress-bar-radius: 1e5px;
+  border-radius: var(--progress-bar-radius);
+  overflow: clip;
+  background: color-mix(in srgb, var(--sunk) 90%, var(--edge));
+}
+
+progress.pool-meter::-webkit-progress-bar {
+  background: transparent;
+}
+
+progress.pool-meter::-webkit-progress-value {
+  background: var(--accent);
+  border-radius: var(--progress-bar-radius);
+  transition: inline-size 0.25s ease;
+}
+
+progress.pool-meter::-moz-progress-bar {
+  background: var(--accent);
+  border-radius: var(--progress-bar-radius);
+  transition: inline-size 0.25s ease;
+}
+
+.pin-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 10px 14px;
+  padding-top: 10px;
+  border-top: 1px solid var(--edge);
+}
+
+.pin-field {
+  display: grid;
+  gap: 4px;
+  min-width: 190px;
+}
+
+.pin-field.grow {
+  flex: 1;
+  min-width: 240px;
+}
+
+.pin-actions {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+
+.lease-chips,
+.chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+}
+
+.lease-card {
+  display: grid;
+  gap: 4px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: color-mix(in srgb, var(--sunk) 45%, var(--surface));
+  box-shadow: 0 0 0 1px var(--edge);
+}
+
+.lease-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
 @media (max-width: 600px) {
   .machine-table th:nth-child(4),
   .machine-table td:nth-child(4),

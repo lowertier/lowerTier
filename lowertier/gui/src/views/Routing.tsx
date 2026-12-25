@@ -1,29 +1,27 @@
-import { For, Index, Show, createMemo, createSignal } from "solid-js";
+import { For, Show, createMemo, createSignal } from "solid-js";
 import { Segmented, Switch } from "../components/controls";
 import MeshGraph from "../components/MeshGraph";
 import { LayersEditor, PathStatusView, RefSelect, isGroup, refLabel } from "../components/paths";
+import { DelegationPoolsPanel, SubnetsExportsPanel } from "../components/SubnetsManager";
 import {
   apply,
   busy,
   configured,
-  exportsConfigured,
   groupsConfigured,
   pathUsesGroup,
   pathsConfigured,
   renameGroupInPath,
   restartPending,
-  saveExports,
   saveRouting,
   say,
   spec,
   stageNodes,
-  type ExportConfig,
   type GroupConfig,
   type PathConfig,
   type PathStageConfig,
 } from "../config";
 import { latency, rate } from "../format";
-import { peers, snapshot } from "../store";
+import { peerName, peers, snapshot } from "../store";
 import { PathChain, pathIndexFor, routeFor, wildcardPathIndex } from "./PeerDetail";
 import type { Doc } from "../api";
 
@@ -335,59 +333,21 @@ function GroupEditor(props: { initial?: GroupConfig; onSave: (group: GroupConfig
   );
 }
 
-function ExportEditor(props: { initial?: ExportConfig; onSave: (entry: ExportConfig) => void; onCancel: () => void }) {
-  const [cidr, setCidr] = createSignal(props.initial?.cidr ?? "");
-  const [mapped, setMapped] = createSignal(props.initial?.mapped_cidr ?? "");
-  const [allow, setAllow] = createSignal((props.initial?.allow ?? []).join(", "));
-  const validCidr = (value: string) => /^(\d+\.){3}\d+\/\d+$/.test(value.trim());
-  const problem = () => {
-    if (!validCidr(cidr())) return "Enter a local subnet CIDR, e.g. 192.168.1.0/24.";
-    if (mapped().trim() && !validCidr(mapped())) return "Mapped CIDR must be a valid IPv4 CIDR.";
-    return "";
-  };
-  return (
-    <form
-      class="path-editor"
-      onSubmit={(event) => {
-        event.preventDefault();
-        if (problem()) return;
-        const allowList = allow().split(/[\s,]+/).map((s) => s.trim()).filter(Boolean);
-        props.onSave({
-          cidr: cidr().trim(),
-          mapped_cidr: mapped().trim() || undefined,
-          allow: allowList.length ? allowList : undefined,
-        });
-      }}
-    >
-      <div class="editor-row">
-        <span class="editor-label">Local subnet</span>
-        <div class="editor-control">
-          <input type="text" placeholder="192.168.1.0/24" aria-label="Local subnet CIDR" value={cidr()} onInput={(e) => setCidr(e.currentTarget.value)} />
-        </div>
-      </div>
-      <div class="editor-row">
-        <span class="editor-label">Mapped CIDR</span>
-        <div class="editor-control">
-          <input type="text" placeholder="Optional (e.g. 10.201.0.0/24 if overlapping)" aria-label="Mapped subnet CIDR" value={mapped()} onInput={(e) => setMapped(e.currentTarget.value)} />
-          <p class="hint">Remap overlapping LAN subnets (for example two sites both using 192.168.1.0/24).</p>
-        </div>
-      </div>
-      <div class="editor-row">
-        <span class="editor-label">Allow from</span>
-        <div class="editor-control">
-          <input type="text" placeholder="Optional comma-separated source CIDRs" aria-label="Allowed source CIDRs" value={allow()} onInput={(e) => setAllow(e.currentTarget.value)} />
-        </div>
-      </div>
-      <div class="row-actions">
-        <button type="submit" class="primary" disabled={busy() || problem() !== ""}>Save subnet</button>
-        <button type="button" class="link" onClick={props.onCancel}>Cancel</button>
-        <Show when={problem()}><span class="hint">{problem()}</span></Show>
-      </div>
-    </form>
-  );
-}
+type PerspectiveTab = "overview" | "subnets" | "delegation" | "routes";
+
+const PERSPECTIVE_TABS: { id: PerspectiveTab; label: string }[] = [
+  { id: "overview", label: "Topology & Policy" },
+  { id: "subnets", label: "Subnets & Exports" },
+  { id: "delegation", label: "IP Delegation" },
+  { id: "routes", label: "Paths & Routing Table" },
+];
 
 export default function Routing(props: { onOpenPeer: (id: number) => void }) {
+  const [activeTab, setActiveTab] = createSignal<PerspectiveTab>("overview");
+  const [routeFamily, setRouteFamily] = createSignal<"all" | "ipv4" | "ipv6">("all");
+  const [routeKind, setRouteKind] = createSignal<"all" | "peer" | "subnet" | "delegated">("all");
+  const [routeQuery, setRouteQuery] = createSignal("");
+
   const policy = () => configured("relay.policy") ?? "hop";
   const transit = () => configured("relay.transit") ?? "allow";
   const p2pMode = () => String(configured("nat.p2p") ?? "on");
@@ -396,42 +356,146 @@ export default function Routing(props: { onOpenPeer: (id: number) => void }) {
   const budget = () => configured("relay.probe_budget_bps");
   const probeEvery = () => configured("relay.probe_interval_seconds") ?? 30;
   const [budgetText, setBudgetText] = createSignal("");
-  // The open path, group, or export editor: an index, "new", or none.
+  // The open path or group editor: an index, "new", or none.
   const [editingPath, setEditingPath] = createSignal<number | "new" | null>(null);
   const [newPathDraft, setNewPathDraft] = createSignal<PathConfig | undefined>(undefined);
   const [editingGroup, setEditingGroup] = createSignal<number | "new" | null>(null);
-  const [editingExport, setEditingExport] = createSignal<number | "new" | null>(null);
 
-  const discoveredSubnets = createMemo(() => {
-    const out: { cidr: string; peer: string; peerId: number; via?: number; direct: boolean }[] = [];
-    for (const row of peers()) {
-      for (const cidr of row.subnets) {
-        out.push({ cidr, peer: row.name, peerId: row.id, via: row.via, direct: row.direct });
-      }
-    }
-    return out;
-  });
-
-  const saveExport = async (index: number | "new", entry: ExportConfig) => {
-    const list = exportsConfigured();
-    if (index === "new") list.push(entry);
-    else list[index] = entry;
-    if (await saveExports(list)) setEditingExport(null);
-  };
-  const deleteExport = (index: number) => {
-    const list = exportsConfigured();
-    list.splice(index, 1);
-    saveExports(list);
-  };
   const steerSubnet = (cidr: string) => {
     setNewPathDraft({ to: cidr });
     setEditingPath("new");
+    setActiveTab("routes");
   };
 
-  const routed = createMemo(() => peers().map((row) => ({ row, route: routeFor(row) })));
-  const extraRoutes = createMemo(() =>
-    ((snapshot()?.routes ?? []) as Doc[]).filter((route) => route.destination && route.destination.includes("/")),
-  );
+  const selectTab = (tab: PerspectiveTab, focusEl?: HTMLElement | null) => {
+    setActiveTab(tab);
+    focusEl?.scrollIntoView({ block: "nearest", inline: "nearest" });
+  };
+
+  const onTabKeyDown = (event: KeyboardEvent) => {
+    const idx = PERSPECTIVE_TABS.findIndex((t) => t.id === activeTab());
+    if (idx < 0) return;
+    let next = idx;
+    if (event.key === "ArrowRight") next = (idx + 1) % PERSPECTIVE_TABS.length;
+    else if (event.key === "ArrowLeft") next = (idx - 1 + PERSPECTIVE_TABS.length) % PERSPECTIVE_TABS.length;
+    else if (event.key === "Home") next = 0;
+    else if (event.key === "End") next = PERSPECTIVE_TABS.length - 1;
+    else return;
+    event.preventDefault();
+    const targetTab = PERSPECTIVE_TABS[next].id;
+    const btn = document.getElementById(`routing-tab-${targetTab}`);
+    btn?.focus();
+    selectTab(targetTab, btn);
+  };
+
+  interface UnifiedRouteRow {
+    destination: string;
+    secondary?: string;
+    family: "ipv4" | "ipv6";
+    kind: "peer" | "subnet" | "delegated";
+    ownerId?: number;
+    ownerName: string;
+    hops: number[];
+    destinationPeerId: number;
+    costText: string;
+    pathIndex: number;
+    pathError?: string;
+    steerableCidr?: string;
+  }
+
+  const unifiedRoutes = createMemo((): UnifiedRouteRow[] => {
+    const out: UnifiedRouteRow[] = [];
+    for (const row of peers()) {
+      const route = routeFor(row);
+      const explicit = pathIndexFor(row);
+      const index = explicit >= 0 ? explicit : wildcardPathIndex();
+      const costText =
+        route?.measured_rtt_us != null
+          ? latency(route.measured_rtt_us)
+          : route?.cost_ms != null
+            ? `${route.cost_ms} ms`
+            : latency(row.rtt);
+      const hops = (route?.path_peer_ids ?? row.hops) as number[];
+      if (row.address) {
+        out.push({
+          destination: row.address,
+          secondary: row.name,
+          family: "ipv4",
+          kind: "peer",
+          ownerId: row.id,
+          ownerName: row.name,
+          hops,
+          destinationPeerId: row.id,
+          costText,
+          pathIndex: index,
+          pathError: route?.path_error,
+        });
+      }
+      if (row.addressV6) {
+        out.push({
+          destination: row.addressV6,
+          secondary: row.name,
+          family: "ipv6",
+          kind: "peer",
+          ownerId: row.id,
+          ownerName: row.name,
+          hops,
+          destinationPeerId: row.id,
+          costText,
+          pathIndex: index,
+          pathError: route?.path_error,
+        });
+      }
+    }
+
+    const subnetsDoc = (snapshot()?.subnets ?? null) as Doc | null;
+    for (const exp of ((subnetsDoc?.exports ?? []) as Doc[])) {
+      if (exp.local) continue;
+      const peer = peers().find((p) => p.id === exp.owner_peer_id);
+      const route = peer ? routeFor(peer) : undefined;
+      const hops = ((exp.path_peer_ids ?? route?.path_peer_ids ?? peer?.hops ?? []) as number[]);
+      out.push({
+        destination: exp.cidr,
+        secondary: exp.conflicts?.length ? `Conflict: ${exp.conflicts[0]}` : "Exported subnet",
+        family: exp.family === "ipv6" ? "ipv6" : "ipv4",
+        kind: "subnet",
+        ownerId: exp.owner_peer_id,
+        ownerName: peerName(exp.owner_peer_id) || exp.owner_hostname,
+        hops,
+        destinationPeerId: exp.owner_peer_id,
+        costText: peer ? latency(peer.rtt) : "–",
+        pathIndex: exp.path_index != null ? Number(exp.path_index) : -1,
+        steerableCidr: exp.cidr,
+      });
+    }
+
+    for (const lease of ((subnetsDoc?.mesh_leases ?? []) as Doc[])) {
+      const peer = peers().find((p) => p.id === lease.assignee_peer_id);
+      const route = peer ? routeFor(peer) : undefined;
+      const hops = ((route?.path_peer_ids ?? peer?.hops ?? []) as number[]);
+      out.push({
+        destination: lease.cidr,
+        secondary: `Pool ${lease.pool_name} (via ${peerName(lease.provider_peer_id) || lease.provider_hostname})`,
+        family: lease.family === "ipv6" ? "ipv6" : "ipv4",
+        kind: "delegated",
+        ownerId: lease.assignee_peer_id,
+        ownerName: peerName(lease.assignee_peer_id) || lease.assignee_hostname,
+        hops,
+        destinationPeerId: lease.assignee_peer_id,
+        costText: peer ? latency(peer.rtt) : "local",
+        pathIndex: -1,
+        steerableCidr: lease.cidr,
+      });
+    }
+
+    const q = routeQuery().trim().toLowerCase();
+    return out.filter((entry) => {
+      if (routeFamily() !== "all" && entry.family !== routeFamily()) return false;
+      if (routeKind() !== "all" && entry.kind !== routeKind()) return false;
+      if (!q) return true;
+      return `${entry.destination} ${entry.ownerName} ${entry.secondary ?? ""}`.toLowerCase().includes(q);
+    });
+  });
 
   const savePath = async (index: number | "new", path: PathConfig) => {
     const paths = pathsConfigured();
@@ -475,415 +539,439 @@ export default function Routing(props: { onOpenPeer: (id: number) => void }) {
 
   return (
     <div class="stack">
-      <section class="panel">
-        <header class="panel-head">
-          <h2>Mesh topology</h2>
-          <span class="sub">{peers().filter((p) => p.direct).length} direct · {peers().filter((p) => !p.direct).length} relayed</span>
-        </header>
-        <MeshGraph peers={peers()} onOpenPeer={props.onOpenPeer} />
-      </section>
-
-      <section class="panel settings-group">
-        <h2>Path selection & mesh scaling</h2>
-        <div class="row">
-          <div class="label">
-            <b>Route by</b>
-            <p>{POLICY[policy()] ?? ""}</p>
-          </div>
-          <div class="control">
-            <Segmented
-              label="Route policy"
-              values={["hop", "latency", "goodput"]}
-              value={policy()}
-              disabled={busy()}
-              onChange={(value) => {
-                if (value === "goodput" && !budget()) {
-                  apply({ "relay.policy": value, "relay.probe_budget_bps": "2Mbit" });
-                } else apply({ "relay.policy": value });
-              }}
-            />
-            <Applies path="relay.policy" />
-          </div>
-        </div>
-        <form
-          class="row"
-          onSubmit={(event) => {
-            event.preventDefault();
-            if (budgetText().trim()) apply({ "relay.probe_budget_bps": budgetText().trim() }).then((ok) => ok && setBudgetText(""));
-          }}
+      <div class="perspective-tabs">
+        <div
+          class="perspective-tablist"
+          role="tablist"
+          aria-label="Routing perspectives"
+          {...({ focusgroup: "tablist nomemory" } as any)}
+          onKeyDown={onTabKeyDown}
         >
-          <div class="label">
-            <b>Speed tests</b>
-            <p>
-              Every {probeEvery()} s, measure how fast each direct connection delivers. The results fill the Rate column,
-              start new traffic on each peer's fastest connection (unless you route by latency), and are required by goodput.
-              The value caps the bandwidth the tests use for the whole machine; 0 turns them off.
-            </p>
-            <p>{budget() ? `On, up to ${rate(budget())}.` : "Off. Enter a limit such as 2Mbit to turn them on."}</p>
-          </div>
-          <div class="control">
-            <input type="text" placeholder="2Mbit" aria-label="Speed test bandwidth limit" value={budgetText()} onInput={(event) => setBudgetText(event.currentTarget.value)} />
-            <button type="submit" disabled={busy() || !budgetText().trim()}>
-              Save
-            </button>
-          </div>
-        </form>
-        <div class="row">
-          <div class="label">
-            <b>Use relays</b>
-            <p>Automatic routing may send this machine's traffic through other peers when there is no direct link.</p>
-          </div>
-          <div class="control">
-            <Switch label="Use relays" checked={configured("relay.use_relays") ?? true} disabled={busy()} onChange={(value) => apply({ "relay.use_relays": value })} />
-            <Applies path="relay.use_relays" />
-          </div>
+          <For each={PERSPECTIVE_TABS}>
+            {(tab) => (
+              <button
+                type="button"
+                role="tab"
+                id={`routing-tab-${tab.id}`}
+                aria-selected={activeTab() === tab.id ? "true" : "false"}
+                {...(activeTab() === tab.id ? { focusgroupstart: "" } : {})}
+                onClick={(event) => selectTab(tab.id, event.currentTarget)}
+              >
+                {tab.label}
+              </button>
+            )}
+          </For>
         </div>
-        <div class="row">
-          <div class="label">
-            <b>Carry traffic for others</b>
-            <p>{TRANSIT[transit()] ?? ""} Acting as a waypoint needs allow or avoid.</p>
-          </div>
-          <div class="control">
-            <Segmented label="Transit" values={["allow", "avoid", "deny"]} value={transit()} disabled={busy()} onChange={(value) => apply({ "relay.transit": value })} />
-            <Applies path="relay.transit" />
-          </div>
-        </div>
-        <div class="row">
-          <div class="label">
-            <b>Serve as exit</b>
-            <p>Let peers send internet traffic out through this machine.</p>
-          </div>
-          <div class="control">
-            <Switch label="Serve as exit" checked={configured("routes.serve_exit") ?? false} disabled={busy()} onChange={(value) => apply({ "routes.serve_exit": value })} />
-            <Applies path="routes.serve_exit" />
-          </div>
-        </div>
-        <div class="row">
-          <div class="label">
-            <b>Direct peer mode</b>
-            <p>Lazy only dials direct P2P on traffic demand; on maintains direct mesh up to the connection budget.</p>
-          </div>
-          <div class="control">
-            <Segmented label="Direct peer mode" values={["lazy", "on", "required", "off"]} value={p2pMode()} disabled={busy()} onChange={(value) => apply({ "nat.p2p": value })} />
-            <Applies path="nat.p2p" />
-          </div>
-        </div>
-        <form
-          class="row"
-          onSubmit={(event) => {
-            event.preventDefault();
-            const parsed = Number.parseInt(maxDirectText().trim(), 10);
-            if (!Number.isNaN(parsed) && parsed >= 0) {
-              apply({ "limits.max_direct_peers": parsed }).then((ok) => ok && setMaxDirectText(""));
-            }
-          }}
-        >
-          <div class="label">
-            <b>Max direct peers</b>
-            <p>Cap steady-state direct connections (0 = unlimited, default 32). Active relays and recent traffic stay connected.</p>
-          </div>
-          <div class="control inline">
-            <input
-              type="number"
-              min="0"
-              placeholder={String(maxDirect() ?? 32)}
-              aria-label="Max direct peers"
-              value={maxDirectText()}
-              onInput={(event) => setMaxDirectText(event.currentTarget.value)}
-            />
-            <button type="submit" class="quiet" disabled={busy() || maxDirectText().trim() === ""}>Set</button>
-            <Applies path="limits.max_direct_peers" />
-          </div>
-        </form>
-      </section>
 
-      <section class="panel settings-group">
-        <header class="panel-head">
-          <h2>Subnets & router forwarding</h2>
-          <Show when={editingExport() === null}>
-            <button type="button" class="quiet" onClick={() => setEditingExport("new")}>Export subnet</button>
-          </Show>
-        </header>
-        <p class="hint lead">
-          Export local LAN subnets (for example 192.168.1.0/24 on a router) to the mesh, or steer discovered remote subnets via relays or direct mesh.
-        </p>
-        <div class="row">
-          <div class="label">
-            <b>System router forwarding</b>
-            <p>Use kernel IP forwarding instead of userspace NAT proxy so LAN devices behind a router reach remote subnets two-way.</p>
-          </div>
-          <div class="control">
-            <Switch label="System router forwarding" checked={configured("proxy.system_forward") ?? false} disabled={busy()} onChange={(value) => apply({ "proxy.system_forward": value })} />
-            <Applies path="proxy.system_forward" />
-          </div>
-        </div>
-        <Show when={editingExport() === "new"}>
-          <ExportEditor onSave={(entry) => saveExport("new", entry)} onCancel={() => setEditingExport(null)} />
-        </Show>
-        <Show when={exportsConfigured().length > 0}>
-          <ol class="path-list">
-            <For each={exportsConfigured()}>
-              {(entry, index) => (
-                <li>
-                  <Show
-                    when={editingExport() === index()}
-                    fallback={
-                      <div class="path-row">
-                        <div class="path-summary">
-                          <span class="mono">{entry.cidr}</span>
-                          <Show when={entry.mapped_cidr}><span class="sub">→ mapped as {entry.mapped_cidr}</span></Show>
-                          <Show when={entry.allow?.length}><span class="sub">allow: {entry.allow!.join(", ")}</span></Show>
-                        </div>
-                        <div class="row-actions">
-                          <button type="button" class="quiet" onClick={() => setEditingExport(index())}>Edit</button>
-                          <button type="button" class="link danger" disabled={busy()} onClick={() => deleteExport(index())}>Remove</button>
-                        </div>
-                      </div>
+        <div class="perspective-panels">
+          <div
+            role="tabpanel"
+            aria-labelledby="routing-tab-overview"
+            hidden={activeTab() !== "overview" ? ("until-found" as any) : undefined}
+            on:beforematch={() => setActiveTab("overview")}
+          >
+            <div class="perspective-panel-body stack">
+              <section class="panel">
+                <header class="panel-head">
+                  <h2>Mesh topology</h2>
+                  <span class="sub">{peers().filter((p) => p.direct).length} direct · {peers().filter((p) => !p.direct).length} relayed</span>
+                </header>
+                <MeshGraph peers={peers()} onOpenPeer={props.onOpenPeer} />
+              </section>
+
+              <section class="panel settings-group">
+                <h2>Path selection & mesh scaling</h2>
+                <div class="row">
+                  <div class="label">
+                    <b>Route by</b>
+                    <p>{POLICY[policy()] ?? ""}</p>
+                  </div>
+                  <div class="control">
+                    <Segmented
+                      label="Route policy"
+                      values={["hop", "latency", "goodput"]}
+                      value={policy()}
+                      disabled={busy()}
+                      onChange={(value) => {
+                        if (value === "goodput" && !budget()) {
+                          apply({ "relay.policy": value, "relay.probe_budget_bps": "2Mbit" });
+                        } else apply({ "relay.policy": value });
+                      }}
+                    />
+                    <Applies path="relay.policy" />
+                  </div>
+                </div>
+                <form
+                  class="row"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    if (budgetText().trim()) apply({ "relay.probe_budget_bps": budgetText().trim() }).then((ok) => ok && setBudgetText(""));
+                  }}
+                >
+                  <div class="label">
+                    <b>Speed tests</b>
+                    <p>
+                      Every {probeEvery()} s, measure how fast each direct connection delivers. The results fill the Rate column,
+                      start new traffic on each peer's fastest connection (unless you route by latency), and are required by goodput.
+                      The value caps the bandwidth the tests use for the whole machine; 0 turns them off.
+                    </p>
+                    <p>{budget() ? `On, up to ${rate(budget())}.` : "Off. Enter a limit such as 2Mbit to turn them on."}</p>
+                  </div>
+                  <div class="control">
+                    <input type="text" placeholder="2Mbit" aria-label="Speed test bandwidth limit" value={budgetText()} onInput={(event) => setBudgetText(event.currentTarget.value)} />
+                    <button type="submit" disabled={busy() || !budgetText().trim()}>
+                      Save
+                    </button>
+                  </div>
+                </form>
+                <div class="row">
+                  <div class="label">
+                    <b>Use relays</b>
+                    <p>Automatic routing may send this machine's traffic through other peers when there is no direct link. Turn off to enforce direct P2P only.</p>
+                  </div>
+                  <div class="control">
+                    <Switch label="Use relays" checked={configured("relay.use_relays") ?? true} disabled={busy()} onChange={(value) => apply({ "relay.use_relays": value })} />
+                    <Applies path="relay.use_relays" />
+                  </div>
+                </div>
+                <div class="row">
+                  <div class="label">
+                    <b>Carry traffic for others</b>
+                    <p>{TRANSIT[transit()] ?? ""} Acting as a waypoint needs allow or avoid.</p>
+                  </div>
+                  <div class="control">
+                    <Segmented label="Transit" values={["allow", "avoid", "deny"]} value={transit()} disabled={busy()} onChange={(value) => apply({ "relay.transit": value })} />
+                    <Applies path="relay.transit" />
+                  </div>
+                </div>
+                <div class="row">
+                  <div class="label">
+                    <b>Serve as exit</b>
+                    <p>Let peers send internet traffic out through this machine.</p>
+                  </div>
+                  <div class="control">
+                    <Switch label="Serve as exit" checked={configured("routes.serve_exit") ?? false} disabled={busy()} onChange={(value) => apply({ "routes.serve_exit": value })} />
+                    <Applies path="routes.serve_exit" />
+                  </div>
+                </div>
+                <div class="row">
+                  <div class="label">
+                    <b>Direct peer dialing</b>
+                    <p>Lazy dials direct P2P only on traffic demand; on maintains direct mesh up to the connection budget; off avoids initiating optional P2P.</p>
+                  </div>
+                  <div class="control">
+                    <Segmented label="Direct peer mode" values={["lazy", "on", "off"]} value={p2pMode()} disabled={busy()} onChange={(value) => apply({ "nat.p2p": value })} />
+                    <Applies path="nat.p2p" />
+                  </div>
+                </div>
+                <form
+                  class="row"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    const parsed = Number.parseInt(maxDirectText().trim(), 10);
+                    if (!Number.isNaN(parsed) && parsed >= 0) {
+                      apply({ "limits.max_direct_peers": parsed }).then((ok) => ok && setMaxDirectText(""));
                     }
-                  >
-                    <ExportEditor initial={entry} onSave={(next) => saveExport(index(), next)} onCancel={() => setEditingExport(null)} />
-                  </Show>
-                </li>
-              )}
-            </For>
-          </ol>
-        </Show>
-        <Show when={discoveredSubnets().length > 0}>
-          <div class="discovered-subnets">
-            <h3>Discovered mesh subnets</h3>
-            <ul class="path-list">
-              <For each={discoveredSubnets()}>
-                {(item) => (
-                  <li>
-                    <div class="path-row">
-                      <div class="path-summary">
-                        <span class="mono">{item.cidr}</span>
-                        <span class="sub">via {item.peer} ({item.direct ? "direct" : "relayed"})</span>
-                      </div>
-                      <div class="row-actions">
-                        <button type="button" class="quiet" onClick={() => steerSubnet(item.cidr)}>Steer / Relay</button>
-                      </div>
-                    </div>
-                  </li>
-                )}
-              </For>
-            </ul>
+                  }}
+                >
+                  <div class="label">
+                    <b>Max direct peers</b>
+                    <p>Cap steady-state direct connections (0 = unlimited, default 32). Active relays and recent traffic stay connected.</p>
+                  </div>
+                  <div class="control inline">
+                    <input
+                      type="number"
+                      min="0"
+                      placeholder={String(maxDirect() ?? 32)}
+                      aria-label="Max direct peers"
+                      value={maxDirectText()}
+                      onInput={(event) => setMaxDirectText(event.currentTarget.value)}
+                    />
+                    <button type="submit" class="quiet" disabled={busy() || maxDirectText().trim() === ""}>Set</button>
+                    <Applies path="limits.max_direct_peers" />
+                  </div>
+                </form>
+              </section>
+            </div>
           </div>
-        </Show>
-      </section>
 
-      <section class="panel">
-        <header class="panel-head">
-          <h2>Paths</h2>
-          <Show when={editingPath() === null}>
-            <button type="button" class="quiet" onClick={() => { setNewPathDraft(undefined); setEditingPath("new"); }}>
-              New path
-            </button>
-          </Show>
-        </header>
-        <p class="hint lead">
-          Steer this machine's traffic through chosen relay layers or groups, in order. Parallel layers stripe across usable nodes; relay hops forward sealed packets without
-          opening them.
-        </p>
-        <Show when={editingPath() === "new"}>
-          <PathEditor initial={newPathDraft()} onSave={(path) => { setNewPathDraft(undefined); savePath("new", path); }} onCancel={() => { setNewPathDraft(undefined); setEditingPath(null); }} />
-        </Show>
-        <Show when={!pathsConfigured().length && editingPath() !== "new"}>
-          <p class="empty">No paths. All traffic routes automatically.</p>
-        </Show>
-        <ol class="path-list">
-          <For each={pathsConfigured()}>
-            {(path, index) => (
-              <li>
-                <Show
-                  when={editingPath() === index()}
-                  fallback={
-                    <div class="path-row">
-                      <div class="path-summary">
-                        <b>{targetLabel(path.to)}</b>
-                        <span class="chain">
-                          <span class="hop self">this machine</span>
-                          <For each={[...(path.layers ?? []), ...(path.gateway ? [path.gateway] : [])]}>
-                            {(stage) => {
-                              const nodes = stageNodes(stage);
-                              const singleGroup = nodes.length === 1 && isGroup(nodes[0]);
-                              return (
-                                <>
-                                  <Arrow />
-                                  <span class="hop" classList={{ group: singleGroup || nodes.length > 1 }}>
-                                    {stageLabel(stage)}
-                                  </span>
-                                </>
-                              );
-                            }}
-                          </For>
-                          <Show when={path.to !== "internet"}>
-                            <Arrow />
-                            <span class="hop">{targetLabel(path.to)}</span>
-                          </Show>
-                        </span>
-                        <span class="sub">
-                          {path.mode || "parallel"}
-                          {path.strict ? " · strict" : ""}
-                          {pathStatus(index()) && path.layers?.length
-                            ? ` · ${pathStatus(index())!.relayed_packets ?? 0} relayed · ${pathStatus(index())!.reordered_packets ?? 0} reordered · ${pathStatus(index())!.fallback_packets ?? 0} fallback · ${pathStatus(index())!.dropped_packets ?? 0} dropped`
-                            : ""}
-                        </span>
-                      </div>
-                      <div class="row-actions">
-                        <button type="button" class="quiet" onClick={() => setEditingPath(index())}>
-                          Edit
-                        </button>
-                        <button type="button" class="link danger" disabled={busy()} onClick={() => deletePath(index())}>
-                          Delete
-                        </button>
-                      </div>
-                      <PathStatusView status={pathStatus(index())} />
-                    </div>
-                  }
-                >
-                  <PathEditor initial={path} onSave={(next) => savePath(index(), next)} onCancel={() => setEditingPath(null)} />
+          <div
+            role="tabpanel"
+            aria-labelledby="routing-tab-subnets"
+            hidden={activeTab() !== "subnets" ? ("until-found" as any) : undefined}
+            on:beforematch={() => setActiveTab("subnets")}
+          >
+            <div class="perspective-panel-body">
+              <SubnetsExportsPanel onSteerSubnet={steerSubnet} onOpenPeer={props.onOpenPeer} />
+            </div>
+          </div>
+
+          <div
+            role="tabpanel"
+            aria-labelledby="routing-tab-delegation"
+            hidden={activeTab() !== "delegation" ? ("until-found" as any) : undefined}
+            on:beforematch={() => setActiveTab("delegation")}
+          >
+            <div class="perspective-panel-body">
+              <DelegationPoolsPanel onOpenPeer={props.onOpenPeer} />
+            </div>
+          </div>
+
+          <div
+            role="tabpanel"
+            aria-labelledby="routing-tab-routes"
+            hidden={activeTab() !== "routes" ? ("until-found" as any) : undefined}
+            on:beforematch={() => setActiveTab("routes")}
+          >
+            <div class="perspective-panel-body stack">
+              <section class="panel">
+                <header class="panel-head">
+                  <h2>Paths</h2>
+                  <Show when={editingPath() === null}>
+                    <button type="button" class="quiet" onClick={() => { setNewPathDraft(undefined); setEditingPath("new"); }}>
+                      New path
+                    </button>
+                  </Show>
+                </header>
+                <p class="hint lead">
+                  Steer this machine's traffic through chosen relay layers or groups, in order. Parallel layers stripe across usable nodes; relay hops forward sealed packets without
+                  opening them.
+                </p>
+                <Show when={editingPath() === "new"}>
+                  <PathEditor initial={newPathDraft()} onSave={(path) => { setNewPathDraft(undefined); savePath("new", path); }} onCancel={() => { setNewPathDraft(undefined); setEditingPath(null); }} />
                 </Show>
-              </li>
-            )}
-          </For>
-        </ol>
-      </section>
-
-      <section class="panel">
-        <header class="panel-head">
-          <h2>Groups</h2>
-          <Show when={editingGroup() === null}>
-            <button type="button" class="quiet" onClick={() => setEditingGroup("new")}>
-              New group
-            </button>
-          </Show>
-        </header>
-        <p class="hint lead">A group is a named set of peers for a relay layer or exit gateway pool.</p>
-        <Show when={editingGroup() === "new"}>
-          <GroupEditor onSave={(group) => saveGroup("new", group)} onCancel={() => setEditingGroup(null)} />
-        </Show>
-        <Show when={!groupsConfigured().length && editingGroup() !== "new"}>
-          <p class="empty">No groups.</p>
-        </Show>
-        <ul class="path-list">
-          <For each={groupsConfigured()}>
-            {(group, index) => (
-              <li>
-                <Show
-                  when={editingGroup() === index()}
-                  fallback={
-                    <div class="path-row">
-                      <div class="path-summary">
-                        <b>{group.name}</b>
-                        <span>
-                          {group.nodes
-                            .map((member, at) => `${refLabel(member)}${group.weights?.[at] && group.weights[at] !== 1 ? ` ×${group.weights[at]}` : ""}`)
-                            .join(", ")}
-                        </span>
-                        <span class="sub">
-                          {group.mode === "failover"
-                            ? "failover, in order"
-                            : group.mode === "flow"
-                              ? "balanced per flow"
-                              : "parallel across nodes"}
-                        </span>
-                      </div>
-                      <div class="row-actions">
-                        <button type="button" class="quiet" onClick={() => setEditingGroup(index())}>
-                          Edit
-                        </button>
-                      </div>
-                    </div>
-                  }
-                >
-                  <GroupEditor initial={group} onSave={(next) => saveGroup(index(), next)} onCancel={() => setEditingGroup(null)} onDelete={() => deleteGroup(index())} />
+                <Show when={!pathsConfigured().length && editingPath() !== "new"}>
+                  <p class="empty">No paths. All traffic routes automatically.</p>
                 </Show>
-              </li>
-            )}
-          </For>
-        </ul>
-      </section>
-
-      <section class="panel">
-        <header class="panel-head">
-          <h2>Routes to peers</h2>
-        </header>
-        <div class="table-wrap">
-          <table class="routes">
-            <thead>
-              <tr>
-                <th scope="col">Destination</th>
-                <th scope="col">Automatic route</th>
-                <th scope="col" class="num">
-                  Cost
-                </th>
-                <th scope="col">Path</th>
-              </tr>
-            </thead>
-            <tbody>
-              <Index each={routed()}>
-                {(item) => {
-                  const explicit = () => pathIndexFor(item().row);
-                  const index = () => (explicit() >= 0 ? explicit() : wildcardPathIndex());
-                  return (
-                    <tr>
-                      <td>
-                        <button type="button" class="link" onClick={() => props.onOpenPeer(item().row.id)}>
-                          {item().row.name}
-                        </button>
-                        <span class="mono sub">{item().row.address}</span>
-                      </td>
-                      <td>
-                        <PathChain ids={item().route?.path_peer_ids ?? item().row.hops} destination={item().row.id} />
-                        <Show when={item().route?.path_error}>
-                          <span class="sub bad">{item().route!.path_error}</span>
-                        </Show>
-                      </td>
-                      <td class="num">
-                        {item().route?.measured_rtt_us != null
-                          ? latency(item().route!.measured_rtt_us)
-                          : item().route?.cost_ms != null
-                            ? `${item().route!.cost_ms} ms`
-                            : latency(item().row.rtt)}
-                      </td>
-                      <td>
+                <ol class="path-list">
+                  <For each={pathsConfigured()}>
+                    {(path, index) => (
+                      <li>
                         <Show
-                          when={index() >= 0}
+                          when={editingPath() === index()}
                           fallback={
-                            <button type="button" class="link" onClick={() => props.onOpenPeer(item().row.id)}>
-                              Automatic
-                            </button>
+                            <div class="path-row">
+                              <div class="path-summary">
+                                <b>{targetLabel(path.to)}</b>
+                                <span class="chain">
+                                  <span class="hop self">this machine</span>
+                                  <For each={[...(path.layers ?? []), ...(path.gateway ? [path.gateway] : [])]}>
+                                    {(stage) => {
+                                      const nodes = stageNodes(stage);
+                                      const singleGroup = nodes.length === 1 && isGroup(nodes[0]);
+                                      return (
+                                        <>
+                                          <Arrow />
+                                          <span class="hop" classList={{ group: singleGroup || nodes.length > 1 }}>
+                                            {stageLabel(stage)}
+                                          </span>
+                                        </>
+                                      );
+                                    }}
+                                  </For>
+                                  <Show when={path.to !== "internet"}>
+                                    <Arrow />
+                                    <span class="hop">{targetLabel(path.to)}</span>
+                                  </Show>
+                                </span>
+                                <span class="sub">
+                                  {path.mode || "parallel"}
+                                  {path.strict ? " · strict" : ""}
+                                  {pathStatus(index()) && path.layers?.length
+                                    ? ` · ${pathStatus(index())!.relayed_packets ?? 0} relayed · ${pathStatus(index())!.reordered_packets ?? 0} reordered · ${pathStatus(index())!.fallback_packets ?? 0} fallback · ${pathStatus(index())!.dropped_packets ?? 0} dropped`
+                                    : ""}
+                                </span>
+                              </div>
+                              <div class="row-actions">
+                                <button type="button" class="quiet" onClick={() => setEditingPath(index())}>
+                                  Edit
+                                </button>
+                                <button type="button" class="link danger" disabled={busy()} onClick={() => deletePath(index())}>
+                                  Delete
+                                </button>
+                              </div>
+                              <PathStatusView status={pathStatus(index())} />
+                            </div>
                           }
                         >
-                          <span classList={{ status: true, [pathStatus(index())?.state ?? ""]: true }}>
-                            through {(pathsConfigured()[index()]?.layers ?? []).map(stageLabel).join(" → ")}
-                          </span>
+                          <PathEditor initial={path} onSave={(next) => savePath(index(), next)} onCancel={() => setEditingPath(null)} />
                         </Show>
-                      </td>
-                    </tr>
-                  );
-                }}
-              </Index>
-            </tbody>
-          </table>
-          <Show when={!peers().length}>
-            <p class="empty">No peers to route to yet.</p>
-          </Show>
+                      </li>
+                    )}
+                  </For>
+                </ol>
+              </section>
+
+              <section class="panel">
+                <header class="panel-head">
+                  <h2>Groups</h2>
+                  <Show when={editingGroup() === null}>
+                    <button type="button" class="quiet" onClick={() => setEditingGroup("new")}>
+                      New group
+                    </button>
+                  </Show>
+                </header>
+                <p class="hint lead">A group is a named set of peers for a relay layer or exit gateway pool.</p>
+                <Show when={editingGroup() === "new"}>
+                  <GroupEditor onSave={(group) => saveGroup("new", group)} onCancel={() => setEditingGroup(null)} />
+                </Show>
+                <Show when={!groupsConfigured().length && editingGroup() !== "new"}>
+                  <p class="empty">No groups.</p>
+                </Show>
+                <ul class="path-list">
+                  <For each={groupsConfigured()}>
+                    {(group, index) => (
+                      <li>
+                        <Show
+                          when={editingGroup() === index()}
+                          fallback={
+                            <div class="path-row">
+                              <div class="path-summary">
+                                <b>{group.name}</b>
+                                <span>
+                                  {group.nodes
+                                    .map((member, at) => `${refLabel(member)}${group.weights?.[at] && group.weights[at] !== 1 ? ` ×${group.weights[at]}` : ""}`)
+                                    .join(", ")}
+                                </span>
+                                <span class="sub">
+                                  {group.mode === "failover"
+                                    ? "failover, in order"
+                                    : group.mode === "flow"
+                                      ? "balanced per flow"
+                                      : "parallel across nodes"}
+                                </span>
+                              </div>
+                              <div class="row-actions">
+                                <button type="button" class="quiet" onClick={() => setEditingGroup(index())}>
+                                  Edit
+                                </button>
+                              </div>
+                            </div>
+                          }
+                        >
+                          <GroupEditor initial={group} onSave={(next) => saveGroup(index(), next)} onCancel={() => setEditingGroup(null)} onDelete={() => deleteGroup(index())} />
+                        </Show>
+                      </li>
+                    )}
+                  </For>
+                </ul>
+              </section>
+
+              <section class="panel">
+                <header class="panel-head">
+                  <h2>Effective routing perspective</h2>
+                  <div class="toolbar">
+                    <input
+                      type="search"
+                      class="search"
+                      placeholder="Filter CIDR, IP, or peer…"
+                      aria-label="Filter routing table"
+                      value={routeQuery()}
+                      onInput={(e) => setRouteQuery(e.currentTarget.value)}
+                    />
+                    <select
+                      aria-label="Filter by IP family"
+                      value={routeFamily()}
+                      onChange={(e) => setRouteFamily(e.currentTarget.value as "all" | "ipv4" | "ipv6")}
+                    >
+                      <option value="all">IPv4 & IPv6</option>
+                      <option value="ipv4">IPv4</option>
+                      <option value="ipv6">IPv6</option>
+                    </select>
+                    <select
+                      aria-label="Filter by route type"
+                      value={routeKind()}
+                      onChange={(e) => setRouteKind(e.currentTarget.value as "all" | "peer" | "subnet" | "delegated")}
+                    >
+                      <option value="all">All types</option>
+                      <option value="peer">Peers</option>
+                      <option value="subnet">Exported subnets</option>
+                      <option value="delegated">Delegated IPs</option>
+                    </select>
+                  </div>
+                </header>
+                <div tabindex="0" role="region" aria-labelledby="routing-perspective-caption" class="table-wrapper">
+                  <table class="responsive-table routes-perspective-table">
+                    <caption id="routing-perspective-caption" class="sr-only">
+                      Effective routing table covering peers, exported subnets, and delegated IPv4/IPv6 ranges
+                    </caption>
+                    <thead>
+                      <tr>
+                        <th scope="col">Destination</th>
+                        <th scope="col">Type</th>
+                        <th scope="col">Owner / Gateway</th>
+                        <th scope="col">Effective Hops</th>
+                        <th scope="col" class="num">Cost</th>
+                        <th scope="col">Policy / Action</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <For each={unifiedRoutes()}>
+                        {(item) => (
+                          <tr>
+                            <th scope="row" class="mono">
+                              {item.destination}
+                              <Show when={item.secondary}>
+                                <span class="sub">{item.secondary}</span>
+                              </Show>
+                            </th>
+                            <td>
+                              <span class={`pill family-${item.family}`}>{item.family.toUpperCase()}</span>{" "}
+                              <span class="pill">{item.kind}</span>
+                            </td>
+                            <td>
+                              <Show when={item.ownerId} fallback={<span>{item.ownerName}</span>}>
+                                <button type="button" class="link" onClick={() => props.onOpenPeer(item.ownerId!)}>
+                                  {item.ownerName}
+                                </button>
+                              </Show>
+                            </td>
+                            <td>
+                              <PathChain ids={item.hops} destination={item.destinationPeerId} />
+                              <Show when={item.pathError}>
+                                <span class="sub bad">{item.pathError}</span>
+                              </Show>
+                            </td>
+                            <td class="num">{item.costText}</td>
+                            <td>
+                              <Show
+                                when={item.pathIndex >= 0}
+                                fallback={
+                                  <Show
+                                    when={item.steerableCidr}
+                                    fallback={
+                                      <Show when={item.ownerId} fallback={<span class="sub">Automatic</span>}>
+                                        <button type="button" class="link" onClick={() => props.onOpenPeer(item.ownerId!)}>
+                                          Automatic
+                                        </button>
+                                      </Show>
+                                    }
+                                  >
+                                    <button type="button" class="quiet small" onClick={() => steerSubnet(item.steerableCidr!)}>
+                                      Steer path
+                                    </button>
+                                  </Show>
+                                }
+                              >
+                                <span classList={{ status: true, [pathStatus(item.pathIndex)?.state ?? ""]: true }}>
+                                  through {(pathsConfigured()[item.pathIndex]?.layers ?? []).map(stageLabel).join(" → ") || "gateway"}
+                                </span>
+                              </Show>
+                            </td>
+                          </tr>
+                        )}
+                      </For>
+                    </tbody>
+                  </table>
+                  <Show when={!unifiedRoutes().length}>
+                    <p class="empty">No matching routes.</p>
+                  </Show>
+                </div>
+              </section>
+            </div>
+          </div>
         </div>
-        <Show when={extraRoutes().length}>
-          <h3>Subnet routes</h3>
-          <ul class="plain">
-            <For each={extraRoutes()}>
-              {(route) => (
-                <li>
-                  <span class="mono">{route.destination}</span> <PathChain ids={route.path_peer_ids ?? []} destination={route.final_gateway_peer_id} />
-                </li>
-              )}
-            </For>
-          </ul>
-        </Show>
-      </section>
+      </div>
     </div>
   );
 }

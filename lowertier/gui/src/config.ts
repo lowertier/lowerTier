@@ -1,7 +1,15 @@
 // Configuration in the public TOML layout, the option registry, and change results.
 import { createSignal } from "solid-js";
 import { api, ApiError, rpc, setOptions, type Doc } from "./api";
-import { cloneStage, tidyGroup, tidyPath, type GroupConfig, type PathConfig } from "./settingsModel";
+import {
+  cloneStage,
+  tidyDelegatePool,
+  tidyGroup,
+  tidyPath,
+  type DelegatePoolConfig,
+  type GroupConfig,
+  type PathConfig,
+} from "./settingsModel";
 
 export interface OptionSpec {
   path: string;
@@ -114,16 +122,26 @@ export async function restartInstance(): Promise<void> {
 }
 
 export {
+  cidrContainsCidr,
+  cidrsOverlap,
+  parseAssignmentEntry,
+  parseIpCidr,
+  parseIpOrCidr,
   pathUsesGroup,
+  poolCapacity,
   renameGroupInPath,
   stageFromNodes,
   stageMode,
   stageNodes,
+  suggestNextPoolSlot,
+  tidyDelegatePool,
   tidyGroup,
   tidyPath,
   tidyStage,
+  type DelegatePoolConfig,
   type DetailedStageConfig,
   type GroupConfig,
+  type ParsedCidr,
   type PathConfig,
   type PathMode,
   type PathStageConfig,
@@ -194,6 +212,26 @@ function tidyExport(entry: ExportConfig): ExportConfig {
 export function saveExports(exports: ExportConfig[]) {
   const cleaned = exports.map(tidyExport).filter((entry) => entry.cidr);
   return apply({ export: cleaned.length ? cleaned : null });
+}
+
+export const delegatesConfigured = (): DelegatePoolConfig[] =>
+  ((configured("delegate") ?? []) as DelegatePoolConfig[]).map((pool) => ({
+    ...pool,
+    exclude: pool.exclude ? [...pool.exclude] : undefined,
+    assignments: pool.assignments ? [...pool.assignments] : undefined,
+  }));
+
+export function saveDelegates(pools: DelegatePoolConfig[]) {
+  const cleaned = pools.map(tidyDelegatePool).filter((pool) => pool.cidr);
+  return apply({ delegate: cleaned.length ? cleaned : null });
+}
+
+export const manualRoutesConfigured = (): string[] =>
+  ((configured("routes.manual") ?? []) as string[]).map((item) => String(item).trim()).filter(Boolean);
+
+export function saveManualRoutes(routes: string[]) {
+  const cleaned = [...new Set(routes.map((item) => item.trim()).filter(Boolean))];
+  return apply({ "routes.manual": cleaned.length ? cleaned : null });
 }
 
 function defaultBootstrapKey(network?: string): string {

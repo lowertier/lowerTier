@@ -54,6 +54,7 @@ pub struct Peer {
     _close_event_listener: AbortOnDropHandle<()>,
 
     shutdown_notifier: Arc<tokio::sync::Notify>,
+    conn_change_notifier: Arc<tokio::sync::Notify>,
 
     default_conn_id: Arc<AtomicCell<PeerConnId>>,
     connection_flow_paths: Arc<FlowPathCache<PeerConnId>>,
@@ -89,6 +90,8 @@ impl Peer {
         let conns: ConnMap = Arc::new(DashMap::new());
         let (close_event_sender, mut close_event_receiver) = mpsc::channel(10);
         let shutdown_notifier = Arc::new(tokio::sync::Notify::new());
+        let conn_change_notifier = Arc::new(tokio::sync::Notify::new());
+        let conn_change_notifier_for_close = conn_change_notifier.clone();
         let peer_identity_type = Arc::new(AtomicCell::new(None));
         let peer_identity_type_copy = peer_identity_type.clone();
         let peer_public_key = Arc::new(RwLock::new(None));
@@ -116,6 +119,7 @@ impl Peer {
 
                             if let Some((_, conn)) = conns_copy.remove(&ret) {
                                 connection_flow_paths_copy.invalidate_path(ret);
+                                conn_change_notifier_for_close.notify_one();
                                 global_ctx_copy.issue_event(GlobalCtxEvent::PeerConnRemoved(
                                     conn.get_conn_info(),
                                 ));
@@ -148,9 +152,22 @@ impl Peer {
         let conns_copy = conns.clone();
         let default_conn_id_copy = default_conn_id.clone();
         let selection_ctx = global_ctx.clone();
+        let conn_change_notifier_copy = conn_change_notifier.clone();
         let default_conn_refresh_task = AbortOnDropHandle::new(tokio::spawn(async move {
             loop {
-                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                let notified = conn_change_notifier_copy.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+
+                if conns_copy.len() <= 1 {
+                    notified.await;
+                } else {
+                    select! {
+                        _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {}
+                        _ = notified => {}
+                    }
+                }
+
                 let default_conn_id = default_conn_id_copy.load();
                 let preferred_protocol = selection_ctx.flags_arc();
                 let preferred_protocol = preferred_protocol.default_protocol.as_str();
@@ -183,6 +200,7 @@ impl Peer {
             _close_event_listener: close_event_listener,
 
             shutdown_notifier,
+            conn_change_notifier,
             default_conn_id,
             connection_flow_paths,
             peer_identity_type,
@@ -228,6 +246,7 @@ impl Peer {
         conn.start_recv_loop(self.packet_recv_chan.clone()).await;
         conn.start_pingpong();
         self.conns.insert(conn.get_conn_id(), Arc::new(conn));
+        self.conn_change_notifier.notify_one();
 
         let close_event_sender = self.close_event_sender.clone();
         tokio::spawn(async move {
@@ -409,6 +428,7 @@ impl Peer {
             .map(|entry| entry.value().clone())
             .ok_or(Error::NotFound)?;
         conn.close().await;
+        self.conn_change_notifier.notify_one();
         self.close_event_sender.send(*conn_id).await.unwrap();
         Ok(())
     }
@@ -420,6 +440,7 @@ impl Peer {
             .map(|entry| entry.value().clone())
             .collect();
         futures::future::join_all(conns.iter().map(|conn| conn.close())).await;
+        self.conn_change_notifier.notify_one();
     }
 
     pub async fn list_peer_conns(&self) -> Vec<PeerConnInfo> {

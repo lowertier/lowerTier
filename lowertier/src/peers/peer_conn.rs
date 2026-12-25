@@ -1223,6 +1223,14 @@ impl TunnelFilter for PeerSessionTunnelFilter {
     fn filter_output(&self) {}
 }
 
+const SPEED_PROBE_POLL_WINDOW: Duration = Duration::from_secs(3);
+
+#[derive(Debug, Default)]
+struct SpeedProbeReceiverState {
+    receiver: ProbeReceiver,
+    poll_until: Option<std::time::Instant>,
+}
+
 pub struct PeerConnCloseNotify {
     conn_id: PeerConnId,
     sender: Arc<std::sync::Mutex<Option<broadcast::Sender<()>>>>,
@@ -1324,7 +1332,7 @@ pub struct PeerConn {
     throughput: Arc<Throughput>,
     loss_rate_stats: Arc<AtomicU32>,
     speed_sample: Arc<parking_lot::RwLock<Option<SpeedSample>>>,
-    speed_probe_receiver: Arc<parking_lot::Mutex<ProbeReceiver>>,
+    speed_probe_receiver: Arc<parking_lot::Mutex<SpeedProbeReceiverState>>,
     speed_ack_sender: broadcast::Sender<ProbeAck>,
     speed_probe_active: AtomicBool,
     receiver_pacer: Option<Arc<ReceiverPacer>>,
@@ -1452,7 +1460,9 @@ impl PeerConn {
             throughput,
             loss_rate_stats: Arc::new(AtomicU32::new(0)),
             speed_sample: Arc::new(parking_lot::RwLock::new(None)),
-            speed_probe_receiver: Arc::new(parking_lot::Mutex::new(ProbeReceiver::default())),
+            speed_probe_receiver: Arc::new(parking_lot::Mutex::new(
+                SpeedProbeReceiverState::default(),
+            )),
             speed_ack_sender,
             speed_probe_active: AtomicBool::new(false),
             receiver_pacer: None,
@@ -4300,28 +4310,43 @@ impl PeerConn {
             probe_peer_id,
         );
 
+        let speed_probe_poll_notify = Arc::new(tokio::sync::Notify::new());
         let poll_receiver = speed_probe_receiver.clone();
         let poll_sink = sink.clone();
         let poll_close_notifier = self.close_event_notifier.clone();
         let poll_metrics = control_metrics.clone();
         let poll_pressure_telemetry = receiver_pressure_telemetry.clone();
+        let poll_notify = speed_probe_poll_notify.clone();
         self.tasks.spawn(async move {
-            let mut interval = tokio::time::interval(RECEIVER_PRESSURE_REPORT_INTERVAL);
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            let mut close_waiter = poll_close_notifier.get_waiter().await;
-            loop {
-                tokio::select! {
-                    _ = interval.tick() => {
-                        let ack = poll_receiver.lock().poll(std::time::Instant::now());
-                        if let Some(ack) = ack {
-                            let packet = speed_probe_ack_packet(probe_my_peer_id, probe_peer_id, ack);
-                            let packet_len = packet.buf_len() as u64;
-                            if poll_sink.send(packet).await.is_err() {
-                                break;
+            let Some(mut close_waiter) = poll_close_notifier.get_waiter().await else {
+                return Ok(());
+            };
+            if receiver_pressure_reports_enabled {
+                let mut interval = tokio::time::interval(RECEIVER_PRESSURE_REPORT_INTERVAL);
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        _ = interval.tick() => {
+                            let now = std::time::Instant::now();
+                            let ack = {
+                                let mut state = poll_receiver.lock();
+                                let ack = state.receiver.poll(now);
+                                if ack.is_some()
+                                    || state.poll_until.is_some_and(|until| now >= until)
+                                {
+                                    state.poll_until = None;
+                                }
+                                ack
+                            };
+                            if let Some(ack) = ack {
+                                let packet =
+                                    speed_probe_ack_packet(probe_my_peer_id, probe_peer_id, ack);
+                                let packet_len = packet.buf_len() as u64;
+                                if poll_sink.send(packet).await.is_err() {
+                                    break;
+                                }
+                                poll_metrics.record_tx(packet_len);
                             }
-                            poll_metrics.record_tx(packet_len);
-                        }
-                        if receiver_pressure_reports_enabled {
                             let snapshot = poll_pressure_telemetry.receiver_pressure_snapshot();
                             let report = ReceiverPressureReport {
                                 sample_micros: snapshot.sample_micros,
@@ -4344,14 +4369,56 @@ impl PeerConn {
                             }
                             poll_metrics.record_tx(packet_len);
                         }
+                        _ = close_waiter.recv() => break,
                     }
-                    _ = async {
-                        if let Some(waiter) = close_waiter.as_mut() {
-                            let _ = waiter.recv().await;
-                        } else {
-                            std::future::pending::<()>().await;
+                }
+                return Ok(());
+            }
+
+            // When receiver pacing is disabled, park with zero periodic timers unless a
+            // speed probe window is actively receiving packets.
+            loop {
+                let notified = poll_notify.notified();
+                tokio::pin!(notified);
+                notified.as_mut().enable();
+                if poll_receiver.lock().poll_until.is_none() {
+                    tokio::select! {
+                        _ = notified => {}
+                        _ = close_waiter.recv() => break,
+                    }
+                }
+                let mut interval = tokio::time::interval(RECEIVER_PRESSURE_REPORT_INTERVAL);
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                interval.reset();
+                loop {
+                    tokio::select! {
+                        _ = interval.tick() => {
+                            let now = std::time::Instant::now();
+                            let (ack, still_active) = {
+                                let mut state = poll_receiver.lock();
+                                let ack = state.receiver.poll(now);
+                                if ack.is_some()
+                                    || state.poll_until.is_some_and(|until| now >= until)
+                                {
+                                    state.poll_until = None;
+                                }
+                                (ack, state.poll_until.is_some())
+                            };
+                            if let Some(ack) = ack {
+                                let packet =
+                                    speed_probe_ack_packet(probe_my_peer_id, probe_peer_id, ack);
+                                let packet_len = packet.buf_len() as u64;
+                                if poll_sink.send(packet).await.is_err() {
+                                    return Ok(());
+                                }
+                                poll_metrics.record_tx(packet_len);
+                            }
+                            if !still_active {
+                                break;
+                            }
                         }
-                    } => break,
+                        _ = close_waiter.recv() => return Ok(()),
+                    }
                 }
             }
             Ok(())
@@ -4543,13 +4610,30 @@ impl PeerConn {
                         } else if peer_mgr_hdr.packet_type == PacketType::SpeedProbe as u8 {
                             control_metrics.record_rx(buf_len);
                             speed_metrics.record_rx(buf_len);
-                            let probe_result = {
-                                speed_probe_receiver.lock().receive_wire(
+                            let now = std::time::Instant::now();
+                            let (probe_result, wake_poll) = {
+                                let mut state = speed_probe_receiver.lock();
+                                let result = state.receiver.receive_wire(
                                     zc_packet.payload(),
                                     zc_packet.tunnel_payload().len(),
-                                    std::time::Instant::now(),
-                                )
+                                    now,
+                                );
+                                let wake = match &result {
+                                    Ok(Some(_)) => {
+                                        state.poll_until = None;
+                                        false
+                                    }
+                                    Ok(None) => {
+                                        state.poll_until = Some(now + SPEED_PROBE_POLL_WINDOW);
+                                        true
+                                    }
+                                    Err(_) => false,
+                                };
+                                (result, wake)
                             };
+                            if wake_poll {
+                                speed_probe_poll_notify.notify_one();
+                            }
                             match probe_result {
                                 Ok(Some(ack)) => {
                                     let packet = speed_probe_ack_packet(
@@ -4761,9 +4845,11 @@ impl PeerConn {
     }
 
     pub async fn send_msg(&self, mut msg: ZCPacket) -> Result<(), Error> {
-        let paced_bytes = paced_packet_bytes(&msg);
-        self.pace_outbound_bulk(usize::from(paced_bytes != 0), paced_bytes)
-            .await;
+        if receiver_pacing_enabled() && self.receiver_pacer.is_some() {
+            let paced_bytes = paced_packet_bytes(&msg);
+            self.pace_outbound_bulk(usize::from(paced_bytes != 0), paced_bytes)
+                .await;
+        }
         self.prepare_outbound_transit(&mut msg);
         let rpc = Self::is_rpc(&msg);
         let result = self.sink.send(msg).await;
@@ -4971,8 +5057,10 @@ impl PeerConn {
             Ok(packet) => return self.send_msg(packet).await,
             Err(batch) => batch,
         };
-        let paced_bytes = paced_batch_bytes(&batch);
-        self.pace_outbound_bulk(batch.len(), paced_bytes).await;
+        if receiver_pacing_enabled() && self.receiver_pacer.is_some() {
+            let paced_bytes = paced_batch_bytes(&batch);
+            self.pace_outbound_bulk(batch.len(), paced_bytes).await;
+        }
         let mut rpc_packets = 0;
         for packet in batch.iter_mut() {
             rpc_packets += usize::from(Self::is_rpc(packet));

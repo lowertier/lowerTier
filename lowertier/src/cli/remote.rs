@@ -103,6 +103,7 @@ proxy_methods! {
     list_peers, "ListPeers", ListPeersRequest, ListPeersResponse;
     list_routes, "ListRoutes", ListRoutesRequest, ListRoutesResponse;
     list_paths, "ListPaths", ListPathsRequest, ListPathsResponse;
+    get_subnets, "GetSubnets", GetSubnetsRequest, GetSubnetsResponse;
     get_l2, "GetL2", GetL2Request, GetL2Response;
     get_discovery, "GetDiscovery", GetDiscoveryRequest, GetDiscoveryResponse;
     list_listeners, "ListListeners", ListListenersRequest, ListListenersResponse;

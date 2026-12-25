@@ -32,7 +32,7 @@ use crate::{
     common::{config_schema, runtime_registry},
     proto::{
         api::control::v1::{
-            ControlPlaneV1Rpc as _, ListOfflineMachinesRequest, ListPathsRequest,
+            ControlPlaneV1Rpc as _, GetSubnetsRequest, ListOfflineMachinesRequest, ListPathsRequest,
             ListRoutesRequest, OfflineMachine, Page,
         },
         rpc_types::controller::BaseController,
@@ -386,7 +386,7 @@ impl Server {
     }
 
     async fn snapshot(&self, client: &Client) -> Result<Value> {
-        let (view, routes, paths, offline_machines) = tokio::join!(
+        let (view, routes, paths, subnets, offline_machines) = tokio::join!(
             status::fetch(client),
             client.rpc.list_routes(
                 client.controller(),
@@ -405,6 +405,12 @@ impl Server {
                     meta: client.meta(),
                 },
             ),
+            client.rpc.get_subnets(
+                client.controller(),
+                GetSubnetsRequest {
+                    meta: client.meta(),
+                },
+            ),
             self.offline_machines(client),
         );
         let view = view?;
@@ -416,6 +422,7 @@ impl Server {
         if let Some(error) = paths.error {
             return Err(error.into());
         }
+        let subnets = subnets.ok().filter(|reply| reply.error.is_none());
         let peers = &view.peers;
         Ok(json!({
             "daemon": view.daemon,
@@ -431,6 +438,7 @@ impl Server {
             "listeners": serde_json::to_value(&view.listeners)?,
             "routes": serde_json::to_value(&routes.routes)?,
             "paths": serde_json::to_value(&paths.paths)?,
+            "subnets": subnets.map(|value| serde_json::to_value(&value)).transpose()?,
         }))
     }
 

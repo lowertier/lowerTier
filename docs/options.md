@@ -72,9 +72,7 @@ Secrets are redacted in all output.
 | `address.ipv4` | string |  | instance restart | Virtual IPv4 address with prefix, for example 10.126.126.1/24. |
 | `address.ipv6` | string |  | instance restart | Virtual IPv6 address with prefix. |
 | `address.dhcp` | bool | `false` | instance restart | Choose a free virtual IPv4 address automatically. |
-| `address.public_ipv6.provide` | bool | `false` | instance restart | Lease this node's public IPv6 prefix to peers (Linux). |
-| `address.public_ipv6.auto` | bool | `false` | instance restart | Obtain a public IPv6 address from a providing peer. |
-| `address.public_ipv6.prefix` | string |  | instance restart | Public IPv6 prefix to lease instead of auto-detection. |
+| `address.accept_delegated` | bool | `false` | live | Accept delegated IPv4/IPv6 addresses and prefixes from peers advertising [[delegate]] pools. |
 
 ## `[tun]`
 
@@ -109,7 +107,7 @@ Secrets are redacted in all output.
 
 | Option | Type | Default | Applies | What it does |
 | --- | --- | --- | --- | --- |
-| `nat.p2p` | `on` \| `lazy` \| `required` \| `off` | `on` | live | Direct connections: on, lazy (only when traffic needs it), required (never relay), off. |
+| `nat.p2p` | `on` \| `lazy` \| `off` | `on` | live | Direct connections: on, lazy (only when traffic needs it), off. Set relay.use_relays = false to prohibit relaying. |
 | `nat.udp_punch` | bool | `true` | instance restart | UDP hole punching. |
 | `nat.tcp_punch` | bool | `true` | instance restart | TCP hole punching. |
 | `nat.symmetric_punch` | bool | `true` | instance restart | Hole punching toward symmetric NATs. |
@@ -192,7 +190,7 @@ Secrets are redacted in all output.
 
 | Option | Type | Default | Applies | What it does |
 | --- | --- | --- | --- | --- |
-| `routes.manual` | list of strings |  | live | Routes installed instead of the automatic routes. |
+| `routes.manual` | list of strings |  | live | IPv4 or IPv6 routes installed instead of automatic subnet routes. |
 | `routes.serve_exit` | bool | `false` | live | Act as an exit node for peers. |
 
 ## `[[group]]`
@@ -217,7 +215,13 @@ Secrets are redacted in all output.
 
 | Option | Type | Default | Applies | What it does |
 | --- | --- | --- | --- | --- |
-| `export` | array of tables |  | live | Local subnets exported to peers: cidr, optional mapped_cidr and allow. |
+| `export` | array of tables |  | live | Local IPv4 or IPv6 subnets exported to peers: cidr, optional mapped_cidr and allow. |
+
+## `[[delegate]]`
+
+| Option | Type | Default | Applies | What it does |
+| --- | --- | --- | --- | --- |
+| `delegate` | array of tables |  | live | IPv4 or IPv6 address and prefix delegation pools: name, cidr (or auto for Linux IPv6), prefix_len, exclude, auto, default_route, proxy_ndp, proxy_arp, assignments. |
 
 ## `[proxy]`
 
