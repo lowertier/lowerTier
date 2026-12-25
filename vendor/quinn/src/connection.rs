@@ -2202,9 +2202,17 @@ const MAX_TRANSMIT_DATAGRAMS: usize = 256;
 ///
 /// One endpoint batch fits inside the default application datagram buffer.
 const MAX_CONNECTION_EVENT_BATCHES_PER_POLL: usize = 8;
-/// Bound one GSO/batched UDP transmit burst; still clamped by `platform_capacity`
-/// (giving Linux up to 64-segment GSO and macOS up to 32-segment `sendmsg_x`).
-const MAX_TRANSMIT_SEGMENTS: usize = 64;
+#[cfg(target_os = "macos")]
+/// Bound one macOS `sendmsg_x` connected transmit batch (matches `DARWIN_BATCH_SIZE`).
+const MAX_TRANSMIT_SEGMENTS: usize = 32;
+#[cfg(not(target_os = "macos"))]
+/// Bound one GSO burst below the platform maximum and below the 64 KiB IPv4/IPv6
+/// UDP payload ceiling.
+///
+/// Some software bridges advertise 64 segments but drop that full burst (or the
+/// kernel returns `EMSGSIZE` once `segments * mtu > 65507`) before the receiving
+/// QUIC task can drain it.
+const MAX_TRANSMIT_SEGMENTS: usize = 20;
 /// Cap a TAP-thread send so ACK processing is not starved forever.
 const MAX_EAGER_TRANSMIT_DATAGRAMS: usize = 4096;
 
@@ -2219,8 +2227,7 @@ mod transmit_segment_tests {
 
     #[test]
     fn respects_transmit_segment_limit() {
-        assert_eq!(MAX_TRANSMIT_SEGMENTS, 64);
-        assert_eq!(transmit_segment_capacity(32), 32);
+        assert_eq!(transmit_segment_capacity(10), 10);
         assert_eq!(transmit_segment_capacity(64), MAX_TRANSMIT_SEGMENTS);
         assert_eq!(transmit_segment_capacity(128), MAX_TRANSMIT_SEGMENTS);
     }

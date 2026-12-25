@@ -592,7 +592,14 @@ impl Connection {
                 // We need to send 1 more datagram and extend the buffer for that.
 
                 // Is 1 more datagram allowed?
-                if num_datagrams >= max_datagrams {
+                // Also cap a single GSO transmit below the 16-bit IPv4/IPv6 UDP payload
+                // limit so Linux `UDP_SEGMENT` never fails with `EMSGSIZE` (which
+                // `quinn-udp` swallows as a silent drop).
+                const MAX_GSO_PAYLOAD_BYTES: usize = 65_400;
+                if num_datagrams >= max_datagrams
+                    || (num_datagrams > 0
+                        && buf_capacity.saturating_add(segment_size) > MAX_GSO_PAYLOAD_BYTES)
+                {
                     // No more datagrams allowed
                     break;
                 }

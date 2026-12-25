@@ -121,7 +121,7 @@ jobs:
   build-macos:
     if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     name: Build macos (aarch64 + x86_64)
-    runs-on: macos-15-intel
+    runs-on: macos-15
     timeout-minutes: 60
 
     steps:
@@ -131,17 +131,17 @@ jobs:
       - name: Prepare build environment
         uses: ./.github/actions/prepare-build
         with:
-          target: x86_64-apple-darwin
+          target: aarch64-apple-darwin
           token: ${{ secrets.GITHUB_TOKEN }}
           rustflags: -C force-unwind-tables=no
 
-      - name: Add aarch64 macOS target
-        run: rustup target add aarch64-apple-darwin
+      - name: Add x86_64 macOS target
+        run: rustup target add x86_64-apple-darwin
 
       - name: Restore Cargo cache
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: core-macos-intel
+          shared-key: core-macos-15
           cache-targets: false
 
       - name: Build CLI binaries (macos-aarch64)

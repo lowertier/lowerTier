@@ -23,6 +23,14 @@ use crate::{
 
 use super::{add_ns_to_bridge, create_netns, del_netns, drop_insts, ping_test};
 
+const CREDENTIAL_TEST_ADMISSION_SECRET: &str = "credential-test-admission-secret";
+
+fn apply_credential_test_admission_secret(config: &TomlConfigLoader) {
+    let mut flags = config.get_flags();
+    flags.camouflage_config_mut().admission_secret = CREDENTIAL_TEST_ADMISSION_SECRET.to_owned();
+    config.set_flags(flags);
+}
+
 fn generate_secure_mode_config() -> SecureModeConfig {
     let private = StaticSecret::random_from_rng(OsRng);
     let public = PublicKey::from(&private);
@@ -133,6 +141,7 @@ fn build_credential_config(
         credential_root_fingerprint: root_fingerprint,
         credential_certificate: certificate,
     }));
+    apply_credential_test_admission_secret(&config);
 
     config
 }
@@ -188,15 +197,13 @@ fn create_admin_config(
     config.set_netns(ns.map(|s| s.to_owned()));
     config.set_ipv4(Some(ipv4.parse().unwrap()));
     config.set_ipv6(Some(ipv6.parse().unwrap()));
-    config.set_listeners(vec![
-        "h2://0.0.0.0:11010".parse().unwrap(),
-        "h2://0.0.0.0:11010".parse().unwrap(),
-    ]);
+    config.set_listeners(vec!["h2://0.0.0.0:11010".parse().unwrap()]);
     config.set_network_identity(NetworkIdentity::new(
         "test_network".to_string(),
         "test_secret".to_string(),
     ));
     config.set_secure_mode(Some(generate_secure_mode_config()));
+    apply_credential_test_admission_secret(&config);
 
     config
 }
@@ -212,16 +219,14 @@ fn create_shared_config(
     config.set_netns(ns.map(|s| s.to_owned()));
     config.set_ipv4(Some(ipv4.parse().unwrap()));
     config.set_ipv6(Some(ipv6.parse().unwrap()));
-    config.set_listeners(vec![
-        "h2://0.0.0.0:11010".parse().unwrap(),
-        "h2://0.0.0.0:11010".parse().unwrap(),
-    ]);
+    config.set_listeners(vec!["h2://0.0.0.0:11010".parse().unwrap()]);
     config.set_network_identity(NetworkIdentity::new(
         "shared_network".to_string(),
         "".to_string(),
     ));
     let mut flags = config.get_flags();
     flags.relay_config_mut().transit_networks = vec!["test_network".to_owned()];
+    flags.camouflage_config_mut().admission_secret = CREDENTIAL_TEST_ADMISSION_SECRET.to_owned();
     config.set_flags(flags);
     config.set_secure_mode(Some(generate_secure_mode_config()));
     config

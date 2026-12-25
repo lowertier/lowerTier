@@ -3911,3 +3911,55 @@ fn preferred_address() {
     let mut pair = Pair::new(Arc::new(EndpointConfig::default()), server_config);
     pair.connect();
 }
+
+#[test]
+fn gso_transmit_never_exceeds_udp_length_limit() {
+    let _guard = subscribe();
+    let mut bbr = congestion::BbrConfig::default();
+    bbr.initial_window(256 * 1024);
+    let mut transport = TransportConfig::default();
+    transport.initial_mtu(1452);
+    transport.enable_segmentation_offload(true);
+    transport.congestion_controller_factory(Arc::new(bbr));
+    let mut client_cfg = client_config();
+    client_cfg.transport_config(Arc::new(transport));
+
+    let mut pair = Pair::default();
+    let (client_ch, _) = pair.connect_with(client_cfg);
+    let stream = pair
+        .client_conn_mut(client_ch)
+        .streams()
+        .open(Dir::Uni)
+        .unwrap();
+    let payload = vec![0x5a; 256 * 1024];
+    let _ = pair
+        .client_conn_mut(client_ch)
+        .send_stream(stream)
+        .write(&payload)
+        .unwrap();
+
+    let mut buf = Vec::new();
+    let mut saw_gso = false;
+    let mut max_transmit_size = 0usize;
+    let now = pair.time;
+    while let Some(t) = pair
+        .client_conn_mut(client_ch)
+        .poll_transmit(now, 64, &mut buf)
+    {
+        assert!(
+            t.size <= 65_400,
+            "GSO transmit size {} exceeds IPv4/IPv6 UDP payload limit",
+            t.size
+        );
+        if t.segment_size.is_some() {
+            saw_gso = true;
+            max_transmit_size = max_transmit_size.max(t.size);
+        }
+        buf.clear();
+    }
+    assert!(saw_gso, "expected at least one GSO transmit");
+    assert!(
+        max_transmit_size > 1452 * 10,
+        "expected multi-segment GSO burst near limit, got {max_transmit_size}"
+    );
+}

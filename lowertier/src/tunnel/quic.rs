@@ -1154,7 +1154,7 @@ mod tls {
 }
 pub fn transport_config(flags: &Flags) -> Result<Arc<TransportConfig>, TunnelError> {
     let mut config = TransportConfig::default();
-    config.pacing_burst_size(std::num::NonZeroU16::new(256).unwrap());
+    config.pacing_burst_size(std::num::NonZeroU16::new(64).unwrap());
 
     let stream_receive_window = VarInt::from_u64(flags.quic_initial_receive_window.clamp(
         QUIC_STREAM_RECEIVE_WINDOW_BYTES,
