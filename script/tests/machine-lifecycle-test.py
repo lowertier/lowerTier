@@ -2,6 +2,7 @@
 """Verify join policy, saved offline records, and returning node identity on loopback."""
 
 import argparse
+from collections.abc import Callable
 import http.client
 import json
 from pathlib import Path
@@ -10,6 +11,9 @@ import subprocess
 import tempfile
 import time
 import tomllib
+from typing import Any, TypeVar
+
+T = TypeVar("T")
 
 
 def main() -> None:
@@ -20,14 +24,14 @@ def main() -> None:
     binary = args.binary.resolve()
     directory = (args.work_dir or Path(tempfile.mkdtemp(prefix="lowertier-machines-"))).resolve()
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    children = []
-    used = set()
+    children: list[subprocess.Popen[bytes]] = []
+    used: set[int] = set()
 
-    def port():
+    def port() -> int:
         while True:
             with socket.socket() as stream:
                 stream.bind(("127.0.0.1", 0))
-                value = stream.getsockname()[1]
+                value: int = stream.getsockname()[1]
             if value not in used:
                 used.add(value)
                 return value
@@ -69,7 +73,12 @@ console = "info"
         path.write_text(config)
         path.chmod(0o600)
 
-    def request(name, path, body=None, authenticated=True):
+    def request(
+        name: str,
+        path: str,
+        body: dict[str, Any] | None = None,
+        authenticated: bool = True,
+    ) -> tuple[int, dict[str, Any]]:
         connection = http.client.HTTPConnection("127.0.0.1", gui_ports[name], timeout=5)
         headers = {"Content-Type": "application/json"}
         if authenticated:
@@ -82,9 +91,9 @@ console = "info"
         finally:
             connection.close()
 
-    def wait_for(label, predicate, timeout=60):
+    def wait_for(label: str, predicate: Callable[[], T | None], timeout: float = 60) -> T:
         deadline = time.monotonic() + timeout
-        last_error = None
+        last_error: str | None = None
         while time.monotonic() < deadline:
             try:
                 value = predicate()
@@ -95,35 +104,42 @@ console = "info"
             time.sleep(0.1)
         raise TimeoutError(f"{label}: {last_error or 'The expected state did not appear.'}")
 
-    def start(name):
+    def start(name: str) -> subprocess.Popen[bytes]:
         with (directory / name / "daemon.log").open("ab") as output:
             process = subprocess.Popen([str(binary), "run", "-c", str(directory / name / "node.toml")],
                                        stdout=output, stderr=subprocess.STDOUT)
         children.append(process)
-        def ready():
+        def ready() -> bool:
             if process.poll() is not None:
                 raise RuntimeError(f"{name} stopped. Read {directory / name / 'daemon.log'}.")
             return request(name, "snapshot")[0] == 200
         wait_for(name + " web interface", ready)
         return process
 
-    def stop(process):
+    def stop(process: subprocess.Popen[bytes]) -> None:
         process.terminate()
         process.wait(timeout=15)
 
-    def snapshot():
+    def snapshot() -> dict[str, Any]:
         status, body = request("controller", "snapshot")
         assert status == 200, body
         return body
 
-    def live_vm():
-        return next((peer for peer in snapshot().get("peers", [])
-                     if peer.get("route", {}).get("hostname") == "vm"
-                     and peer.get("path_peer_ids")), None)
+    def live_vm() -> dict[str, Any] | None:
+        peers: list[dict[str, Any]] = snapshot().get("peers") or []
+        for peer in peers:
+            route: dict[str, Any] | None = peer.get("route")
+            if route and route.get("hostname") == "vm" and peer.get("path_peer_ids"):
+                return peer
+        return None
 
-    def offline_vm():
-        return next((machine for machine in snapshot().get("offline_machines", [])
-                     if machine.get("route", {}).get("hostname") == "vm"), None)
+    def offline_vm() -> dict[str, Any] | None:
+        machines: list[dict[str, Any]] = snapshot().get("offline_machines") or []
+        for machine in machines:
+            route: dict[str, Any] | None = machine.get("route")
+            if route and route.get("hostname") == "vm":
+                return machine
+        return None
 
     try:
         controller = start("controller")
@@ -174,7 +190,8 @@ console = "info"
         status, changed = request("controller", "rpc/WatchChanges", {
             "resources": ["peers"], "cursor": watched["cursor"], "max_wait_ms": 1000,
         })
-        assert status == 200 and "peers" in changed.get("changed", []), changed
+        changed_resources: list[str] = changed.get("changed") or []
+        assert status == 200 and "peers" in changed_resources, changed
         print("Offline history survived restart and supported removal.", flush=True)
 
         vm = start("vm")
@@ -183,8 +200,15 @@ console = "info"
         assert not offline_vm()
         wait_for("Returning VM saved once", lambda: len(json.loads(history_path.read_text())["machines"]) == 1)
         status, body = request("vm", "config", {"set": {"node.offline_retention": 0}})
-        assert status == 200 and not body.get("result", {}).get("errors"), body
-        wait_for("Temporary policy advertisement", lambda: (live_vm() or {}).get("route", {}).get("offline_retention") == "0")
+        config_result: dict[str, Any] = body.get("result") or {}
+        assert status == 200 and not config_result.get("errors"), body
+
+        def temporary_policy_advertised() -> bool:
+            vm_peer = live_vm()
+            route: dict[str, Any] | None = vm_peer.get("route") if vm_peer else None
+            return bool(route and route.get("offline_retention") == "0")
+
+        wait_for("Temporary policy advertisement", temporary_policy_advertised)
         wait_for("Temporary policy persisted", lambda: json.loads(history_path.read_text())["machines"] == [])
         stop(vm)
         wait_for("Temporary VM route removal", lambda: not live_vm())

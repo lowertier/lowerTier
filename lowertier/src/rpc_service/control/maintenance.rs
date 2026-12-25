@@ -599,7 +599,11 @@ mod tests {
         activation.await.unwrap();
         let error = mutation.await.unwrap_err();
         assert_eq!(super::super::api_error(error).code, "unavailable");
-        assert!(manager.iter().all(|node| node.get_stop_notifier().is_none()));
+        assert!(
+            manager
+                .iter()
+                .all(|node| node.get_stop_notifier().is_none())
+        );
     }
 
     #[tokio::test]

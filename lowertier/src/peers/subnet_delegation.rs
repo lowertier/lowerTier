@@ -570,7 +570,8 @@ impl SubnetDelegationService {
         {
             let mut leases = self.client_leases.lock().unwrap();
             let before = leases.len();
-            leases.retain(|(provider_inst_id, _), _| reachable_providers.contains(provider_inst_id));
+            leases
+                .retain(|(provider_inst_id, _), _| reachable_providers.contains(provider_inst_id));
             if leases.len() != before {
                 client_changed = true;
             }
@@ -714,11 +715,8 @@ impl SubnetDelegationService {
                 continue;
             }
 
-            let mut reserved_cidrs: Vec<IpCidr> = pool
-                .assignments
-                .iter()
-                .map(|(_, cidr)| *cidr)
-                .collect();
+            let mut reserved_cidrs: Vec<IpCidr> =
+                pool.assignments.iter().map(|(_, cidr)| *cidr).collect();
             for ((p_name, other_inst), other_lease) in leases_guard.iter() {
                 if p_name == &pool.name && *other_inst != requester_inst_id {
                     reserved_cidrs.push(other_lease.cidr);
@@ -1229,14 +1227,7 @@ mod tests {
         for seed in 1u128..=3 {
             let inst = uuid::Uuid::from_u128(seed);
             let (cidr, reused) = allocate_from_pool(
-                "lan-v4",
-                v4_pool,
-                32,
-                inst,
-                &excluded,
-                &reserved,
-                &host_ips,
-                None,
+                "lan-v4", v4_pool, 32, inst, &excluded, &reserved, &host_ips, None,
             )
             .expect("should allocate one of .4, .5, .6");
             assert!(!reused);

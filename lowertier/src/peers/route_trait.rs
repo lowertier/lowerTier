@@ -20,9 +20,9 @@ use crate::{
     proto::{
         common::PeerFeatureFlag,
         peer_rpc::{
-            DelegatedLeaseAdvertisement, DelegatedPoolAdvertisement,
-            ForeignNetworkRouteInfoEntry, ForeignNetworkRouteInfoKey, PeerIdentityType,
-            RouteForeignNetworkInfos, RouteForeignNetworkSummary, RoutePeerInfo, SecureAuthLevel,
+            DelegatedLeaseAdvertisement, DelegatedPoolAdvertisement, ForeignNetworkRouteInfoEntry,
+            ForeignNetworkRouteInfoKey, PeerIdentityType, RouteForeignNetworkInfos,
+            RouteForeignNetworkSummary, RoutePeerInfo, SecureAuthLevel,
         },
     },
 };

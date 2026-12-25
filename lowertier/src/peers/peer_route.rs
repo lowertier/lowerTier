@@ -52,11 +52,11 @@ use crate::{
         acl::GroupIdentity,
         common::{Ipv4Inet, NatType, StunInfo},
         peer_rpc::{
-            DelegatedLeaseAdvertisement, DelegatedPoolAdvertisement,
-            ForeignNetworkRouteInfoEntry, ForeignNetworkRouteInfoKey, PeerGroupInfo, PeerIdVersion,
-            PeerIdentityType, PeerRouteRpc, PeerRouteRpcClientFactory, PeerRouteRpcServer,
-            RouteForeignNetworkInfos, RouteForeignNetworkSummary, RoutePeerInfo, RoutePeerInfos,
-            SecureAuthLevel, SubnetDelegationRpcServer, SyncRouteInfoError, SyncRouteInfoRequest,
+            DelegatedLeaseAdvertisement, DelegatedPoolAdvertisement, ForeignNetworkRouteInfoEntry,
+            ForeignNetworkRouteInfoKey, PeerGroupInfo, PeerIdVersion, PeerIdentityType,
+            PeerRouteRpc, PeerRouteRpcClientFactory, PeerRouteRpcServer, RouteForeignNetworkInfos,
+            RouteForeignNetworkSummary, RoutePeerInfo, RoutePeerInfos, SecureAuthLevel,
+            SubnetDelegationRpcServer, SyncRouteInfoError, SyncRouteInfoRequest,
             SyncRouteInfoResponse, TrustedCredentialPubkey, TrustedCredentialPubkeyProof,
             route_foreign_network_infos, route_foreign_network_summary,
             sync_route_info_request::ConnInfo,
@@ -7702,7 +7702,6 @@ impl PeerRouteServiceImpl {
                     session
                         .dst_is_initiator
                         .store(resp.is_initiator, Ordering::Relaxed);
-
 
                     if let Some(peer_infos) = &peer_infos {
                         session.update_dst_saved_peer_info_version(peer_infos, dst_peer_id);

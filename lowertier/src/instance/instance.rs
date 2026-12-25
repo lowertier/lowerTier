@@ -33,14 +33,14 @@ use crate::proto::common::TunnelInfo;
 use crate::proto::rpc_impl::standalone::RpcServerHook;
 use crate::rpc_service::control::ControlInstance;
 
-#[cfg(feature = "magic-dns")]
-use super::dns_server::{MAGIC_DNS_FAKE_IP, runner::DnsRunner};
-use super::ip_proxy::IpProxy;
-use super::listeners::ListenerManager;
 use super::delegation_provider::{
     DelegationProviderReconcileTask, reconcile_delegation_provider_runtime,
     run_delegation_provider_reconcile_task, validate_delegation_config,
 };
+#[cfg(feature = "magic-dns")]
+use super::dns_server::{MAGIC_DNS_FAKE_IP, runner::DnsRunner};
+use super::ip_proxy::IpProxy;
+use super::listeners::ListenerManager;
 
 #[cfg(feature = "socks5")]
 use crate::gateway::socks5::Socks5Server;

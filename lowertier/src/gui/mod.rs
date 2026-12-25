@@ -32,8 +32,8 @@ use crate::{
     common::{config_schema, runtime_registry},
     proto::{
         api::control::v1::{
-            ControlPlaneV1Rpc as _, GetSubnetsRequest, ListOfflineMachinesRequest, ListPathsRequest,
-            ListRoutesRequest, OfflineMachine, Page,
+            ControlPlaneV1Rpc as _, GetSubnetsRequest, ListOfflineMachinesRequest,
+            ListPathsRequest, ListRoutesRequest, OfflineMachine, Page,
         },
         rpc_types::controller::BaseController,
     },

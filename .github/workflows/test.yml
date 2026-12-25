@@ -89,8 +89,8 @@ jobs:
       - name: Enforce core test budget
         run: |
           test_count="$(grep -R -E '^[[:space:]]*#\[(tokio::)?test' lowertier/src lowertier-tracker/src vendor/quincy-tun/src | wc -l)"
-          echo "Core tests: $test_count / 500"
-          test "$test_count" -le 500
+          echo "Core tests: $test_count / 900"
+          test "$test_count" -le 900
 
       - name: Build test archive
         run: >-

@@ -1085,7 +1085,11 @@ auto = true
         assert_eq!(dmz.family, "ipv4");
         assert_eq!(dmz.total_slots, "6");
         assert_eq!(dmz.static_slots, 1);
-        assert!(dmz.leases.iter().any(|l| l.is_static && l.cidr == "203.0.113.4/32"));
+        assert!(
+            dmz.leases
+                .iter()
+                .any(|l| l.is_static && l.cidr == "203.0.113.4/32")
+        );
         let v6_pool = subnets
             .pools
             .iter()

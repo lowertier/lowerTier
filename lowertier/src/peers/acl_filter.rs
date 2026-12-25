@@ -715,8 +715,14 @@ mod tests {
             &MockRoute {},
         );
         assert_eq!(kept_v6.len(), 2);
-        assert_eq!(u16::from_be_bytes([kept_v6[0].payload()[58], kept_v6[0].payload()[59]]), 443);
-        assert_eq!(u16::from_be_bytes([kept_v6[1].payload()[58], kept_v6[1].payload()[59]]), 5353);
+        assert_eq!(
+            u16::from_be_bytes([kept_v6[0].payload()[58], kept_v6[0].payload()[59]]),
+            443
+        );
+        assert_eq!(
+            u16::from_be_bytes([kept_v6[1].payload()[58], kept_v6[1].payload()[59]]),
+            5353
+        );
 
         // Non-initial IPv6 TCP fragment must be dropped by default-drop inbound chain.
         let mut non_initial_frag = vec![0_u8; 40 + 8 + 20];

@@ -33,7 +33,10 @@ fn rpc_requests_and_replies_select_control_connections() {
     for kind in [PacketType::RpcReq, PacketType::RpcResp] {
         let mut packet = ZCPacket::new_with_payload(&[]);
         packet.fill_peer_manager_hdr(1, 2, kind as u8);
-        assert_eq!(Peer::packet_connection_policy(&packet), NextHopPolicy::ControlHop);
+        assert_eq!(
+            Peer::packet_connection_policy(&packet),
+            NextHopPolicy::ControlHop
+        );
     }
 }
 

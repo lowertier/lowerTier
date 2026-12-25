@@ -18,13 +18,13 @@ pub mod peer_route;
 pub mod peer_rpc;
 pub mod peer_rpc_service;
 pub mod peer_session;
-pub mod subnet_delegation;
 pub(crate) mod receiver_pacing;
 pub mod relay_peer_map;
 pub(crate) mod replay_window;
 pub mod route_trait;
 pub mod service_route;
 pub(crate) mod speed_probe;
+pub mod subnet_delegation;
 pub(crate) mod traffic_metrics;
 
 use std::sync::Arc;

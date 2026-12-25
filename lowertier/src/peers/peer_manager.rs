@@ -3623,9 +3623,7 @@ impl PeerManager {
         self.get_route().list_delegated_routes().await
     }
 
-    pub async fn get_my_delegated_addrs(
-        &self,
-    ) -> Vec<crate::common::global_ctx::DelegatedTunAddr> {
+    pub async fn get_my_delegated_addrs(&self) -> Vec<crate::common::global_ctx::DelegatedTunAddr> {
         self.get_route().get_my_delegated_addrs().await
     }
 
@@ -6301,7 +6299,12 @@ impl PeerManager {
     }
 
     async fn run_credential_gc_routine(&self) {
-        if self.global_ctx.get_network_identity().network_secret.is_none() {
+        if self
+            .global_ctx
+            .get_network_identity()
+            .network_secret
+            .is_none()
+        {
             return;
         }
         let global_ctx = self.global_ctx.clone();

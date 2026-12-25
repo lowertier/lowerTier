@@ -281,7 +281,9 @@ impl ProcessMemoryGovernor {
 }
 
 /// One delegated address or sub-prefix installed on the local TUN device.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct DelegatedTunAddr {
     pub pool_name: String,
     pub pool_cidr: cidr::IpCidr,
@@ -1225,16 +1227,22 @@ impl GlobalCtx {
 
     pub fn is_ip_local_ipv6(&self, ip: &std::net::Ipv6Addr) -> bool {
         self.get_ipv6().map(|x| x.address() == *ip).unwrap_or(false)
-            || self.delegated_addrs.lock().unwrap().iter().any(|entry| {
-                matches!(entry.cidr, cidr::IpCidr::V6(v6) if v6.contains(ip))
-            })
+            || self
+                .delegated_addrs
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|entry| matches!(entry.cidr, cidr::IpCidr::V6(v6) if v6.contains(ip)))
     }
 
     pub fn is_ip_lowertier_managed_ipv6(&self, ip: &std::net::Ipv6Addr) -> bool {
         self.is_ip_local_ipv6(ip)
-            || self.delegated_routes.lock().unwrap().iter().any(|cidr| {
-                matches!(cidr, cidr::IpCidr::V6(v6) if v6.contains(ip))
-            })
+            || self
+                .delegated_routes
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|cidr| matches!(cidr, cidr::IpCidr::V6(v6) if v6.contains(ip)))
     }
 
     pub fn get_resolved_auto_ipv6_prefix(&self) -> Option<cidr::Ipv6Cidr> {
@@ -1257,7 +1265,10 @@ impl GlobalCtx {
             .insert(pool_name, (state, detail));
     }
 
-    pub fn retain_delegation_pool_statuses(&self, active_names: &std::collections::HashSet<String>) {
+    pub fn retain_delegation_pool_statuses(
+        &self,
+        active_names: &std::collections::HashSet<String>,
+    ) {
         self.delegation_pool_statuses
             .lock()
             .unwrap()

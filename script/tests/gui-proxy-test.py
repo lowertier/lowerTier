@@ -2,6 +2,7 @@
 """Check instance selection through a QUIC userspace proxy and an overlapping loopback port."""
 
 import argparse
+from collections.abc import Mapping
 import http.client
 import json
 from pathlib import Path
@@ -29,7 +30,7 @@ def receive(stream: socket.socket, length: int) -> bytes:
 
 
 def request(proxy: int, port: int, path: str, key: str | None = None, host: str | None = None,
-            body: dict | None = None, extra_headers: dict[str, str] | None = None) -> tuple[int, bytes]:
+            body: Mapping[str, object] | None = None, extra_headers: dict[str, str] | None = None) -> tuple[int, bytes]:
     with socket.create_connection(('127.0.0.1', proxy), timeout=3) as stream:
         stream.sendall(b'\x05\x01\x00')
         assert receive(stream, 2) == b'\x05\x00'
@@ -46,13 +47,14 @@ def request(proxy: int, port: int, path: str, key: str | None = None, host: str 
             headers['x-lowertier-key'] = key
         if extra_headers:
             headers.update(extra_headers)
+        encoded: str | None = None
         if body is not None:
             encoded = json.dumps(body)
             headers['Content-Type'] = 'application/json'
             headers['Content-Length'] = str(len(encoded.encode()))
-        message = ('POST ' if body is not None else 'GET ') + path + ' HTTP/1.1\r\n'
+        message = ('POST ' if encoded is not None else 'GET ') + path + ' HTTP/1.1\r\n'
         message += ''.join(name + ': ' + value + '\r\n' for name, value in headers.items()) + '\r\n'
-        if body is not None:
+        if encoded is not None:
             message += encoded
         stream.sendall(message.encode())
         response = http.client.HTTPResponse(stream)

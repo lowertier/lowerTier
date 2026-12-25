@@ -27,11 +27,7 @@ impl ProxyCidrsMonitor {
         peer_mgr: &PeerManager,
         global_ctx: &ArcGlobalCtx,
         cur_proxy_cidrs: &BTreeSet<cidr::IpCidr>,
-    ) -> (
-        BTreeSet<cidr::IpCidr>,
-        Vec<cidr::IpCidr>,
-        Vec<cidr::IpCidr>,
-    ) {
+    ) -> (BTreeSet<cidr::IpCidr>, Vec<cidr::IpCidr>, Vec<cidr::IpCidr>) {
         let enable_ipv6 = global_ctx.get_flags().enable_ipv6;
         let proxy_cidrs: BTreeSet<cidr::IpCidr> =
             if let Some(routes) = global_ctx.config.get_routes() {

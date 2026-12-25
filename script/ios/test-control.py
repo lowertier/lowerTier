@@ -1,5 +1,6 @@
 """Run the production Swift control plugin with host VPN and IPC fixtures."""
 
+from collections.abc import Mapping, Sequence
 import datetime
 import json
 from pathlib import Path
@@ -20,15 +21,15 @@ with (BUNDLE / "Info.plist").open("wb") as output:
     }, output)
 
 
-def record(value):
+def record(value: Mapping[str, object]) -> None:
     with (OUT / "audit.jsonl").open("a") as output:
         output.write(json.dumps(value) + "\n")
     print(json.dumps(value), flush=True)
 
 
-def run(command, timeout):
+def run(command: Sequence[str | Path], timeout: float) -> None:
     process = subprocess.Popen(command, cwd=ROOT)
-    details = {
+    details: dict[str, object] = {
         "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
         "command": [str(part) for part in command], "cwd": str(ROOT), "pid": process.pid,
         "timeout_seconds": timeout,

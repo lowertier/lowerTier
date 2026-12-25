@@ -717,11 +717,7 @@ impl ControlPlaneService {
                 exclude: local_pool.pool.config.exclude.clone(),
                 auto: local_pool.pool.config.auto,
                 default_route: local_pool.pool.config.default_route,
-                proxy_ndp: local_pool
-                    .pool
-                    .config
-                    .proxy_ndp
-                    .unwrap_or(family == "ipv6"),
+                proxy_ndp: local_pool.pool.config.proxy_ndp.unwrap_or(family == "ipv6"),
                 proxy_arp: local_pool.pool.config.proxy_arp,
                 local: true,
                 provider_peer_id: my_peer_id,
@@ -774,12 +770,20 @@ impl ControlPlaneService {
                 let total_slots = parsed
                     .map(|c| {
                         let shift = adv.prefix_len.saturating_sub(u32::from(c.network_length()));
-                        let raw = if shift >= 128 { u128::MAX } else { 1u128 << shift };
+                        let raw = if shift >= 128 {
+                            u128::MAX
+                        } else {
+                            1u128 << shift
+                        };
                         match c {
-                            cidr::IpCidr::V4(v4) if adv.prefix_len == 32 && v4.network_length() < 31 => {
+                            cidr::IpCidr::V4(v4)
+                                if adv.prefix_len == 32 && v4.network_length() < 31 =>
+                            {
                                 raw.saturating_sub(2)
                             }
-                            cidr::IpCidr::V6(v6) if adv.prefix_len == 128 && v6.network_length() < 127 => {
+                            cidr::IpCidr::V6(v6)
+                                if adv.prefix_len == 128 && v6.network_length() < 127 =>
+                            {
                                 raw.saturating_sub(1)
                             }
                             _ => raw,

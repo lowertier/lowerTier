@@ -690,7 +690,7 @@ pub struct PeerConfig {
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 pub struct ProxyNetworkConfig {
-    pub cidr: cidr::IpCidr,                // the IPv4 or IPv6 CIDR of the exported subnet
+    pub cidr: cidr::IpCidr, // the IPv4 or IPv6 CIDR of the exported subnet
     pub mapped_cidr: Option<cidr::IpCidr>, // allow remap the subnet CIDR to another same-family CIDR
     pub allow: Option<Vec<String>>,
 }
@@ -760,7 +760,10 @@ impl DelegatePoolConfig {
             .unwrap_or_else(|| Self::default_unit_prefix_len_for(resolved_cidr))
     }
 
-    pub fn parse_ip_or_cidr(text: &str, default_prefix_len: Option<u8>) -> anyhow::Result<cidr::IpCidr> {
+    pub fn parse_ip_or_cidr(
+        text: &str,
+        default_prefix_len: Option<u8>,
+    ) -> anyhow::Result<cidr::IpCidr> {
         let trimmed = text.trim();
         if let Ok(cidr) = trimmed.parse::<cidr::IpCidr>() {
             return Ok(cidr);
@@ -772,14 +775,16 @@ impl DelegatePoolConfig {
             std::net::IpAddr::V4(_) => 32,
             std::net::IpAddr::V6(_) => 128,
         });
-        cidr::IpCidr::new(ip, len)
-            .with_context(|| format!("invalid prefix length /{len} for {ip}"))
+        cidr::IpCidr::new(ip, len).with_context(|| format!("invalid prefix length /{len} for {ip}"))
     }
 
-    pub fn parse_assignment(entry: &str, default_prefix_len: u8) -> anyhow::Result<(String, cidr::IpCidr)> {
-        let (peer_ref, value) = entry
-            .rsplit_once('=')
-            .with_context(|| format!("delegation assignment \"{entry}\" must use <peer>=<ip_or_cidr>"))?;
+    pub fn parse_assignment(
+        entry: &str,
+        default_prefix_len: u8,
+    ) -> anyhow::Result<(String, cidr::IpCidr)> {
+        let (peer_ref, value) = entry.rsplit_once('=').with_context(|| {
+            format!("delegation assignment \"{entry}\" must use <peer>=<ip_or_cidr>")
+        })?;
         let peer_ref = peer_ref.trim();
         anyhow::ensure!(
             !peer_ref.is_empty(),
@@ -867,11 +872,10 @@ pub fn validate_delegate_pools(pools: &[DelegatePoolConfig]) -> anyhow::Result<(
             }
             continue;
         }
-        let cidr: cidr::IpCidr = pool
-            .cidr
-            .trim()
-            .parse()
-            .with_context(|| format!("delegate[{index}].cidr: invalid CIDR \"{}\"", pool.cidr))?;
+        let cidr: cidr::IpCidr =
+            pool.cidr.trim().parse().with_context(|| {
+                format!("delegate[{index}].cidr: invalid CIDR \"{}\"", pool.cidr)
+            })?;
         let max_bits = if cidr.is_ipv4() { 32 } else { 128 };
         let unit_len = pool.prefix_len.unwrap_or(max_bits);
         anyhow::ensure!(

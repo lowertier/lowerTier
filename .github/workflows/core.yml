@@ -53,14 +53,6 @@ jobs:
             artifact: linux-aarch64
             rustflags: -C force-unwind-tables=no
             install_musl: "true"
-          - target: x86_64-apple-darwin
-            os: macos-latest
-            artifact: macos-x86_64
-            rustflags: -C force-unwind-tables=no
-          - target: aarch64-apple-darwin
-            os: macos-latest
-            artifact: macos-aarch64
-            rustflags: -C force-unwind-tables=no
           - target: x86_64-pc-windows-msvc
             os: windows-latest
             artifact: windows-x86_64
@@ -124,4 +116,62 @@ jobs:
         with:
           name: lowertier-${{ matrix.artifact }}
           path: artifacts/*
+          if-no-files-found: error
+
+  build-macos:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    name: Build macos (aarch64 + x86_64)
+    runs-on: macos-latest
+    timeout-minutes: 60
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Prepare build environment
+        uses: ./.github/actions/prepare-build
+        with:
+          target: aarch64-apple-darwin
+          token: ${{ secrets.GITHUB_TOKEN }}
+          rustflags: -C force-unwind-tables=no
+
+      - name: Add x86_64 macOS target
+        run: rustup target add x86_64-apple-darwin
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: core-macos
+          cache-targets: false
+
+      - name: Build CLI binaries (macos-aarch64)
+        run: >-
+          cargo build --locked --release --target aarch64-apple-darwin
+          --package lowertier --package lowertier-tracker --features lowertier-tracker/server --bins
+
+      - name: Build CLI binaries (macos-x86_64)
+        run: >-
+          cargo build --locked --release --target x86_64-apple-darwin
+          --package lowertier --package lowertier-tracker --features lowertier-tracker/server --bins
+
+      - name: Collect binaries
+        run: |
+          mkdir -p artifacts-aarch64 artifacts-x86_64
+          cp target/aarch64-apple-darwin/release/lowertier artifacts-aarch64/
+          cp target/aarch64-apple-darwin/release/lowertier-tracker artifacts-aarch64/
+          cp target/x86_64-apple-darwin/release/lowertier artifacts-x86_64/
+          cp target/x86_64-apple-darwin/release/lowertier-tracker artifacts-x86_64/
+
+      - name: Upload macOS aarch64 binaries
+        uses: actions/upload-artifact@v5
+        with:
+          name: lowertier-macos-aarch64
+          path: artifacts-aarch64/*
+          if-no-files-found: error
+
+      - name: Upload macOS x86_64 binaries
+        uses: actions/upload-artifact@v5
+        with:
+          name: lowertier-macos-x86_64
+          path: artifacts-x86_64/*
           if-no-files-found: error
