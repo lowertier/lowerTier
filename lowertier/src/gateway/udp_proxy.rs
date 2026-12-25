@@ -7,17 +7,21 @@ use std::{
     time::Duration,
 };
 
-use bytes::{BufMut, BytesMut};
+use bytes::BytesMut;
 use cidr::Ipv4Inet;
 use crossbeam::atomic::AtomicCell;
 use dashmap::DashMap;
 use pnet::packet::{
     Packet,
     ip::IpNextHeaderProtocols,
-    ipv4::Ipv4Packet,
+    ipv4::{self, Ipv4Flags, Ipv4Packet, MutableIpv4Packet},
     udp::{self, MutableUdpPacket},
 };
 use quanta::Instant;
+#[cfg(unix)]
+use std::os::fd::AsRawFd;
+#[cfg(unix)]
+use tokio::io::Interest;
 use tokio::sync::mpsc::{Receiver, Sender, channel, error::TrySendError};
 use tokio::{
     net::UdpSocket,
@@ -25,7 +29,6 @@ use tokio::{
     task::{JoinHandle, JoinSet},
     time::timeout,
 };
-use tokio_util::task::AbortOnDropHandle;
 
 use tracing::Level;
 
@@ -40,11 +43,152 @@ use crate::{
     },
     gateway::ip_reassembler::{ComposeIpv4PacketArgs, compose_ipv4_packet},
     peers::{PeerPacketFilter, peer_manager::PeerManager},
-    tunnel::{
-        common::reserve_buf,
-        packet_def::{PacketType, ZCPacket},
-    },
+    tunnel::packet_def::{PacketType, TAIL_RESERVED_SIZE, ZCPacket, ZCPacketType},
 };
+
+const IPV4_HEADER_LEN: usize = 20;
+const UDP_HEADER_LEN: usize = 8;
+const IP_UDP_HEADER_LEN: usize = IPV4_HEADER_LEN + UDP_HEADER_LEN;
+const UDP_REPLY_PAYLOAD_MTU: usize = 1280;
+const UDP_POOL_PAYLOAD_CAPACITY: usize = 2048;
+const UDP_POOL_CAPACITY: usize = 16;
+const UDP_JUMBO_PAYLOAD_CAPACITY: usize = 64 * 1024;
+const MAX_UDP_RECV_BATCH: usize = 16;
+
+#[cfg(all(
+    any(feature = "tun", test),
+    any(target_os = "linux", target_os = "macos", target_os = "ios", test)
+))]
+struct UdpReplyBufferPool(crate::tunnel::packet_def::ReusableBufferPool);
+
+#[cfg(all(
+    any(feature = "tun", test),
+    any(target_os = "linux", target_os = "macos", target_os = "ios", test)
+))]
+impl UdpReplyBufferPool {
+    fn new(buffer_len: usize, buffer_count: usize) -> Self {
+        Self(crate::tunnel::packet_def::ReusableBufferPool::new(
+            buffer_len,
+            buffer_count,
+        ))
+    }
+
+    fn take_or_allocate(&self) -> BytesMut {
+        self.0.take_or_allocate()
+    }
+
+    fn into_zc_packet(&self, buf: BytesMut) -> ZCPacket {
+        ZCPacket::new_from_reusable_buf(buf, ZCPacketType::NIC, self.0.clone())
+    }
+}
+
+#[cfg(not(all(
+    any(feature = "tun", test),
+    any(target_os = "linux", target_os = "macos", target_os = "ios", test)
+)))]
+struct UdpReplyBufferPool {
+    buffer_len: usize,
+}
+
+#[cfg(not(all(
+    any(feature = "tun", test),
+    any(target_os = "linux", target_os = "macos", target_os = "ios", test)
+)))]
+impl UdpReplyBufferPool {
+    fn new(buffer_len: usize, _buffer_count: usize) -> Self {
+        Self { buffer_len }
+    }
+
+    fn take_or_allocate(&self) -> BytesMut {
+        let mut buf = BytesMut::with_capacity(self.buffer_len);
+        buf.resize(self.buffer_len, 0);
+        buf
+    }
+
+    fn into_zc_packet(&self, buf: BytesMut) -> ZCPacket {
+        ZCPacket::new_from_buf(buf, ZCPacketType::NIC)
+    }
+}
+
+#[cfg(unix)]
+fn sockaddr_storage_to_v4(
+    storage: &nix::libc::sockaddr_storage,
+    len: nix::libc::socklen_t,
+) -> Option<SocketAddrV4> {
+    if (len as usize) < std::mem::size_of::<nix::libc::sockaddr_in>()
+        || storage.ss_family != nix::libc::AF_INET as nix::libc::sa_family_t
+    {
+        return None;
+    }
+    // SAFETY: `ss_family == AF_INET` and `len >= size_of::<sockaddr_in>()`.
+    let addr_in: nix::libc::sockaddr_in =
+        unsafe { std::ptr::read_unaligned((storage as *const nix::libc::sockaddr_storage).cast()) };
+    let ip = Ipv4Addr::from(addr_in.sin_addr.s_addr.to_ne_bytes());
+    let port = u16::from_be(addr_in.sin_port);
+    Some(SocketAddrV4::new(ip, port))
+}
+
+#[cfg(unix)]
+fn try_recv_udp_reply(
+    socket: &UdpSocket,
+    pool_buf: &mut [u8],
+    payload_start: usize,
+    jumbo_scratch: &mut [u8],
+) -> std::io::Result<(usize, Option<SocketAddrV4>)> {
+    let fd = socket.as_raw_fd();
+    let head_slice = &mut pool_buf[payload_start..payload_start + UDP_POOL_PAYLOAD_CAPACITY];
+    let tail_slice = &mut jumbo_scratch[IP_UDP_HEADER_LEN + UDP_POOL_PAYLOAD_CAPACITY..];
+    socket.try_io(Interest::READABLE, || {
+        let mut addr: nix::libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+        let mut iovs = [
+            nix::libc::iovec {
+                iov_base: head_slice.as_mut_ptr().cast(),
+                iov_len: head_slice.len(),
+            },
+            nix::libc::iovec {
+                iov_base: tail_slice.as_mut_ptr().cast(),
+                iov_len: tail_slice.len(),
+            },
+        ];
+        let mut msg: nix::libc::msghdr = unsafe { std::mem::zeroed() };
+        msg.msg_name = (&mut addr as *mut nix::libc::sockaddr_storage).cast();
+        msg.msg_namelen =
+            std::mem::size_of::<nix::libc::sockaddr_storage>() as nix::libc::socklen_t;
+        msg.msg_iov = iovs.as_mut_ptr();
+        msg.msg_iovlen = iovs.len() as _;
+
+        loop {
+            let n = unsafe { nix::libc::recvmsg(fd, &mut msg, 0) };
+            if n >= 0 {
+                return Ok((n as usize, sockaddr_storage_to_v4(&addr, msg.msg_namelen)));
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+    })
+}
+
+#[cfg(not(unix))]
+fn try_recv_udp_reply(
+    socket: &UdpSocket,
+    pool_buf: &mut [u8],
+    payload_start: usize,
+    jumbo_scratch: &mut [u8],
+) -> std::io::Result<(usize, Option<SocketAddrV4>)> {
+    let (len, src_socket) = socket.try_recv_from(&mut jumbo_scratch[IP_UDP_HEADER_LEN..])?;
+    let src_v4 = match src_socket {
+        SocketAddr::V4(v4) => Some(v4),
+        SocketAddr::V6(_) => None,
+    };
+    if len <= UDP_POOL_PAYLOAD_CAPACITY {
+        pool_buf[payload_start..payload_start + len]
+            .copy_from_slice(&jumbo_scratch[IP_UDP_HEADER_LEN..IP_UDP_HEADER_LEN + len]);
+    }
+    Ok((len, src_v4))
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct UdpNatKey {
@@ -192,6 +336,85 @@ impl UdpNatEntry {
         Ok(())
     }
 
+    async fn send_single_ipv4_udp_packet(
+        self: &Arc<Self>,
+        packet_sender: &Sender<ZCPacket>,
+        pool: &UdpReplyBufferPool,
+        mut buf: BytesMut,
+        payload_offset: usize,
+        src_v4: &SocketAddrV4,
+        payload_len: usize,
+        ip_id: u16,
+        stats: &StatsManager,
+    ) -> Result<(), Error> {
+        let SocketAddr::V4(nat_src_v4) = self.src_socket else {
+            return Err(Error::Unknown);
+        };
+
+        let permit = match packet_sender.try_reserve() {
+            Ok(permit) => Ok(permit),
+            Err(TrySendError::Full(())) => {
+                stats
+                    .get_counter(MetricName::UdpProxyReplyQueueWaits, LabelSet::default())
+                    .inc();
+                packet_sender.reserve().await
+            }
+            Err(TrySendError::Closed(())) => {
+                stats
+                    .get_counter(MetricName::UdpProxyReplyDrops, LabelSet::default())
+                    .inc();
+                return Err(Error::Unknown);
+            }
+        };
+        let permit = permit.map_err(|_| {
+            stats
+                .get_counter(MetricName::UdpProxyReplyDrops, LabelSet::default())
+                .inc();
+            Error::Unknown
+        })?;
+
+        let ip_len = IP_UDP_HEADER_LEN + payload_len;
+        let udp_len = UDP_HEADER_LEN + payload_len;
+        let ip_slice = &mut buf[payload_offset..payload_offset + ip_len];
+        {
+            let mut udp_packet = MutableUdpPacket::new(&mut ip_slice[IPV4_HEADER_LEN..]).unwrap();
+            udp_packet.set_source(src_v4.port());
+            udp_packet.set_destination(nat_src_v4.port());
+            udp_packet.set_length(udp_len as u16);
+            udp_packet.set_checksum(0);
+            udp_packet.set_checksum(udp::ipv4_checksum(
+                &udp_packet.to_immutable(),
+                src_v4.ip(),
+                nat_src_v4.ip(),
+            ));
+        }
+        {
+            let mut ipv4_packet = MutableIpv4Packet::new(ip_slice).unwrap();
+            ipv4_packet.set_version(4);
+            ipv4_packet.set_header_length(5);
+            ipv4_packet.set_dscp(0);
+            ipv4_packet.set_ecn(0);
+            ipv4_packet.set_total_length(ip_len as u16);
+            ipv4_packet.set_identification(ip_id);
+            ipv4_packet.set_flags(Ipv4Flags::DontFragment);
+            ipv4_packet.set_fragment_offset(0);
+            ipv4_packet.set_ttl(32);
+            ipv4_packet.set_next_level_protocol(IpNextHeaderProtocols::Udp);
+            ipv4_packet.set_source(*src_v4.ip());
+            ipv4_packet.set_destination(*nat_src_v4.ip());
+            ipv4_packet.set_checksum(0);
+            ipv4_packet.set_checksum(ipv4::checksum(&ipv4_packet.to_immutable()));
+        }
+
+        buf.truncate(payload_offset + ip_len);
+        let mut packet = pool.into_zc_packet(buf);
+        packet.fill_peer_manager_hdr(self.my_peer_id, self.src_peer_id, PacketType::Data as u8);
+        packet.mut_peer_manager_header().unwrap().set_no_proxy(true);
+
+        permit.send(packet);
+        Ok(())
+    }
+
     async fn forward_task(
         self: Arc<Self>,
         packet_sender: Sender<ZCPacket>,
@@ -200,66 +423,57 @@ impl UdpNatEntry {
         mapped_ipv4: Ipv4Addr,
         stats: Arc<StatsManager>,
     ) {
-        let (s, mut r) = channel(128);
+        let payload_offset = ZCPacketType::NIC.get_packet_offsets().payload_offset;
+        let payload_start = payload_offset + IP_UDP_HEADER_LEN;
+        let pool_buffer_len = payload_start + UDP_POOL_PAYLOAD_CAPACITY + TAIL_RESERVED_SIZE;
+        let pool = UdpReplyBufferPool::new(pool_buffer_len, UDP_POOL_CAPACITY);
+        let mut spare_buf: Option<BytesMut> = None;
+        let mut jumbo_scratch = vec![0u8; IP_UDP_HEADER_LEN + UDP_JUMBO_PAYLOAD_CAPACITY];
+        let has_mapped_dst = real_ipv4 != mapped_ipv4;
+        let socket = self.socket.as_ref().unwrap();
+        let mut ip_id: u16 = 1;
 
-        let self_clone = self.clone();
-        let recv_task = AbortOnDropHandle::new(tokio::spawn(async move {
-            let mut cur_buf = BytesMut::new();
-            loop {
-                if self_clone
-                    .stopped
-                    .load(std::sync::atomic::Ordering::Relaxed)
-                {
+        'outer: loop {
+            if self.stopped.load(Ordering::Relaxed) {
+                break;
+            }
+
+            match timeout(Duration::from_secs(120), socket.readable()).await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    tracing::error!(?err, "udp nat recv failed");
                     break;
                 }
-
-                reserve_buf(&mut cur_buf, 64 * 1024 + 28, 128 * 1024 + 28);
-                assert_eq!(cur_buf.len(), 0);
-                unsafe {
-                    cur_buf.advance_mut(28);
-                }
-
-                let (len, src_socket) = match timeout(
-                    Duration::from_secs(120),
-                    self_clone
-                        .socket
-                        .as_ref()
-                        .unwrap()
-                        .recv_buf_from(&mut cur_buf),
-                )
-                .await
-                {
-                    Ok(Ok(x)) => x,
-                    Ok(Err(err)) => {
-                        tracing::error!(?err, "udp nat recv failed");
-                        break;
-                    }
-                    Err(err) => {
-                        tracing::debug!(?err, "udp nat entry idle timeout");
-                        break;
-                    }
-                };
-
-                tracing::trace!(?len, ?src_socket, "udp nat packet response received");
-
-                let ret_buf = cur_buf.split();
-                if s.send((ret_buf, len, src_socket)).await.is_err() {
+                Err(err) => {
+                    tracing::debug!(?err, "udp nat entry idle timeout");
                     break;
                 }
             }
-        }));
 
-        let self_clone = self.clone();
-        let send_task = AbortOnDropHandle::new(tokio::spawn(async move {
-            let mut ip_id = 1;
-            while let Some((mut packet, len, src_socket)) = r.recv().await {
-                let SocketAddr::V4(mut src_v4) = src_socket else {
+            for _ in 0..MAX_UDP_RECV_BATCH {
+                if self.stopped.load(Ordering::Relaxed) {
+                    break 'outer;
+                }
+
+                let recv_buf = spare_buf.get_or_insert_with(|| pool.take_or_allocate());
+                let (len, src_v4) =
+                    match try_recv_udp_reply(socket, recv_buf, payload_start, &mut jumbo_scratch) {
+                        Ok(result) => result,
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(err) => {
+                            tracing::error!(?err, "udp nat recv failed");
+                            break 'outer;
+                        }
+                    };
+
+                tracing::trace!(?len, ?src_v4, "udp nat packet response received");
+
+                let Some(mut src_v4) = src_v4 else {
                     continue;
                 };
 
-                self_clone.mark_active();
+                self.mark_active();
 
-                let has_mapped_dst = real_ipv4 != mapped_ipv4;
                 let mut reply_src_ip = *src_v4.ip();
 
                 // Preserve the existing priority for proxy rules that expose a
@@ -277,25 +491,54 @@ impl UdpNatEntry {
                 }
                 src_v4.set_ip(reply_src_ip);
 
-                let Ok(_) = Self::compose_ipv4_packet(
-                    &self_clone,
-                    &packet_sender,
-                    &mut packet,
-                    &src_v4,
-                    len,
-                    1280,
-                    ip_id,
-                    &stats,
-                )
-                .await
-                else {
-                    break;
+                let send_res = if len + UDP_HEADER_LEN <= UDP_REPLY_PAYLOAD_MTU {
+                    let owned_buf = spare_buf.take().expect("receive buffer was populated");
+                    self.send_single_ipv4_udp_packet(
+                        &packet_sender,
+                        &pool,
+                        owned_buf,
+                        payload_offset,
+                        &src_v4,
+                        len,
+                        ip_id,
+                        &stats,
+                    )
+                    .await
+                } else if len <= UDP_POOL_PAYLOAD_CAPACITY {
+                    let slice = &mut recv_buf[payload_offset..payload_start + len];
+                    self.compose_ipv4_packet(
+                        &packet_sender,
+                        slice,
+                        &src_v4,
+                        len,
+                        UDP_REPLY_PAYLOAD_MTU,
+                        ip_id,
+                        &stats,
+                    )
+                    .await
+                } else {
+                    jumbo_scratch[IP_UDP_HEADER_LEN..IP_UDP_HEADER_LEN + UDP_POOL_PAYLOAD_CAPACITY]
+                        .copy_from_slice(
+                            &recv_buf[payload_start..payload_start + UDP_POOL_PAYLOAD_CAPACITY],
+                        );
+                    self.compose_ipv4_packet(
+                        &packet_sender,
+                        &mut jumbo_scratch[..IP_UDP_HEADER_LEN + len],
+                        &src_v4,
+                        len,
+                        UDP_REPLY_PAYLOAD_MTU,
+                        ip_id,
+                        &stats,
+                    )
+                    .await
                 };
+
+                if send_res.is_err() {
+                    break 'outer;
+                }
                 ip_id = ip_id.wrapping_add(1);
             }
-        }));
-
-        let _ = tokio::join!(recv_task, send_task);
+        }
 
         self.stop();
     }
@@ -815,5 +1058,209 @@ mod tests {
                 .get(),
             1
         );
+    }
+
+    #[tokio::test]
+    async fn single_task_zero_copy_reply_handles_normal_burst_and_jumbo_fragmentation() {
+        use crate::{
+            common::{config::TomlConfigLoader, global_ctx::GlobalCtx},
+            peers::peer_manager::RouteAlgoType,
+        };
+
+        timeout(Duration::from_secs(5), async {
+            let config = TomlConfigLoader::new_from_str("[tun]\nmode = \"userspace\"\n").unwrap();
+            let context = Arc::new(GlobalCtx::new(config));
+            context.set_ipv4(Some("10.201.70.2/24".parse().unwrap()));
+            let manager = Arc::new(PeerManager::new(RouteAlgoType::None, context.clone()));
+            let proxy = UdpProxy::new(context, manager.clone()).unwrap();
+            proxy.runtime_started.store(true, Ordering::Release);
+            let mut replies = proxy.receiver.lock().await.take().unwrap();
+
+            let echo = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let echo_port = echo.local_addr().unwrap().port();
+
+            // Prime the NAT entry with an initial request.
+            let mut init_bytes = [0u8; 32];
+            {
+                let mut ip = MutableIpv4Packet::new(&mut init_bytes).unwrap();
+                ip.set_version(4);
+                ip.set_header_length(5);
+                ip.set_total_length(32);
+                ip.set_next_level_protocol(IpNextHeaderProtocols::Udp);
+                ip.set_source("10.201.70.1".parse().unwrap());
+                ip.set_destination("10.201.70.2".parse().unwrap());
+            }
+            {
+                let mut udp = MutableUdpPacket::new(&mut init_bytes[20..]).unwrap();
+                udp.set_source(41000);
+                udp.set_destination(echo_port);
+                udp.set_length(12);
+                udp.set_payload(b"init");
+            }
+            let mut req = ZCPacket::new_with_payload(&init_bytes);
+            req.fill_peer_manager_hdr(21, 9, PacketType::Data as u8);
+            assert_eq!(proxy.try_handle_packet(&req).await, Some(()));
+            let mut recv_buf = [0u8; 16];
+            let (n, nat_source) = echo.recv_from(&mut recv_buf).await.unwrap();
+            assert_eq!(&recv_buf[..n], b"init");
+
+            // 1) Normal zero-copy burst (> MAX_UDP_RECV_BATCH) including 0-byte and MTU-edge payloads.
+            let burst_sizes: Vec<usize> = (0..20)
+                .map(|i| match i {
+                    0 => 0,
+                    1 => 1,
+                    19 => UDP_REPLY_PAYLOAD_MTU - UDP_HEADER_LEN, // 1272 bytes exact non-fragmented max
+                    _ => 64 + i * 31,
+                })
+                .collect();
+            let burst_payloads: Vec<Vec<u8>> = burst_sizes
+                .iter()
+                .enumerate()
+                .map(|(idx, &len)| {
+                    (0..len)
+                        .map(|b| ((idx * 37 + b * 13) & 0xff) as u8)
+                        .collect()
+                })
+                .collect();
+            for payload in &burst_payloads {
+                echo.send_to(payload, nat_source).await.unwrap();
+            }
+            for expected in &burst_payloads {
+                let reply = replies.recv().await.unwrap();
+                let hdr = reply.peer_manager_header().unwrap();
+                assert_eq!(hdr.from_peer_id.get(), 9);
+                assert_eq!(hdr.to_peer_id.get(), 21);
+                assert!(hdr.is_no_proxy());
+                let ip = Ipv4Packet::new(reply.payload()).unwrap();
+                assert_eq!(ip.get_version(), 4);
+                assert_eq!(ip.get_flags(), Ipv4Flags::DontFragment);
+                assert_eq!(ip.get_source(), Ipv4Addr::new(10, 201, 70, 2));
+                assert_eq!(ip.get_destination(), Ipv4Addr::new(10, 201, 70, 1));
+                assert_eq!(ip.get_checksum(), ipv4::checksum(&ip));
+                let udp_pkt = udp::UdpPacket::new(ip.payload()).unwrap();
+                assert_eq!(udp_pkt.get_source(), echo_port);
+                assert_eq!(udp_pkt.get_destination(), 41000);
+                assert_eq!(udp_pkt.payload(), expected.as_slice());
+                assert_eq!(
+                    udp_pkt.get_checksum(),
+                    udp::ipv4_checksum(&udp_pkt, &ip.get_source(), &ip.get_destination())
+                );
+            }
+
+            // 2) Jumbo fragmented UDP reply (> 2048 bytes) exercising the 64 KiB scratch path.
+            let jumbo_payload: Vec<u8> = (0..4096).map(|i| ((i * 29 + 7) & 0xff) as u8).collect();
+            echo.send_to(&jumbo_payload, nat_source).await.unwrap();
+            let expected_frags =
+                (jumbo_payload.len() + UDP_HEADER_LEN).div_ceil(UDP_REPLY_PAYLOAD_MTU);
+            assert_eq!(expected_frags, 4);
+            let reassembler = IpReassembler::new(Duration::from_secs(1));
+            let mut assembled = None;
+            for _ in 0..expected_frags {
+                let reply = replies.recv().await.unwrap();
+                assert!(reply.peer_manager_header().unwrap().is_no_proxy());
+                let ip = Ipv4Packet::new(reply.payload()).unwrap();
+                assert_eq!(ip.get_source(), Ipv4Addr::new(10, 201, 70, 2));
+                assert_eq!(ip.get_destination(), Ipv4Addr::new(10, 201, 70, 1));
+                assert_eq!(ip.get_checksum(), ipv4::checksum(&ip));
+                assembled =
+                    reassembler.add_fragment((9, 21), ip.get_source(), ip.get_destination(), &ip);
+            }
+            let assembled = assembled.expect("jumbo UDP reply must reassemble completely");
+            let udp_pkt = udp::UdpPacket::new(&assembled).unwrap();
+            assert_eq!(udp_pkt.payload(), jumbo_payload.as_slice());
+            assert_eq!(
+                udp_pkt.get_checksum(),
+                udp::ipv4_checksum(
+                    &udp_pkt,
+                    &Ipv4Addr::new(10, 201, 70, 2),
+                    &Ipv4Addr::new(10, 201, 70, 1)
+                )
+            );
+
+            // 3) Single-packet zero-copy path honors bounded queue wait and drop counters.
+            let stats = Arc::new(StatsManager::new());
+            let (bounded_tx, mut bounded_rx) = channel(1);
+            bounded_tx
+                .send(ZCPacket::new_with_payload(b"full"))
+                .await
+                .unwrap();
+            let entry = Arc::new(
+                UdpNatEntry::new(21, 9, "10.201.70.1:41000".parse().unwrap(), true).unwrap(),
+            );
+            let payload_offset = ZCPacketType::NIC.get_packet_offsets().payload_offset;
+            let pool = UdpReplyBufferPool::new(
+                payload_offset + IP_UDP_HEADER_LEN + UDP_POOL_PAYLOAD_CAPACITY + TAIL_RESERVED_SIZE,
+                4,
+            );
+            let mut zc_buf = pool.take_or_allocate();
+            zc_buf[payload_offset + IP_UDP_HEADER_LEN..payload_offset + IP_UDP_HEADER_LEN + 5]
+                .copy_from_slice(b"hello");
+            let wait_tx = bounded_tx.clone();
+            let wait_stats = stats.clone();
+            let wait_entry = entry.clone();
+            let wait_task = tokio::spawn(async move {
+                wait_entry
+                    .send_single_ipv4_udp_packet(
+                        &wait_tx,
+                        &pool,
+                        zc_buf,
+                        payload_offset,
+                        &"10.201.70.2:5353".parse().unwrap(),
+                        5,
+                        42,
+                        &wait_stats,
+                    )
+                    .await
+            });
+            let waits = stats.get_counter(MetricName::UdpProxyReplyQueueWaits, LabelSet::default());
+            while waits.get() == 0 {
+                tokio::task::yield_now().await;
+            }
+            assert_eq!(bounded_rx.recv().await.unwrap().payload(), b"full");
+            wait_task.await.unwrap().unwrap();
+            let delivered = bounded_rx.recv().await.unwrap();
+            let ip = Ipv4Packet::new(delivered.payload()).unwrap();
+            assert_eq!(
+                udp::UdpPacket::new(ip.payload()).unwrap().payload(),
+                b"hello"
+            );
+
+            drop(bounded_rx);
+            let pool = UdpReplyBufferPool::new(
+                payload_offset + IP_UDP_HEADER_LEN + UDP_POOL_PAYLOAD_CAPACITY + TAIL_RESERVED_SIZE,
+                2,
+            );
+            let drop_buf = pool.take_or_allocate();
+            assert!(
+                entry
+                    .send_single_ipv4_udp_packet(
+                        &bounded_tx,
+                        &pool,
+                        drop_buf,
+                        payload_offset,
+                        &"10.201.70.2:5353".parse().unwrap(),
+                        0,
+                        43,
+                        &stats,
+                    )
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                stats
+                    .get_counter(MetricName::UdpProxyReplyDrops, LabelSet::default())
+                    .get(),
+                1
+            );
+
+            for entry in proxy.nat_table.iter() {
+                entry.stop();
+                if let Some(task) = entry.forward_task.lock().await.take() {
+                    task.abort();
+                }
+            }
+        })
+        .await
+        .expect("single-task zero-copy UDP reply test timed out");
     }
 }

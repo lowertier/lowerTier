@@ -30,6 +30,9 @@ pub(crate) struct BandwidthEstimation {
 
 impl BandwidthEstimation {
     pub(crate) fn on_sent(&mut self, now: Instant, bytes: u64, app_limited: bool) {
+        if bytes == 0 {
+            return;
+        }
         if self.in_flight == 0 {
             self.first_sent_time = Some(now);
             self.delivered_time = Some(now);

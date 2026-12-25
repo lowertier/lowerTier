@@ -264,7 +264,9 @@ impl Endpoint {
             // Ignoring errors from dropped connections
             let _ = sender.send(ConnectionEvent::Rebind(inner.socket.clone()));
         }
-        if let Some(driver) = inner.driver.take() {
+        let driver = inner.driver.take();
+        drop(inner);
+        if let Some(driver) = driver {
             // Ensure the driver can register for wake-ups from the new socket
             driver.wake();
         }
@@ -385,16 +387,21 @@ impl Future for EndpointDriver {
         keep_going |= endpoint.drive_recv(cx, now)?;
         keep_going |= endpoint.handle_events(cx, &self.0.shared);
 
-        if !endpoint.recv_state.incoming.is_empty() {
-            self.0.shared.incoming.notify_waiters();
-        }
+        let notify_incoming = !endpoint.recv_state.incoming.is_empty();
 
         if self.0.shared.ref_count.load(Ordering::Relaxed) == 0
             && endpoint.recv_state.connections.is_empty()
         {
+            drop(endpoint);
+            if notify_incoming {
+                self.0.shared.incoming.notify_waiters();
+            }
             Poll::Ready(Ok(()))
         } else {
             drop(endpoint);
+            if notify_incoming {
+                self.0.shared.incoming.notify_waiters();
+            }
             // If there is more work to do schedule the endpoint task again.
             // `wake_by_ref()` is called outside the lock to minimize
             // lock contention on a multithreaded runtime.
@@ -722,10 +729,13 @@ impl Drop for EndpointRef {
             return;
         }
 
-        let endpoint = &mut *self.0.state.lock().unwrap();
-        // If the driver is about to be on its own, ensure it can shut down if the last
-        // connection is gone.
-        if let Some(task) = endpoint.driver.take() {
+        let task = {
+            let endpoint = &mut *self.0.state.lock().unwrap();
+            // If the driver is about to be on its own, ensure it can shut down if the last
+            // connection is gone.
+            endpoint.driver.take()
+        };
+        if let Some(task) = task {
             task.wake();
         }
     }
@@ -748,6 +758,10 @@ struct ReceiveBuffer {
     low_usage_since: Option<Instant>,
 }
 
+/// Initial GRO slot count before dynamic growth; avoids immediate yield/grow churn
+/// on multi-message bursts while keeping idle footprint small.
+const INITIAL_GRO_SLOTS: usize = 4;
+
 impl ReceiveBuffer {
     fn new(max_payload: usize, max_segments: usize) -> Self {
         let stride = max_payload
@@ -755,8 +769,12 @@ impl ReceiveBuffer {
             .expect("UDP receive stride fits address space");
         assert!(stride > 0);
         // Ordinary datagrams already use a small batch. GRO multiplies each
-        // slot, so begin with one complete GRO message and grow under pressure.
-        let initial_slots = if max_segments > 1 { 1 } else { BATCH_SIZE };
+        // slot, so begin with a modest GRO batch and grow under pressure.
+        let initial_slots = if max_segments > 1 {
+            INITIAL_GRO_SLOTS.min(BATCH_SIZE)
+        } else {
+            BATCH_SIZE
+        };
         Self {
             storage: vec![0; stride * initial_slots],
             stride,
@@ -864,13 +882,16 @@ impl RecvState {
                         .sum();
                     *receive_work = receive_work.saturating_add(logical_datagrams);
                     let connection_events = &mut self.connection_events;
+                    let batch_hint = logical_datagrams.clamp(2, 64);
+                    let mut response_buffer = Vec::new();
                     for (meta, buf) in metas.iter().zip(iovs.iter()).take(msgs) {
-                        // Give each logical packet one independent allocation. A
-                        // shared GRO allocation forces another complete copy when
-                        // the application requests mutable packet storage.
+                        // Give each logical packet one independent allocation. Both
+                        // `proto::Endpoint::handle` (which converts `BytesMut` via
+                        // `Vec::from`, copying any shared slice) and downstream
+                        // `Bytes::try_into_mut` require uniquely owned packet storage.
                         for segment in buf[..meta.len].chunks(meta.stride) {
                             let buf = segment.to_vec();
-                            let mut response_buffer = Vec::new();
+                            response_buffer.clear();
                             match endpoint.handle_owned(
                                 now,
                                 meta.addr,
@@ -883,6 +904,7 @@ impl RecvState {
                                     if self.connections.close.is_none() {
                                         self.incoming.push_back(incoming);
                                     } else {
+                                        response_buffer.clear();
                                         let transmit =
                                             endpoint.refuse(incoming, &mut response_buffer);
                                         respond(transmit, &response_buffer, socket);
@@ -895,7 +917,7 @@ impl RecvState {
                                             entry.insert(crate::ConnectionEvents::One(event));
                                         }
                                         std::collections::hash_map::Entry::Occupied(mut entry) => {
-                                            entry.get_mut().push(event);
+                                            entry.get_mut().push_with_hint(event, batch_hint);
                                         }
                                     }
                                 }
@@ -1006,21 +1028,24 @@ mod tests {
     #[test]
     fn gro_scratch_starts_small_and_grows_to_the_existing_batch_ceiling() {
         let mut buffer = ReceiveBuffer::new(1500, 64);
-        assert_eq!(buffer.storage.len(), 1500 * 64);
+        let initial_slots = super::INITIAL_GRO_SLOTS.min(BATCH_SIZE);
+        let initial_len = 1500 * 64 * initial_slots;
+        assert_eq!(buffer.slots(), initial_slots);
+        assert_eq!(buffer.storage.len(), initial_len);
         buffer.storage.fill(0xa5);
         for _ in 0..16 {
             let previous = buffer.storage.len();
             buffer.grow();
             assert!(buffer.slots() <= BATCH_SIZE);
-            assert_eq!(&buffer.storage[..1500 * 64], &[0xa5; 1500 * 64]);
+            assert_eq!(&buffer.storage[..initial_len], vec![0xa5; initial_len]);
             assert!(buffer.storage[previous..].iter().all(|byte| *byte == 0));
         }
         assert_eq!(buffer.storage.len(), 1500 * 64 * BATCH_SIZE);
         buffer.reset();
-        assert_eq!(buffer.storage.len(), 1500 * 64);
-        assert!(buffer.storage.capacity() < 1500 * 64 * BATCH_SIZE || BATCH_SIZE == 1);
+        assert_eq!(buffer.storage.len(), initial_len);
+        assert!(buffer.storage.capacity() < 1500 * 64 * BATCH_SIZE || BATCH_SIZE <= initial_slots);
         buffer.grow();
-        assert!(buffer.storage[1500 * 64..].iter().all(|byte| *byte == 0));
+        assert!(buffer.storage[initial_len..].iter().all(|byte| *byte == 0));
     }
 
     #[test]
@@ -1041,7 +1066,7 @@ mod tests {
             buffer.grow();
         }
         let slots = buffer.slots();
-        if slots < 4 {
+        if slots <= buffer.initial_slots {
             return;
         }
         let now = crate::Instant::now();
@@ -1053,11 +1078,13 @@ mod tests {
         buffer.observe_usage(1, now + quiet * 2);
         assert_eq!(buffer.slots(), slots);
         buffer.observe_usage(1, now + quiet * 3);
-        assert_eq!(buffer.slots(), slots / 2);
+        assert_eq!(buffer.slots(), (slots / 2).max(buffer.initial_slots));
         buffer.grow();
         assert_eq!(buffer.slots(), slots);
-        assert!(buffer.storage[1500 * 64 * slots / 2..]
-            .iter()
-            .all(|b| *b == 0));
+        assert!(
+            buffer.storage[1500 * 64 * (slots / 2).max(buffer.initial_slots)..]
+                .iter()
+                .all(|b| *b == 0)
+        );
     }
 }

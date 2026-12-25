@@ -1,3 +1,4 @@
+use crate::platform::linux::checksum::{checksum, pseudo_header_checksum_no_fold};
 use crate::platform::linux::offload::{
     GsoSplitResult, VIRTIO_NET_HDR_F_NEEDS_CSUM, VIRTIO_NET_HDR_GSO_NONE, VIRTIO_NET_HDR_GSO_TCPV4,
     VIRTIO_NET_HDR_GSO_TCPV6, VIRTIO_NET_HDR_GSO_UDP_L4, VIRTIO_NET_HDR_LEN, VirtioNetHdr,
@@ -21,7 +22,10 @@ use libc::{
     IFNAMSIZ, O_RDWR, c_char, c_short, ifreq, in6_ifreq,
 };
 use std::net::Ipv6Addr;
-use std::sync::{Arc, RwLock};
+use std::sync::{
+    Arc, RwLock,
+    atomic::{AtomicBool, Ordering},
+};
 use std::{
     ffi::CString,
     io, mem,
@@ -65,8 +69,84 @@ pub struct DeviceImpl {
     pub(crate) tun: Tun,
     pub(crate) vnet_hdr: bool,
     pub(crate) udp_gso: bool,
+    pub(crate) gro_enabled: AtomicBool,
     pub(crate) op_lock: Arc<RwLock<()>>,
     pub(crate) layer: Layer,
+}
+
+impl GROTable {
+    /// Returns the buffer indices selected for transmission by the last GRO pass.
+    pub fn write_indices(&self) -> &[usize] {
+        &self.to_write
+    }
+}
+
+const TCP_GRO_PROBE_FINGERPRINT: &[u8] = b"lowertier-probe-tun-gro";
+
+fn is_ignorable_ethtool_error(err: &io::Error) -> bool {
+    matches!(err.raw_os_error(), Some(libc::EPERM | libc::EOPNOTSUPP))
+}
+
+fn build_tcp_gro_probe_packets(layer: Layer) -> [Vec<u8>; 2] {
+    const ETH_HDR_LEN: usize = 14;
+    const IPV4_HDR_LEN: usize = 20;
+    const TCP_HDR_LEN: usize = 20;
+    const TCP_FLAG_ACK: u8 = 0x10;
+    const PROBE_IP: [u8; 4] = [127, 0, 0, 1];
+
+    let l2_len = match layer {
+        Layer::L2 => ETH_HDR_LEN,
+        Layer::L3 => 0,
+    };
+    let segment_len = TCP_GRO_PROBE_FINGERPRINT.len();
+    let tcp_len = TCP_HDR_LEN + segment_len;
+    let ip_total_len = IPV4_HDR_LEN + tcp_len;
+    let frame_len = VIRTIO_NET_HDR_LEN + l2_len + ip_total_len;
+
+    std::array::from_fn(|index| {
+        let mut buf = Vec::with_capacity(frame_len + segment_len);
+        buf.resize(frame_len, 0);
+
+        if layer == Layer::L2 {
+            let eth = &mut buf[VIRTIO_NET_HDR_LEN..VIRTIO_NET_HDR_LEN + ETH_HDR_LEN];
+            eth[0..6].copy_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x01]);
+            eth[6..12].copy_from_slice(&[0x02, 0x00, 0x00, 0x00, 0x00, 0x02]);
+            eth[12..14].copy_from_slice(&0x0800_u16.to_be_bytes());
+        }
+
+        let ip_start = VIRTIO_NET_HDR_LEN + l2_len;
+        let ip = &mut buf[ip_start..ip_start + IPV4_HDR_LEN];
+        ip[0] = 0x45;
+        ip[2..4].copy_from_slice(&(ip_total_len as u16).to_be_bytes());
+        // Keep TTL at 0 so the synthetic probe cannot be forwarded further.
+        ip[8] = 0;
+        ip[9] = libc::IPPROTO_TCP as u8;
+        ip[12..16].copy_from_slice(&PROBE_IP);
+        ip[16..20].copy_from_slice(&PROBE_IP);
+        let ip_csum = !checksum(ip, 0);
+        ip[10..12].copy_from_slice(&ip_csum.to_be_bytes());
+
+        let tcp_start = ip_start + IPV4_HDR_LEN;
+        let tcp = &mut buf[tcp_start..tcp_start + tcp_len];
+        let seq = 1_u32 + (index as u32) * (segment_len as u32);
+        tcp[4..8].copy_from_slice(&seq.to_be_bytes());
+        tcp[8..12].copy_from_slice(&1_u32.to_be_bytes());
+        tcp[12] = 5 << 4;
+        tcp[13] = TCP_FLAG_ACK;
+        tcp[14..16].copy_from_slice(&3000_u16.to_be_bytes());
+        tcp[TCP_HDR_LEN..].copy_from_slice(TCP_GRO_PROBE_FINGERPRINT);
+
+        let psum = pseudo_header_checksum_no_fold(
+            libc::IPPROTO_TCP as u8,
+            &PROBE_IP,
+            &PROBE_IP,
+            tcp_len as u16,
+        );
+        let tcp_csum = !checksum(tcp, psum);
+        tcp[16..18].copy_from_slice(&tcp_csum.to_be_bytes());
+
+        buf
+    })
 }
 
 pub(crate) enum VirtioReadResult {
@@ -178,6 +258,7 @@ impl DeviceImpl {
                 tun: Tun::new(tun_fd),
                 vnet_hdr,
                 udp_gso,
+                gro_enabled: AtomicBool::new(vnet_hdr),
                 op_lock: Arc::new(RwLock::new(())),
                 layer: config.layer,
             };
@@ -190,6 +271,7 @@ impl DeviceImpl {
             tun,
             vnet_hdr: false,
             udp_gso: false,
+            gro_enabled: AtomicBool::new(false),
             op_lock: Arc::new(RwLock::new(())),
             layer: Layer::L3,
         })
@@ -207,6 +289,163 @@ impl DeviceImpl {
     /// In this implementation, this is represented by the `vnet_hdr` flag.
     pub fn tcp_gso(&self) -> bool {
         self.vnet_hdr
+    }
+
+    /// Returns whether GRO coalescing is currently enabled for outbound TUN writes.
+    pub fn gro_enabled(&self) -> bool {
+        self.vnet_hdr && self.gro_enabled.load(Ordering::Acquire)
+    }
+
+    /// Disables GRO coalescing on outbound TUN writes while preserving
+    /// `VIRTIO_NET_HDR` framing when offload headers are active.
+    pub fn disable_gro(&self) {
+        self.gro_enabled.store(false, Ordering::Release);
+    }
+
+    fn ethtool_get_flag(&self, cmd: u32) -> io::Result<bool> {
+        // SAFETY: ctl() returns a valid socket fd; request() returns a properly
+        // initialised ifreq; `value` outlives the `siocethtool` ioctl call.
+        unsafe {
+            let mut req = self.request()?;
+            let mut value = EthtoolValue { cmd, data: 0 };
+            req.ifr_ifru.ifru_data = (&mut value as *mut EthtoolValue).cast();
+            siocethtool(ctl()?.as_raw_fd(), &mut req).map_err(io::Error::from)?;
+            Ok(value.data != 0)
+        }
+    }
+
+    fn ethtool_set_flag(&self, cmd: u32, enabled: bool) -> io::Result<()> {
+        // SAFETY: ctl() returns a valid socket fd; request() returns a properly
+        // initialised ifreq; `value` outlives the `siocethtool` ioctl call.
+        unsafe {
+            let mut req = self.request()?;
+            let mut value = EthtoolValue {
+                cmd,
+                data: u32::from(enabled),
+            };
+            req.ifr_ifru.ifru_data = (&mut value as *mut EthtoolValue).cast();
+            siocethtool(ctl()?.as_raw_fd(), &mut req).map_err(io::Error::from)?;
+            Ok(())
+        }
+    }
+
+    /// Best-effort enables RX and TX checksum offload via `SIOCETHTOOL`.
+    ///
+    /// Gracefully ignores `EPERM` and `EOPNOTSUPP`, matching `sing-tun`'s
+    /// best-effort offload initialization.
+    pub fn enable_checksum_offload(&self) -> io::Result<()> {
+        let _guard = self.op_lock.write().unwrap();
+        for (get_cmd, set_cmd) in [
+            (ETHTOOL_GRXCSUM, ETHTOOL_SRXCSUM),
+            (ETHTOOL_GTXCSUM, ETHTOOL_STXCSUM),
+        ] {
+            match self.ethtool_get_flag(get_cmd) {
+                Ok(true) => {}
+                Ok(false) => match self.ethtool_set_flag(set_cmd, true) {
+                    Ok(()) => {}
+                    Err(err) if is_ignorable_ethtool_error(&err) => {
+                        log::debug!(
+                            "ignoring ethtool checksum offload set error ({set_cmd:#x}): {err}"
+                        );
+                    }
+                    Err(err) => return Err(err),
+                },
+                Err(err) if is_ignorable_ethtool_error(&err) => {
+                    log::debug!(
+                        "ignoring ethtool checksum offload query error ({get_cmd:#x}): {err}"
+                    );
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(())
+    }
+
+    /// Probes whether the kernel TUN/TAP device accepts coalesced TCP GRO virtio writes.
+    ///
+    /// Must be called after the interface is brought UP (Linux `tun_get_user`
+    /// rejects writes with `EIO` while the link is down). Sends two synthetic
+    /// TTL=0 IPv4 TCP segments addressed to `127.0.0.1:0` through `send_multiple`
+    /// so GRO coalesces them into a single `VIRTIO_NET_HDR_GSO_TCPV4` write.
+    pub fn probe_tcp_gro(&self) -> io::Result<()> {
+        if !self.gro_enabled() {
+            return Ok(());
+        }
+        let mut bufs = build_tcp_gro_probe_packets(self.layer);
+        let mut gro_table = GROTable::default();
+        self.send_multiple(&mut gro_table, &mut bufs, VIRTIO_NET_HDR_LEN)?;
+        Ok(())
+    }
+
+    /// Coalesces `bufs` in place using GRO when virtio offload and GRO are enabled,
+    /// populating `gro_table.write_indices()` with the buffer indices to write.
+    ///
+    /// Returns the effective write slice offset (`offset - VIRTIO_NET_HDR_LEN`
+    /// when `IFF_VNET_HDR` is active, otherwise `offset`).
+    pub fn coalesce_gro_batch<B: ExpandBuffer>(
+        &self,
+        gro_table: &mut GROTable,
+        bufs: &mut [B],
+        offset: usize,
+    ) -> io::Result<usize> {
+        gro_table.reset();
+        if bufs.is_empty() {
+            return Ok(if self.vnet_hdr {
+                offset.saturating_sub(VIRTIO_NET_HDR_LEN)
+            } else {
+                offset
+            });
+        }
+        if bufs.len() > u16::MAX as usize {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "too many packet buffers",
+            ));
+        }
+        if self.vnet_hdr {
+            let write_offset = offset
+                .checked_sub(VIRTIO_NET_HDR_LEN)
+                .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid offset"))?;
+            if self.gro_enabled.load(Ordering::Acquire) {
+                if self.layer == Layer::L2 {
+                    handle_gro_ethernet(
+                        bufs,
+                        offset,
+                        &mut gro_table.tcp_gro_table,
+                        &mut gro_table.udp_gro_table,
+                        self.udp_gso,
+                        &mut gro_table.to_write,
+                    )?;
+                } else {
+                    handle_gro(
+                        bufs,
+                        offset,
+                        &mut gro_table.tcp_gro_table,
+                        &mut gro_table.udp_gro_table,
+                        self.udp_gso,
+                        &mut gro_table.to_write,
+                    )?;
+                }
+            } else {
+                let zero_hdr = VirtioNetHdr::default();
+                for (index, buf) in bufs.iter_mut().enumerate() {
+                    if offset >= buf.as_ref().len() {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            "invalid offset",
+                        ));
+                    }
+                    zero_hdr.encode(&mut buf.as_mut()[write_offset..offset])?;
+                    gro_table.to_write.push(index);
+                }
+            }
+            Ok(write_offset)
+        } else {
+            for i in 0..bufs.len() {
+                gro_table.to_write.push(i);
+            }
+            Ok(offset)
+        }
     }
 
     /// Sets the transmit queue length for the network interface.
@@ -415,50 +654,19 @@ impl DeviceImpl {
         &self,
         gro_table: &mut GROTable,
         bufs: &mut [B],
-        mut offset: usize,
+        offset: usize,
         mut write_f: W,
     ) -> io::Result<usize> {
-        gro_table.reset();
         if bufs.is_empty() {
+            gro_table.reset();
             return Ok(0);
         }
-        if bufs.len() > u16::MAX as usize {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "too many packet buffers",
-            ));
-        }
-        if self.vnet_hdr {
-            if self.layer == Layer::L2 {
-                handle_gro_ethernet(
-                    bufs,
-                    offset,
-                    &mut gro_table.tcp_gro_table,
-                    &mut gro_table.udp_gro_table,
-                    self.udp_gso,
-                    &mut gro_table.to_write,
-                )?;
-            } else {
-                handle_gro(
-                    bufs,
-                    offset,
-                    &mut gro_table.tcp_gro_table,
-                    &mut gro_table.udp_gro_table,
-                    self.udp_gso,
-                    &mut gro_table.to_write,
-                )?;
-            }
-            offset -= VIRTIO_NET_HDR_LEN;
-        } else {
-            for i in 0..bufs.len() {
-                gro_table.to_write.push(i);
-            }
-        }
+        let write_offset = self.coalesce_gro_batch(gro_table, bufs, offset)?;
 
         let mut total = 0;
         let mut err = Ok(());
         for buf_idx in &gro_table.to_write {
-            let Some(buf) = bufs[*buf_idx].as_ref().get(offset..) else {
+            let Some(buf) = bufs[*buf_idx].as_ref().get(write_offset..) else {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "invalid offset",
@@ -1351,7 +1559,14 @@ unsafe fn name(fd: RawFd) -> io::Result<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::io;
+
     use crate::Layer;
+    use crate::platform::GROTable;
+    use crate::platform::linux::offload::{
+        VIRTIO_NET_HDR_F_NEEDS_CSUM, VIRTIO_NET_HDR_GSO_TCPV4, VIRTIO_NET_HDR_LEN, VirtioNetHdr,
+        handle_gro, handle_gro_ethernet,
+    };
 
     #[test]
     fn tap_multiqueue_flags_include_tap_queue_and_vnet_bits() {
@@ -1362,6 +1577,58 @@ mod tests {
         assert_ne!(flags & libc::IFF_VNET_HDR as i16, 0);
         assert_ne!(flags & libc::IFF_NO_PI as i16, 0);
         assert_eq!(flags & libc::IFF_TUN as i16, 0);
+    }
+
+    #[test]
+    fn tcp_gro_probe_packets_coalesce_for_l3_and_l2() {
+        for (layer, l2_len) in [(Layer::L3, 0_usize), (Layer::L2, 14_usize)] {
+            let mut bufs = super::build_tcp_gro_probe_packets(layer);
+            assert_eq!(bufs[0][VIRTIO_NET_HDR_LEN + l2_len + 8], 0);
+            let mut gro_table = GROTable::default();
+            if layer == Layer::L2 {
+                handle_gro_ethernet(
+                    &mut bufs,
+                    VIRTIO_NET_HDR_LEN,
+                    &mut gro_table.tcp_gro_table,
+                    &mut gro_table.udp_gro_table,
+                    false,
+                    &mut gro_table.to_write,
+                )
+                .unwrap();
+            } else {
+                handle_gro(
+                    &mut bufs,
+                    VIRTIO_NET_HDR_LEN,
+                    &mut gro_table.tcp_gro_table,
+                    &mut gro_table.udp_gro_table,
+                    false,
+                    &mut gro_table.to_write,
+                )
+                .unwrap();
+            }
+            assert_eq!(gro_table.write_indices(), &[0]);
+            let hdr = VirtioNetHdr::decode(&bufs[0][..VIRTIO_NET_HDR_LEN]).unwrap();
+            assert_eq!(hdr.flags, VIRTIO_NET_HDR_F_NEEDS_CSUM);
+            assert_eq!(hdr.gso_type, VIRTIO_NET_HDR_GSO_TCPV4);
+            assert_eq!(hdr.gso_size, super::TCP_GRO_PROBE_FINGERPRINT.len() as u16);
+            assert_eq!(hdr.hdr_len, (l2_len + 40) as u16);
+        }
+    }
+
+    #[test]
+    fn ethtool_error_classifier_ignores_only_eperm_and_eopnotsupp() {
+        assert!(super::is_ignorable_ethtool_error(
+            &io::Error::from_raw_os_error(libc::EPERM)
+        ));
+        assert!(super::is_ignorable_ethtool_error(
+            &io::Error::from_raw_os_error(libc::EOPNOTSUPP)
+        ));
+        assert!(!super::is_ignorable_ethtool_error(
+            &io::Error::from_raw_os_error(libc::EBADF)
+        ));
+        assert!(!super::is_ignorable_ethtool_error(
+            &io::Error::from_raw_os_error(libc::ENODEV)
+        ));
     }
 }
 

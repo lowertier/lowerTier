@@ -1,6 +1,6 @@
+use std::collections::HashSet;
 #[cfg(target_os = "linux")]
 use std::collections::{BTreeMap, BTreeSet};
-use std::collections::HashSet;
 #[cfg(target_os = "linux")]
 use std::net::{Ipv4Addr, Ipv6Addr};
 #[cfg(target_os = "linux")]
@@ -12,14 +12,14 @@ use anyhow::Context;
 #[cfg(target_os = "linux")]
 use cidr::{IpCidr, Ipv4Cidr, Ipv6Cidr, Ipv6Inet};
 #[cfg(target_os = "linux")]
-use netlink_packet_route::route::{RouteAddress, RouteAttribute, RouteMessage, RouteType};
+use netlink_packet_route::route::{RouteAddress, RouteAttribute, RouteType};
 use tokio_util::sync::CancellationToken;
 
 #[cfg(target_os = "linux")]
 use crate::common::ifcfg::{
     add_ipv4_arp_proxy, add_ipv6_ndp_proxy, get_interface_index, list_ipv4_arp_proxy,
-    list_ipv4_route_messages, list_ipv6_ndp_proxy, list_ipv6_route_messages,
-    remove_ipv4_arp_proxy, remove_ipv6_ndp_proxy,
+    list_ipv4_route_messages, list_ipv6_ndp_proxy, list_ipv6_route_messages, remove_ipv4_arp_proxy,
+    remove_ipv6_ndp_proxy,
 };
 use crate::common::{
     config::DelegatePoolConfig,
@@ -183,7 +183,8 @@ fn detect_auto_ipv6_prefix_linux(routes: &[DetectedIpv6Route]) -> Option<Ipv6Cid
             }
             let ip = addr.as_sockaddr_in6()?.ip();
             let mask_ip = mask.as_sockaddr_in6()?.ip();
-            let prefix_len = pnet::ipnetwork::ip_mask_to_prefix(std::net::IpAddr::V6(mask_ip)).ok()?;
+            let prefix_len =
+                pnet::ipnetwork::ip_mask_to_prefix(std::net::IpAddr::V6(mask_ip)).ok()?;
             if prefix_len == 0 || prefix_len > 64 {
                 return None;
             }
@@ -198,52 +199,54 @@ fn detect_auto_ipv6_prefix_linux(routes: &[DetectedIpv6Route]) -> Option<Ipv6Cid
 fn find_interface_for_v6_prefix(prefix: Ipv6Cidr, tun_iface: &str) -> Option<String> {
     use nix::sys::socket::{AddressFamily, SockaddrLike};
     let ifaddrs = nix::ifaddrs::getifaddrs().ok()?;
-    ifaddrs.filter_map(|iface| {
-        if iface.interface_name == tun_iface || iface.interface_name == "lo" {
-            return None;
-        }
-        let addr = iface.address?;
-        let mask = iface.netmask?;
-        if addr.family()? != AddressFamily::Inet6 {
-            return None;
-        }
-        let ip = addr.as_sockaddr_in6()?.ip();
-        let mask_ip = mask.as_sockaddr_in6()?.ip();
-        let plen = pnet::ipnetwork::ip_mask_to_prefix(std::net::IpAddr::V6(mask_ip)).ok()?;
-        let iface_cidr = Ipv6Inet::new(ip, plen).ok()?.network();
-        let matches = (iface_cidr.contains(&prefix.first_address())
-            && iface_cidr.contains(&prefix.last_address()))
-            || prefix.contains(&ip);
-        matches.then_some((plen, iface.interface_name))
-    })
-    .min_by_key(|(plen, _)| *plen)
-    .map(|(_, name)| name)
+    ifaddrs
+        .filter_map(|iface| {
+            if iface.interface_name == tun_iface || iface.interface_name == "lo" {
+                return None;
+            }
+            let addr = iface.address?;
+            let mask = iface.netmask?;
+            if addr.family()? != AddressFamily::Inet6 {
+                return None;
+            }
+            let ip = addr.as_sockaddr_in6()?.ip();
+            let mask_ip = mask.as_sockaddr_in6()?.ip();
+            let plen = pnet::ipnetwork::ip_mask_to_prefix(std::net::IpAddr::V6(mask_ip)).ok()?;
+            let iface_cidr = Ipv6Inet::new(ip, plen).ok()?.network();
+            let matches = (iface_cidr.contains(&prefix.first_address())
+                && iface_cidr.contains(&prefix.last_address()))
+                || prefix.contains(&ip);
+            matches.then_some((plen, iface.interface_name))
+        })
+        .min_by_key(|(plen, _)| *plen)
+        .map(|(_, name)| name)
 }
 
 #[cfg(target_os = "linux")]
 fn find_interface_for_v4_prefix(prefix: Ipv4Cidr, tun_iface: &str) -> Option<String> {
     use nix::sys::socket::{AddressFamily, SockaddrLike};
     let ifaddrs = nix::ifaddrs::getifaddrs().ok()?;
-    ifaddrs.filter_map(|iface| {
-        if iface.interface_name == tun_iface || iface.interface_name == "lo" {
-            return None;
-        }
-        let addr = iface.address?;
-        let mask = iface.netmask?;
-        if addr.family()? != AddressFamily::Inet {
-            return None;
-        }
-        let ip = addr.as_sockaddr_in()?.ip();
-        let mask_ip = mask.as_sockaddr_in()?.ip();
-        let plen = pnet::ipnetwork::ip_mask_to_prefix(std::net::IpAddr::V4(mask_ip)).ok()?;
-        let iface_cidr = cidr::Ipv4Inet::new(ip, plen).ok()?.network();
-        let matches = (iface_cidr.contains(&prefix.first_address())
-            && iface_cidr.contains(&prefix.last_address()))
-            || prefix.contains(&ip);
-        matches.then_some((plen, iface.interface_name))
-    })
-    .min_by_key(|(plen, _)| *plen)
-    .map(|(_, name)| name)
+    ifaddrs
+        .filter_map(|iface| {
+            if iface.interface_name == tun_iface || iface.interface_name == "lo" {
+                return None;
+            }
+            let addr = iface.address?;
+            let mask = iface.netmask?;
+            if addr.family()? != AddressFamily::Inet {
+                return None;
+            }
+            let ip = addr.as_sockaddr_in()?.ip();
+            let mask_ip = mask.as_sockaddr_in()?.ip();
+            let plen = pnet::ipnetwork::ip_mask_to_prefix(std::net::IpAddr::V4(mask_ip)).ok()?;
+            let iface_cidr = cidr::Ipv4Inet::new(ip, plen).ok()?.network();
+            let matches = (iface_cidr.contains(&prefix.first_address())
+                && iface_cidr.contains(&prefix.last_address()))
+                || prefix.contains(&ip);
+            matches.then_some((plen, iface.interface_name))
+        })
+        .min_by_key(|(plen, _)| *plen)
+        .map(|(_, name)| name)
 }
 
 #[cfg(target_os = "linux")]
@@ -330,9 +333,7 @@ impl NeighborProxyRuntime {
                     let want_ndp = pool
                         .proxy_ndp
                         .unwrap_or_else(|| is_global_routable_ipv6(v6));
-                    if want_ndp
-                        && let Some(iface) = find_interface_for_v6_prefix(v6, &tun_iface)
-                    {
+                    if want_ndp && let Some(iface) = find_interface_for_v6_prefix(v6, &tun_iface) {
                         let path = Path::new("/proc/sys/net/ipv6/conf")
                             .join(&iface)
                             .join("proxy_ndp");
@@ -464,7 +465,10 @@ fn pools_need_periodic_reconcile(pools: &[DelegatePoolConfig]) -> bool {
 
 pub(super) async fn reconcile_delegation_provider_runtime(global_ctx: &ArcGlobalCtx) -> bool {
     let pools = global_ctx.config.get_delegate_pools();
-    let active_names: HashSet<String> = pools.iter().map(DelegatePoolConfig::effective_name).collect();
+    let active_names: HashSet<String> = pools
+        .iter()
+        .map(DelegatePoolConfig::effective_name)
+        .collect();
     global_ctx.retain_delegation_pool_statuses(&active_names);
 
     if pools.is_empty() {

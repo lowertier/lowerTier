@@ -534,6 +534,8 @@ impl Connection {
         let mut pad_datagram = false;
         let mut pad_datagram_to_mtu = false;
         let mut congestion_blocked = false;
+        let mut congestion_sent_bytes = 0u64;
+        let mut congestion_last_pn = None;
 
         // Iterate over all spaces and find data to send
         let mut space_idx = 0;
@@ -691,7 +693,13 @@ impl Connection {
                         builder.pad_to(segment_size as u16);
                     }
 
-                    builder.finish_and_track(now, self, sent_frames.take(), buf);
+                    let pn = builder.exact_number;
+                    let in_flight_size =
+                        builder.finish_and_track(now, self, sent_frames.take(), buf);
+                    if in_flight_size != 0 {
+                        congestion_sent_bytes += u64::from(in_flight_size);
+                        congestion_last_pn = Some(pn);
+                    }
 
                     if num_datagrams == 1 {
                         // Set the segment size for this GSO batch to the size of the first UDP
@@ -759,7 +767,13 @@ impl Connection {
                 // datagram.
                 // Finish current packet without adding extra padding
                 if let Some(builder) = builder_storage.take() {
-                    builder.finish_and_track(now, self, sent_frames.take(), buf);
+                    let pn = builder.exact_number;
+                    let in_flight_size =
+                        builder.finish_and_track(now, self, sent_frames.take(), buf);
+                    if in_flight_size != 0 {
+                        congestion_sent_bytes += u64::from(in_flight_size);
+                        congestion_last_pn = Some(pn);
+                    }
                 }
             }
 
@@ -945,10 +959,11 @@ impl Connection {
             }
 
             let last_packet_number = builder.exact_number;
-            builder.finish_and_track(now, self, sent_frames, buf);
-            self.path
-                .congestion
-                .on_sent(now, buf.len() as u64, last_packet_number);
+            let in_flight_size = builder.finish_and_track(now, self, sent_frames, buf);
+            if in_flight_size != 0 {
+                congestion_sent_bytes += u64::from(in_flight_size);
+                congestion_last_pn = Some(last_packet_number);
+            }
 
             self.config.qlog_sink.emit_recovery_metrics(
                 self.pto_count,
@@ -956,6 +971,12 @@ impl Connection {
                 now,
                 self.orig_rem_cid,
             );
+        }
+
+        if let Some(last_packet_number) = congestion_last_pn {
+            self.path
+                .congestion
+                .on_sent(now, congestion_sent_bytes, last_packet_number);
         }
 
         self.app_limited =
@@ -1548,15 +1569,12 @@ impl Connection {
         if self.config.datagram_receive_buffer_size.is_none() {
             return None;
         }
-        let max_size = usize::from(self.path.current_mtu())
-            .saturating_sub(self.predict_1rtt_overhead(None))
-            .saturating_sub(Datagram::SIZE_BOUND);
-        let limit = self
-            .peer_params
-            .max_datagram_frame_size?
-            .into_inner()
-            .saturating_sub(Datagram::SIZE_BOUND as u64);
-        Some(limit.min(max_size as u64) as usize)
+        let max_frame_size =
+            usize::from(self.path.current_mtu()).saturating_sub(self.predict_1rtt_overhead(None));
+        let max_size = Datagram::max_payload_len(max_frame_size as u64);
+        let limit =
+            Datagram::max_payload_len(self.peer_params.max_datagram_frame_size?.into_inner());
+        Some(limit.min(max_size) as usize)
     }
 
     /// Ping the remote endpoint
@@ -1789,10 +1807,12 @@ impl Connection {
 
         // Avoid DoS from unreasonably huge ack ranges by filtering out just the new acks.
         let mut newly_acked = ArrayRangeSet::new();
+        let mut ack_eliciting_acked = false;
         for range in ack.iter() {
             self.packet_number_filter.check_ack(space, range.clone())?;
-            for (&pn, _) in self.spaces[space].sent_packets.range(range) {
+            for (&pn, info) in self.spaces[space].sent_packets.range(range) {
                 newly_acked.insert_one(pn);
+                ack_eliciting_acked |= info.ack_eliciting;
             }
         }
 
@@ -1800,7 +1820,30 @@ impl Connection {
             return Ok(());
         }
 
-        let mut ack_eliciting_acked = false;
+        // Notify ack frequency before RTT update so `peer_max_ack_delay` reflects any newly
+        // acknowledged ACK_FREQUENCY frame, then update RTT before congestion callbacks so
+        // controllers observe the fresh RTT sample on the first ACK.
+        for packet in newly_acked.elts() {
+            self.ack_frequency.on_acked(packet);
+        }
+
+        if new_largest && ack_eliciting_acked {
+            let ack_delay = if space != SpaceId::Data {
+                Duration::from_micros(0)
+            } else {
+                cmp::min(
+                    self.ack_frequency.peer_max_ack_delay,
+                    Duration::from_micros(ack.delay << self.peer_params.ack_delay_exponent.0),
+                )
+            };
+            let rtt = now.saturating_duration_since(self.spaces[space].largest_acked_packet_sent);
+            self.path.rtt.update(ack_delay, rtt);
+            if self.path.first_packet_after_rtt_sample.is_none() {
+                self.path.first_packet_after_rtt_sample =
+                    Some((space, self.spaces[space].next_packet_number));
+            }
+        }
+
         for packet in newly_acked.elts() {
             if let Some(info) = self.spaces[space].take(packet) {
                 if let Some(acked) = info.largest_acked {
@@ -1811,7 +1854,6 @@ impl Connection {
                     // https://www.rfc-editor.org/rfc/rfc9000.html#name-limiting-ranges-by-tracking
                     self.spaces[space].pending_acks.subtract_below(acked);
                 }
-                ack_eliciting_acked |= info.ack_eliciting;
 
                 // Notify MTU discovery that a packet was acked, because it might be an MTU probe
                 let mtu_updated = self.path.mtud.on_acked(space, packet, info.size);
@@ -1820,9 +1862,6 @@ impl Connection {
                         .congestion
                         .on_mtu_update(self.path.mtud.current_mtu());
                 }
-
-                // Notify ack frequency that a packet was acked, because it might contain an ACK_FREQUENCY frame
-                self.ack_frequency.on_acked(packet);
 
                 self.on_packet_acked(now, info);
             }
@@ -1848,23 +1887,6 @@ impl Connection {
             self.datagrams.send_rate.update(now, rate);
         }
         self.maybe_unblock_fast_datagrams();
-
-        if new_largest && ack_eliciting_acked {
-            let ack_delay = if space != SpaceId::Data {
-                Duration::from_micros(0)
-            } else {
-                cmp::min(
-                    self.ack_frequency.peer_max_ack_delay,
-                    Duration::from_micros(ack.delay << self.peer_params.ack_delay_exponent.0),
-                )
-            };
-            let rtt = now.saturating_duration_since(self.spaces[space].largest_acked_packet_sent);
-            self.path.rtt.update(ack_delay, rtt);
-            if self.path.first_packet_after_rtt_sample.is_none() {
-                self.path.first_packet_after_rtt_sample =
-                    Some((space, self.spaces[space].next_packet_number));
-            }
-        }
 
         // Must be called before crypto/pto_count are clobbered
         self.detect_lost_packets(now, space, true);
@@ -3815,7 +3837,7 @@ impl Connection {
 
         // DATAGRAM
         let mut sent_datagrams = false;
-        while buf.len() + Datagram::SIZE_BOUND < max_size && space_id == SpaceId::Data {
+        while space_id == SpaceId::Data && buf.len() + Datagram::MIN_HEADER_SIZE <= max_size {
             match self.datagrams.write(buf, max_size, now) {
                 true => {
                     sent_datagrams = true;

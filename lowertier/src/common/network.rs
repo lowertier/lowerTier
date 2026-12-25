@@ -333,17 +333,23 @@ impl IPCollector {
             task.spawn(async move {
                 let mut last_fetch_iface_time = std::time::Instant::now();
                 loop {
-                    if last_fetch_iface_time.elapsed().as_secs() > CACHED_IP_LIST_TIMEOUT_SEC {
-                        let ifaces = Self::do_collect_local_ip_addrs(
-                            net_ns.clone(),
-                            underlay_policy.load_full(),
-                        )
-                        .await;
-                        *cached_ip_list.write().await = ifaces;
-                        last_fetch_iface_time = std::time::Instant::now();
-                    }
+                    let mut refreshed_ifaces =
+                        if last_fetch_iface_time.elapsed().as_secs() > CACHED_IP_LIST_TIMEOUT_SEC {
+                            last_fetch_iface_time = std::time::Instant::now();
+                            Some(
+                                Self::do_collect_local_ip_addrs(
+                                    net_ns.clone(),
+                                    underlay_policy.load_full(),
+                                )
+                                .await,
+                            )
+                        } else {
+                            None
+                        };
 
                     let stun_info = stun_info_collector.get_stun_info();
+                    let mut public_v4 = None;
+                    let mut public_v6 = None;
                     for ip in stun_info.public_ip.iter() {
                         let Ok(ip_addr) = ip.parse::<IpAddr>() else {
                             continue;
@@ -354,22 +360,38 @@ impl IPCollector {
                         }
 
                         match ip_addr {
-                            IpAddr::V4(v) => {
-                                cached_ip_list.write().await.public_ipv4.replace(v.into());
+                            IpAddr::V4(v) => public_v4 = Some(v.into()),
+                            IpAddr::V6(v) => public_v6 = Some(v.into()),
+                        }
+                    }
+
+                    {
+                        let mut guard = cached_ip_list.write().await;
+                        if let Some(mut ifaces) = refreshed_ifaces.take() {
+                            ifaces.public_ipv4 = public_v4.or(guard.public_ipv4);
+                            ifaces.public_ipv6 = public_v6.or(guard.public_ipv6);
+                            *guard = ifaces;
+                        } else {
+                            if let Some(v) = public_v4 {
+                                guard.public_ipv4 = Some(v);
                             }
-                            IpAddr::V6(v) => {
-                                cached_ip_list.write().await.public_ipv6.replace(v.into());
+                            if let Some(v) = public_v6 {
+                                guard.public_ipv6 = Some(v);
                             }
                         }
                     }
 
-                    tracing::debug!(
-                        "got public ip: {:?}, {:?}",
-                        cached_ip_list.read().await.public_ipv4,
-                        cached_ip_list.read().await.public_ipv6
-                    );
+                    let (has_v4, has_v6) = {
+                        let guard = cached_ip_list.read().await;
+                        tracing::debug!(
+                            "got public ip: {:?}, {:?}",
+                            guard.public_ipv4,
+                            guard.public_ipv6
+                        );
+                        (guard.public_ipv4.is_some(), guard.public_ipv6.is_some())
+                    };
 
-                    let sleep_sec = if cached_ip_list.read().await.public_ipv4.is_some() {
+                    let sleep_sec = if has_v4 || has_v6 {
                         CACHED_IP_LIST_TIMEOUT_SEC
                     } else {
                         3

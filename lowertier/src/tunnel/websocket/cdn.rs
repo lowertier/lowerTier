@@ -90,6 +90,45 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WebSocketIo<S> {
         Poll::Ready(Ok(count))
     }
 
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[io::IoSlice<'_>],
+    ) -> Poll<io::Result<usize>> {
+        let mut total = 0usize;
+        for slice in bufs {
+            total = total.saturating_add(slice.len());
+            if total >= WRITE_CHUNK_BYTES {
+                total = WRITE_CHUNK_BYTES;
+                break;
+            }
+        }
+        if total == 0 {
+            return Poll::Ready(Ok(0));
+        }
+        ready!(Pin::new(&mut self.socket).poll_ready(cx)).map_err(io::Error::other)?;
+        let mut buf = bytes::BytesMut::with_capacity(total);
+        let mut remaining = total;
+        for slice in bufs {
+            if remaining == 0 {
+                break;
+            }
+            let take = slice.len().min(remaining);
+            if take > 0 {
+                buf.extend_from_slice(&slice[..take]);
+                remaining -= take;
+            }
+        }
+        Pin::new(&mut self.socket)
+            .start_send(Message::binary(buf))
+            .map_err(io::Error::other)?;
+        Poll::Ready(Ok(total))
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        true
+    }
+
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.socket)
             .poll_flush(cx)

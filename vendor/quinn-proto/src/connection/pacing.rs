@@ -133,20 +133,23 @@ impl Pacer {
             warn!("received a timestamp early than a previous recorded time, ignoring");
         }
 
+        let min_refill = (MIN_BURST_SIZE * u64::from(mtu)).min(self.capacity);
+        let refill_target = bytes_to_send.max(min_refill);
+        let missing = refill_target - self.tokens;
+
         if let Some(rate) = self.rate {
-            let missing = bytes_to_send.max(self.capacity) - self.tokens;
             let nanos = missing.saturating_mul(1_000_000_000).div_ceil(rate);
             return Some(self.prev + Duration::from_nanos(nanos));
         }
 
         let window = window as u32;
         let unscaled_delay = smoothed_rtt
-            .checked_mul((bytes_to_send.max(self.capacity) - self.tokens) as _)
+            .checked_mul(missing as _)
             .unwrap_or(Duration::MAX)
             / window;
 
         // divisions come before multiplications to prevent overflow
-        // this is the time at which the pacing window becomes empty
+        // this is the time at which the refill target becomes available
         Some(self.prev + (unscaled_delay / 5) * 4)
     }
 }
@@ -352,7 +355,7 @@ mod tests {
         pacer.tokens = 0;
         assert_eq!(
             pacer.delay(rtt, 1200, 1200, 16 * 1024 * 1024, now),
-            Some(now + Duration::from_millis(2))
+            Some(now + Duration::from_micros(1_200))
         );
         pacer.set_rate(Some(40_000_000));
         pacer.delay(rtt, 1200, 1200, 16 * 1024 * 1024, now);
@@ -481,13 +484,17 @@ mod tests {
         }
 
         let pace_duration = Duration::from_nanos((BURST_INTERVAL_NANOS * 4 / 5) as u64);
+        let min_burst_duration = Duration::from_nanos(
+            (BURST_INTERVAL_NANOS * 4 / 5 * MIN_BURST_SIZE as u128 / packet_capacity as u128)
+                as u64,
+        );
 
         assert_eq!(
             pacer
                 .delay(rtt, mtu as u64, mtu, window, old_instant)
                 .expect("Send must be delayed")
                 .duration_since(old_instant),
-            pace_duration
+            min_burst_duration
         );
 
         // Refill half of the tokens
@@ -525,5 +532,32 @@ mod tests {
             None
         );
         assert_eq!(pacer.tokens, pacer.capacity);
+    }
+
+    #[test]
+    fn high_speed_pacer_wakes_on_min_burst_instead_of_full_capacity() {
+        let now = Instant::now();
+        let rtt = Duration::from_millis(20);
+        let mtu = 1452;
+        let window = 4 * 1024 * 1024;
+        let mut pacer = default_pacer(rtt, window, mtu, now);
+        // 10 Gbit/s => 1.25 GB/s => capacity hits full 256-packet ceiling (371_712 B).
+        pacer.set_rate(Some(10_000_000_000));
+        assert_eq!(pacer.delay(rtt, mtu.into(), mtu, window, now), None);
+        assert_eq!(pacer.capacity, MAX_BURST_SIZE * u64::from(mtu));
+        pacer.tokens = 0;
+
+        let deadline = pacer
+            .delay(rtt, mtu.into(), mtu, window, now)
+            .expect("empty bucket must delay");
+        let wait = deadline.duration_since(now);
+        // Waking for 10 packets (14_520 B) at 1.25 GB/s takes ~11.6 us, far below
+        // waiting for the full 256-packet bucket (~297 us).
+        let expected_ns = (MIN_BURST_SIZE * u64::from(mtu))
+            .saturating_mul(1_000_000_000)
+            .div_ceil(10_000_000_000 / 8);
+        assert_eq!(wait, Duration::from_nanos(expected_ns));
+        assert_eq!(pacer.delay(rtt, mtu.into(), mtu, window, deadline), None);
+        assert!(pacer.tokens >= MIN_BURST_SIZE * u64::from(mtu));
     }
 }

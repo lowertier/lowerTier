@@ -279,6 +279,13 @@ where
         self.inner.into_inner()
     }
 
+    /// Consumes the `WebSocketStream`, returning its underlying I/O stream and
+    /// any unread bytes remaining in the internal read buffer.
+    pub fn into_parts(mut self) -> (T, BytesMut) {
+        let read_buf = take(self.inner.read_buffer_mut());
+        (self.inner.into_inner(), read_buf)
+    }
+
     /// Attempt to pull out the next frame from the [`Framed`] this stream and
     /// from that update the stream's internal state.
     ///

@@ -57,6 +57,10 @@ use std::sync::Mutex;
 use std::{collections::BTreeMap, io, net::Ipv4Addr, str::FromStr, sync::Arc, time::Duration};
 
 static NIC_PIPELINE_NAME: &str = "magic_dns_server";
+const MAGIC_DNS_RECORD_TTL_SECS: u64 = 5;
+const MAGIC_DNS_RECORD_TTL: Duration = Duration::from_secs(MAGIC_DNS_RECORD_TTL_SECS);
+
+type ZoneRecordFingerprint = Vec<(RecordType, String, String)>;
 
 pub(super) struct MagicDnsServerInstanceData {
     dns_server: Server,
@@ -66,46 +70,37 @@ pub(super) struct MagicDnsServerInstanceData {
 
     // zone -> (tunnel remote addr -> route)
     route_infos: DashMap<String, MultiMap<url::Url, Route>>,
+    last_zone_records: DashMap<String, ZoneRecordFingerprint>,
+    zone_update_lock: tokio::sync::Mutex<()>,
+    #[cfg(test)]
+    zone_rebuild_counts: DashMap<String, usize>,
 
     system_config: Option<Box<dyn SystemConfig>>,
 }
 
 impl MagicDnsServerInstanceData {
-    pub async fn update_dns_records<'a, T: Iterator<Item = &'a Route>>(
+    async fn update_dns_records_locked<'a, T: Iterator<Item = &'a Route>>(
         &self,
         routes: T,
         zone: &str,
     ) -> Result<(), anyhow::Error> {
-        let mut records: Vec<Record> = vec![];
+        let mut fingerprint: ZoneRecordFingerprint = Vec::new();
         for route in routes {
             if route.hostname.is_empty() {
                 continue;
             }
             let fqdn = format!("{}.{}", route.hostname, zone);
+            if hickory_proto::rr::Name::from_str(&fqdn).is_err() {
+                continue;
+            }
 
             if let Some(ipv4_addr) = route.ipv4_addr.unwrap_or_default().address {
-                let record = RecordBuilder::default()
-                    .rr_type(RecordType::A)
-                    .name(fqdn.clone())
-                    .value(ipv4_addr.to_string())
-                    .ttl(Duration::from_secs(1))
-                    .build()?;
-                if record.name().is_ok() {
-                    records.push(record);
-                }
+                fingerprint.push((RecordType::A, fqdn.clone(), ipv4_addr.to_string()));
             }
 
             if let Some(ipv6_addr) = route.ipv6_addr.unwrap_or_default().address {
                 let addr: std::net::Ipv6Addr = ipv6_addr.into();
-                let record = RecordBuilder::default()
-                    .rr_type(RecordType::AAAA)
-                    .name(fqdn.clone())
-                    .value(addr.to_string())
-                    .ttl(Duration::from_secs(1))
-                    .build()?;
-                if record.name().is_ok() {
-                    records.push(record);
-                }
+                fingerprint.push((RecordType::AAAA, fqdn.clone(), addr.to_string()));
             }
 
             for lease in &route.delegated_leases {
@@ -119,52 +114,82 @@ impl MagicDnsServerInstanceData {
                         }
                         _ => continue,
                     };
-                    let record = RecordBuilder::default()
-                        .rr_type(rr_type)
-                        .name(fqdn.clone())
-                        .value(value)
-                        .ttl(Duration::from_secs(1))
-                        .build()?;
-                    if record.name().is_ok() {
-                        records.push(record);
-                    }
+                    fingerprint.push((rr_type, fqdn.clone(), value));
                 }
             }
         }
 
-        let soa_record = RecordBuilder::default()
-            .rr_type(RecordType::SOA)
-            .name(zone.to_string())
-            .value(format!(
+        fingerprint.push((
+            RecordType::SOA,
+            zone.to_string(),
+            format!(
                 "ns.{} hostmaster.{} 2023101001 7200 3600 1209600 86400",
                 zone, zone
-            ))
-            .ttl(Duration::from_secs(60))
-            .build()?;
-        records.push(soa_record);
+            ),
+        ));
+        fingerprint.sort();
+        fingerprint.dedup();
+
+        if let Some(prev) = self.last_zone_records.get(zone)
+            && *prev == fingerprint
+        {
+            tracing::trace!("Skipping unchanged DNS authority rebuild for zone {}", zone);
+            return Ok(());
+        }
+
+        let mut records: Vec<Record> = Vec::with_capacity(fingerprint.len());
+        for (rr_type, name, value) in &fingerprint {
+            let ttl = if *rr_type == RecordType::SOA {
+                Duration::from_secs(60)
+            } else {
+                MAGIC_DNS_RECORD_TTL
+            };
+            let record = RecordBuilder::default()
+                .rr_type(*rr_type)
+                .name(name.clone())
+                .value(value.clone())
+                .ttl(ttl)
+                .build()?;
+            records.push(record);
+        }
 
         let authority = build_authority(zone, &records)?;
+        let zone_name = LowerName::from_str(zone)
+            .with_context(|| "Invalid zone name, expect format like \"lt.net.\"")?;
 
-        self.dns_server
-            .upsert(
-                LowerName::from_str(zone)
-                    .with_context(|| "Invalid zone name, expect format like \"lt.net.\"")?,
-                Arc::new(authority),
-            )
-            .await;
+        self.dns_server.upsert(zone_name, Arc::new(authority)).await;
+        self.last_zone_records.insert(zone.to_string(), fingerprint);
+        #[cfg(test)]
+        {
+            self.zone_rebuild_counts
+                .entry(zone.to_string())
+                .and_modify(|count| *count += 1)
+                .or_insert(1);
+        }
 
         tracing::debug!("Updated DNS records for zone {}: {:?}", zone, records);
 
         Ok(())
     }
 
-    pub async fn update(&self) {
-        for item in self.route_infos.iter() {
-            let zone = item.key();
-            let route_iter = item.value().flat_iter().map(|x| x.1);
-            if let Err(e) = self.update_dns_records(route_iter, zone).await {
-                tracing::error!("Failed to update DNS records for zone {}: {:?}", zone, e);
-            }
+    pub async fn update_dns_records<'a, T: Iterator<Item = &'a Route>>(
+        &self,
+        routes: T,
+        zone: &str,
+    ) -> Result<(), anyhow::Error> {
+        let _guard = self.zone_update_lock.lock().await;
+        self.update_dns_records_locked(routes, zone).await
+    }
+
+    async fn update_zone(&self, zone: &str) {
+        let _guard = self.zone_update_lock.lock().await;
+        let routes: Vec<Route> = self
+            .route_infos
+            .get(zone)
+            .map(|entry| entry.value().flat_iter().map(|(_, r)| r.clone()).collect())
+            .unwrap_or_default();
+        if let Err(e) = self.update_dns_records_locked(routes.iter(), zone).await {
+            tracing::error!("Failed to update DNS records for zone {}: {:?}", zone, e);
         }
     }
 
@@ -240,11 +265,18 @@ impl MagicDnsServerRpc for MagicDnsServerInstanceData {
         }
 
         if zone_removed {
-            self.route_infos.remove(&zone);
-            self.keep_zone_authoritative(&zone).await;
+            if self
+                .route_infos
+                .remove_if(&zone, |_, routes| routes.is_empty())
+                .is_some()
+            {
+                self.keep_zone_authoritative(&zone).await;
+            } else {
+                self.update_zone(&zone).await;
+            }
+        } else if self.route_infos.contains_key(&zone) {
+            self.update_zone(&zone).await;
         }
-
-        self.update().await;
         Ok(Default::default())
     }
 
@@ -263,7 +295,7 @@ impl MagicDnsServerRpc for MagicDnsServerInstanceData {
                     record: Some(dns_record::Record::A(DnsRecordA {
                         name: format!("{}.{}", route.hostname, zone),
                         value: route.ipv4_addr.unwrap_or_default().address,
-                        ttl: 1,
+                        ttl: MAGIC_DNS_RECORD_TTL_SECS as i32,
                     })),
                 });
             }
@@ -493,21 +525,32 @@ impl RpcServerHook for MagicDnsServerInstanceData {
         let Some(remote_addr) = tunnel_info.remote_addr else {
             return;
         };
-        let remote_addr = remote_addr.into();
+        let remote_addr: url::Url = remote_addr.into();
         let mut removed_zones = vec![];
+        let mut modified_zones = vec![];
         for mut item in self.route_infos.iter_mut() {
-            item.value_mut().remove(&remote_addr);
-            if item.value().is_empty() {
-                removed_zones.push(item.key().clone());
+            if item.value_mut().remove(&remote_addr).is_some() {
+                if item.value().is_empty() {
+                    removed_zones.push(item.key().clone());
+                } else {
+                    modified_zones.push(item.key().clone());
+                }
             }
         }
-        for zone in &removed_zones {
-            self.route_infos.remove(zone);
-        }
         for zone in removed_zones {
-            self.keep_zone_authoritative(&zone).await;
+            if self
+                .route_infos
+                .remove_if(&zone, |_, routes| routes.is_empty())
+                .is_some()
+            {
+                self.keep_zone_authoritative(&zone).await;
+            } else {
+                modified_zones.push(zone);
+            }
         }
-        self.update().await;
+        for zone in modified_zones {
+            self.update_zone(&zone).await;
+        }
     }
 }
 
@@ -576,6 +619,10 @@ impl MagicDnsServerInstance {
             fake_ip,
             my_peer_id: peer_mgr.my_peer_id(),
             route_infos: DashMap::new(),
+            last_zone_records: DashMap::new(),
+            zone_update_lock: tokio::sync::Mutex::new(()),
+            #[cfg(test)]
+            zone_rebuild_counts: DashMap::new(),
             system_config: get_system_config(tun_dev.as_deref())?,
         });
 
@@ -634,5 +681,281 @@ impl MagicDnsServerInstance {
 impl Drop for MagicDnsServerInstance {
     fn drop(&mut self) {
         println!("MagicDnsServerInstance dropped");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hickory_proto::op::{Message, Query};
+    use hickory_proto::rr::{Name, RData};
+
+    fn new_test_server_data() -> MagicDnsServerInstanceData {
+        let fake_ip = Ipv4Addr::new(100, 100, 100, 101);
+        let dns_config = RunConfigBuilder::default()
+            .general(GeneralConfigBuilder::default().build().unwrap())
+            .excluded_forward_nameservers(vec![fake_ip.into()])
+            .build()
+            .unwrap();
+        let dns_server = Server::new(dns_config);
+        MagicDnsServerInstanceData {
+            dns_server,
+            tun_dev: None,
+            fake_ip,
+            my_peer_id: 1,
+            route_infos: DashMap::new(),
+            last_zone_records: DashMap::new(),
+            zone_update_lock: tokio::sync::Mutex::new(()),
+            zone_rebuild_counts: DashMap::new(),
+            system_config: None,
+        }
+    }
+
+    fn client_controller(remote: &str) -> BaseController {
+        let mut ctrl = BaseController::default();
+        let url: url::Url = remote.parse().unwrap();
+        ctrl.set_tunnel_info(Some(TunnelInfo {
+            remote_addr: Some(url.into()),
+            ..Default::default()
+        }));
+        ctrl
+    }
+
+    fn make_route(hostname: &str, ipv4: &str) -> Route {
+        Route {
+            hostname: hostname.to_string(),
+            ipv4_addr: Some(ipv4.parse::<Ipv4Inet>().unwrap().into()),
+            ..Default::default()
+        }
+    }
+
+    fn rebuild_count(data: &MagicDnsServerInstanceData, zone: &str) -> usize {
+        data.zone_rebuild_counts
+            .get(zone)
+            .map(|c| *c.value())
+            .unwrap_or(0)
+    }
+
+    async fn query_a_records(
+        data: &MagicDnsServerInstanceData,
+        fqdn: &str,
+    ) -> Vec<(Ipv4Addr, u32)> {
+        let mut query_msg = Message::new();
+        query_msg.set_id(1);
+        query_msg.add_query(Query::query(Name::from_str(fqdn).unwrap(), RecordType::A));
+        let query_bytes = query_msg.to_vec().unwrap();
+
+        let request = Request::new(
+            MessageRequest::from_bytes(&query_bytes).unwrap(),
+            SocketAddr::from(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 53000)),
+            hickory_proto::xfer::Protocol::Udp,
+        );
+        let response_payload = Arc::new(Mutex::new(Vec::with_capacity(512)));
+        data.dns_server
+            .read_catalog()
+            .await
+            .handle_request(
+                &request,
+                ResponseWrapper {
+                    response: response_payload.clone(),
+                },
+            )
+            .await;
+
+        let raw = Arc::into_inner(response_payload)
+            .unwrap()
+            .into_inner()
+            .unwrap();
+        let response = Message::from_bytes(&raw).unwrap();
+        response
+            .answers()
+            .iter()
+            .filter_map(|rr| match rr.data() {
+                RData::A(a) => Some((a.0, rr.ttl())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn unchanged_zone_skips_authority_rebuild_and_uses_5s_ttl() {
+        let data = new_test_server_data();
+        let client = client_controller("tcp://127.0.0.1:40001");
+        let route_a = make_route("alpha", "10.10.0.1/24");
+        let route_b = make_route("beta", "10.10.0.2/24");
+
+        data.update_dns_record(
+            client.clone(),
+            UpdateDnsRecordRequest {
+                zone: "lt.net.".into(),
+                routes: vec![route_a.clone(), route_b.clone()],
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(rebuild_count(&data, "lt.net."), 1);
+
+        // Identical update (even with routes in reversed order) skips rebuild completely.
+        data.update_dns_record(
+            client.clone(),
+            UpdateDnsRecordRequest {
+                zone: "lt.net.".into(),
+                routes: vec![route_b.clone(), route_a.clone()],
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(rebuild_count(&data, "lt.net."), 1);
+
+        let answers = query_a_records(&data, "alpha.lt.net.").await;
+        assert_eq!(answers, vec![(Ipv4Addr::new(10, 10, 0, 1), 5)]);
+
+        // Actual IP change triggers a rebuild and updates the catalog.
+        let route_a_v2 = make_route("alpha", "10.10.0.11/24");
+        data.update_dns_record(
+            client,
+            UpdateDnsRecordRequest {
+                zone: "lt.net.".into(),
+                routes: vec![route_a_v2, route_b],
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(rebuild_count(&data, "lt.net."), 2);
+        let answers = query_a_records(&data, "alpha.lt.net.").await;
+        assert_eq!(answers, vec![(Ipv4Addr::new(10, 10, 0, 11), 5)]);
+    }
+
+    #[tokio::test]
+    async fn updating_zone_a_does_not_rebuild_zone_b_and_removal_rebuilds_once() {
+        let data = new_test_server_data();
+        let client_a = client_controller("tcp://127.0.0.1:41001");
+        let client_b = client_controller("tcp://127.0.0.1:41002");
+
+        data.update_dns_record(
+            client_a.clone(),
+            UpdateDnsRecordRequest {
+                zone: "zone-a.test.".into(),
+                routes: vec![make_route("node1", "10.1.0.1/24")],
+            },
+        )
+        .await
+        .unwrap();
+        data.update_dns_record(
+            client_b.clone(),
+            UpdateDnsRecordRequest {
+                zone: "zone-b.test.".into(),
+                routes: vec![make_route("node2", "10.2.0.1/24")],
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(rebuild_count(&data, "zone-a.test."), 1);
+        assert_eq!(rebuild_count(&data, "zone-b.test."), 1);
+
+        // Updating zone A must not touch zone B.
+        data.update_dns_record(
+            client_a.clone(),
+            UpdateDnsRecordRequest {
+                zone: "zone-a.test.".into(),
+                routes: vec![make_route("node1", "10.1.0.9/24")],
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(rebuild_count(&data, "zone-a.test."), 2);
+        assert_eq!(rebuild_count(&data, "zone-b.test."), 1);
+
+        // Removing the last client's routes in zone A calls keep_zone_authoritative once (not twice)
+        // and does not touch zone B.
+        data.update_dns_record(
+            client_a,
+            UpdateDnsRecordRequest {
+                zone: "zone-a.test.".into(),
+                routes: vec![],
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(rebuild_count(&data, "zone-a.test."), 3);
+        assert_eq!(rebuild_count(&data, "zone-b.test."), 1);
+        assert!(
+            query_a_records(&data, "node1.zone-a.test.")
+                .await
+                .is_empty()
+        );
+        assert_eq!(
+            query_a_records(&data, "node2.zone-b.test.").await,
+            vec![(Ipv4Addr::new(10, 2, 0, 1), 5)]
+        );
+    }
+
+    #[tokio::test]
+    async fn client_disconnect_only_rebuilds_affected_zones() {
+        let data = new_test_server_data();
+        let client_1 = client_controller("tcp://127.0.0.1:42001");
+        let client_2 = client_controller("tcp://127.0.0.1:42002");
+        let client_3 = client_controller("tcp://127.0.0.1:42003");
+
+        data.update_dns_record(
+            client_1.clone(),
+            UpdateDnsRecordRequest {
+                zone: "zone-a.test.".into(),
+                routes: vec![make_route("c1", "10.10.1.1/24")],
+            },
+        )
+        .await
+        .unwrap();
+        data.update_dns_record(
+            client_2.clone(),
+            UpdateDnsRecordRequest {
+                zone: "zone-a.test.".into(),
+                routes: vec![make_route("c2", "10.10.1.2/24")],
+            },
+        )
+        .await
+        .unwrap();
+        data.update_dns_record(
+            client_2.clone(),
+            UpdateDnsRecordRequest {
+                zone: "zone-b.test.".into(),
+                routes: vec![make_route("b2", "10.10.2.2/24")],
+            },
+        )
+        .await
+        .unwrap();
+        data.update_dns_record(
+            client_3.clone(),
+            UpdateDnsRecordRequest {
+                zone: "zone-c.test.".into(),
+                routes: vec![make_route("c3", "10.10.3.3/24")],
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(rebuild_count(&data, "zone-a.test."), 2);
+        assert_eq!(rebuild_count(&data, "zone-b.test."), 1);
+        assert_eq!(rebuild_count(&data, "zone-c.test."), 1);
+
+        // Disconnecting client_1 should only rebuild zone-a.test.
+        data.on_client_disconnected(client_1.get_tunnel_info().cloned())
+            .await;
+        assert_eq!(rebuild_count(&data, "zone-a.test."), 3);
+        assert_eq!(rebuild_count(&data, "zone-b.test."), 1);
+        assert_eq!(rebuild_count(&data, "zone-c.test."), 1);
+        assert!(query_a_records(&data, "c1.zone-a.test.").await.is_empty());
+        assert_eq!(
+            query_a_records(&data, "c2.zone-a.test.").await,
+            vec![(Ipv4Addr::new(10, 10, 1, 2), 5)]
+        );
+
+        // Disconnecting client_3 empties zone-c.test. and keeps it authoritative without rebuilding A/B.
+        data.on_client_disconnected(client_3.get_tunnel_info().cloned())
+            .await;
+        assert_eq!(rebuild_count(&data, "zone-a.test."), 3);
+        assert_eq!(rebuild_count(&data, "zone-b.test."), 1);
+        assert_eq!(rebuild_count(&data, "zone-c.test."), 2);
+        assert!(query_a_records(&data, "c3.zone-c.test.").await.is_empty());
     }
 }

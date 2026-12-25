@@ -116,14 +116,17 @@ enum ConnectionEvents {
 }
 
 impl ConnectionEvents {
-    fn push(&mut self, event: proto::ConnectionEvent) {
+    fn push_with_hint(&mut self, event: proto::ConnectionEvent, capacity_hint: usize) {
         match self {
             Self::Many(events) => events.push(event),
             Self::One(_) => {
                 let Self::One(first) = std::mem::replace(self, Self::Many(Vec::new())) else {
                     unreachable!();
                 };
-                *self = Self::Many(vec![first, event]);
+                let mut events = Vec::with_capacity(capacity_hint.max(2));
+                events.push(first);
+                events.push(event);
+                *self = Self::Many(events);
             }
         }
     }
@@ -150,5 +153,5 @@ fn udp_ecn(ecn: proto::EcnCodepoint) -> udp::EcnCodepoint {
 /// Maximum number of datagrams processed in send/recv calls to make before moving on to other processing
 ///
 /// This helps ensure we don't starve anything when the CPU is slower than the link.
-/// Value is selected by picking a low number which didn't degrade throughput in benchmarks.
-const IO_LOOP_BOUND: usize = 160;
+/// High enough to avoid artificially throttling GRO/batched receive loops.
+const IO_LOOP_BOUND: usize = 512;

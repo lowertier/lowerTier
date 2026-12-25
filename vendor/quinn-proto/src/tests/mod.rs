@@ -29,7 +29,6 @@ use crate::{
     Duration, Instant,
     cid_generator::{ConnectionIdGenerator, RandomConnectionIdGenerator},
     crypto::rustls::QuicServerConfig,
-    frame::FrameStruct,
     transport_parameters::TransportParameters,
 };
 mod util;
@@ -1382,7 +1381,7 @@ fn rebinding_policy_revocation_preserves_coalesced_stream_data() {
         chunks.next(usize::MAX).unwrap().unwrap().bytes.as_ref(),
         payload
     );
-    chunks.finalize();
+    let _ = chunks.finalize();
 
     // A protected response on the old socket cannot validate a local socket change.
     policy.allowed.store(true, Ordering::Release);
@@ -2078,6 +2077,124 @@ fn datagram_send_recv() {
 }
 
 #[test]
+fn datagram_1418_fits_single_1452_mtu_packet() {
+    let _guard = subscribe();
+    let mut client_cfg = client_config();
+    client_cfg.transport = Arc::new(TransportConfig {
+        initial_mtu: 1452,
+        mtu_discovery_config: None,
+        ..TransportConfig::default()
+    });
+    let server_cfg = ServerConfig {
+        transport: Arc::new(TransportConfig {
+            initial_mtu: 1452,
+            mtu_discovery_config: None,
+            ..TransportConfig::default()
+        }),
+        ..server_config()
+    };
+    let mut pair = Pair::new(Default::default(), server_cfg);
+    let (client_ch, server_ch) = pair.connect_with(client_cfg);
+
+    let max_size = pair.client_datagrams(client_ch).max_size().unwrap();
+    assert_eq!(max_size, 1420);
+    assert!(max_size >= 1418);
+
+    // 1. Standard queued DATAGRAM path transmits a 1418 B payload in a single <= 1452 B UDP packet.
+    let payload = Bytes::from(vec![0x5Au8; 1418]);
+    pair.client_datagrams(client_ch)
+        .send(payload.clone(), false)
+        .unwrap();
+    let mut wire = Vec::new();
+    let now = pair.time;
+    let transmit = pair
+        .client_conn_mut(client_ch)
+        .poll_transmit(now, 1, &mut wire)
+        .expect("datagram must be transmitted");
+    assert!(transmit.size <= 1452, "wire packet {} > 1452", transmit.size);
+    assert_eq!(wire.len(), transmit.size);
+    assert!(
+        pair.client_conn_mut(client_ch)
+            .poll_transmit(now, 1, &mut Vec::new())
+            .is_none(),
+        "datagram must fit in one single QUIC packet"
+    );
+    pair.server.inbound.push_back((
+        now + pair.latency,
+        transmit.ecn,
+        BytesMut::from(wire.as_slice()),
+    ));
+    pair.drive();
+    assert_eq!(pair.server_datagrams(server_ch).recv().unwrap(), payload);
+
+    // 2. Fast seal path (`seal_application_datagrams`) also seals a 1418 B payload into 1 <= 1452 B packet.
+    let fast_payload = Bytes::from(vec![0xA5u8; 1418]);
+    let mut payloads = std::collections::VecDeque::from([fast_payload.clone()]);
+    let mut packets = Vec::new();
+    let now = pair.time;
+    pair.client_conn_mut(client_ch)
+        .seal_application_datagrams(now, &mut payloads, &mut packets);
+    assert!(payloads.is_empty());
+    assert_eq!(packets.len(), 1);
+    assert!(packets[0].len() <= 1452);
+    pair.server.inbound.push_back((
+        now + pair.latency,
+        None,
+        BytesMut::from(packets[0].as_ref()),
+    ));
+    pair.drive();
+    assert_eq!(pair.server_datagrams(server_ch).recv().unwrap(), fast_payload);
+}
+
+#[test]
+fn bbr_first_ack_uses_measured_rtt_and_ack_only_does_not_pollute_pacing() {
+    let _guard = subscribe();
+    let mut pair = Pair::default();
+    pair.latency = Duration::from_millis(1); // 2 ms real RTT vs 333 ms initial_rtt
+    let mut config = client_config();
+    config.transport = Arc::new(TransportConfig {
+        congestion_controller_factory: Arc::new(congestion::BbrConfig::default()),
+        ..TransportConfig::default()
+    });
+    let (client_ch, server_ch) = pair.connect_with(config);
+
+    // After handshake at 2 ms RTT, BBR must NOT be pinned to initial_rtt = 333 ms (~288 kbps).
+    // Even init_cwnd (12_000 B) / 2 ms * 2.885 * 8 > 100 Mbps!
+    let client_pacing_bps = pair
+        .client_conn_mut(client_ch)
+        .stats()
+        .path
+        .pacing_rate
+        .unwrap();
+    assert!(
+        client_pacing_bps > 50_000_000,
+        "expected BBR pacing rate based on 2 ms RTT, got {client_pacing_bps} bps"
+    );
+
+    // Idle for 2 seconds, have server send a ping so client sends an ACK-only packet, then send data.
+    pair.time += Duration::from_secs(2);
+    pair.server_conn_mut(server_ch).ping();
+    pair.drive();
+    // Now idle another 2 seconds and transmit a burst from client; ACK-only packet must not have
+    // poisoned BandwidthEstimation::in_flight / first_sent_time across the idle period.
+    pair.time += Duration::from_secs(2);
+    let stream = pair.client_conn_mut(client_ch).streams().open(Dir::Uni).unwrap();
+    let data = vec![0x42u8; 64 * 1024];
+    pair.client_send(client_ch, stream).write(&data).unwrap();
+    pair.drive();
+    let post_idle_pacing_bps = pair
+        .client_conn_mut(client_ch)
+        .stats()
+        .path
+        .pacing_rate
+        .unwrap();
+    assert!(
+        post_idle_pacing_bps > 50_000_000,
+        "ACK-only packet polluted BBR bandwidth/pacing after idle: {post_idle_pacing_bps} bps"
+    );
+}
+
+#[test]
 fn datagram_queue_timer_pauses_admission_and_drain_wakes_sender() {
     let mut pair = Pair::default();
     let mut config = client_config();
@@ -2268,7 +2385,7 @@ fn datagram_recv_buffer_overflow() {
     assert_matches!(pair.server_conn_mut(server_ch).poll(), None);
     assert_eq!(
         pair.client_conn_mut(client_ch).datagrams().max_size(),
-        Some(WINDOW - Datagram::SIZE_BOUND)
+        Some(Datagram::max_payload_len(WINDOW as u64) as usize)
     );
 
     const DATA1: &[u8] = &[0xAB; (WINDOW / 3) + 1];

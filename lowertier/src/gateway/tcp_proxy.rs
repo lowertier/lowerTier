@@ -10,11 +10,15 @@ use pnet::packet::ipv4::{Ipv4Packet, MutableIpv4Packet};
 use pnet::packet::tcp::{MutableTcpPacket, TcpPacket};
 use quanta::Instant;
 use socket2::{SockRef, TcpKeepalive};
+use std::future::Future;
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, SocketAddrV4};
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::{Arc, Weak};
+use std::task::{Context as TaskContext, Poll, ready};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, copy_bidirectional};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::net::{TcpListener, TcpSocket, TcpStream};
 use tokio::sync::{Mutex, mpsc};
 use tokio::task::JoinSet;
@@ -80,6 +84,465 @@ enum ProxyTcpStream {
     SmolTcpStream(tokio_smoltcp::TcpStream),
 }
 
+const ADAPTIVE_COPY_INITIAL_BUF: usize = 8 * 1024;
+const ADAPTIVE_COPY_MEDIUM_BUF: usize = 32 * 1024;
+const ADAPTIVE_COPY_MAX_BUF: usize = 64 * 1024;
+const ADAPTIVE_COPY_MEDIUM_THRESHOLD: u64 = 64 * 1024;
+const ADAPTIVE_COPY_MAX_THRESHOLD: u64 = 256 * 1024;
+const ADAPTIVE_COPY_MAX_ITERS_PER_POLL: usize = 32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AdaptiveCopyStats {
+    a_to_b_bytes: u64,
+    b_to_a_bytes: u64,
+    a_to_b_buf_size: usize,
+    b_to_a_buf_size: usize,
+}
+
+struct AdaptiveCopyBuffer {
+    read_done: bool,
+    need_flush: bool,
+    pos: usize,
+    cap: usize,
+    amt: u64,
+    buf: Box<[u8]>,
+}
+
+impl AdaptiveCopyBuffer {
+    fn new() -> Self {
+        Self {
+            read_done: false,
+            need_flush: false,
+            pos: 0,
+            cap: 0,
+            amt: 0,
+            buf: vec![0u8; ADAPTIVE_COPY_INITIAL_BUF].into_boxed_slice(),
+        }
+    }
+
+    fn maybe_grow(&mut self) {
+        let target = if self.amt >= ADAPTIVE_COPY_MAX_THRESHOLD {
+            ADAPTIVE_COPY_MAX_BUF
+        } else if self.amt >= ADAPTIVE_COPY_MEDIUM_THRESHOLD {
+            ADAPTIVE_COPY_MEDIUM_BUF
+        } else {
+            ADAPTIVE_COPY_INITIAL_BUF
+        };
+        if target > self.buf.len() {
+            self.buf = vec![0u8; target].into_boxed_slice();
+        }
+    }
+
+    fn poll_copy<R, W>(
+        &mut self,
+        cx: &mut TaskContext<'_>,
+        mut reader: Pin<&mut R>,
+        mut writer: Pin<&mut W>,
+    ) -> Poll<io::Result<u64>>
+    where
+        R: AsyncRead + ?Sized,
+        W: AsyncWrite + ?Sized,
+    {
+        let mut iters = 0;
+        loop {
+            if self.pos == self.cap && !self.read_done {
+                if iters >= ADAPTIVE_COPY_MAX_ITERS_PER_POLL {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                iters += 1;
+                self.maybe_grow();
+                let me = &mut *self;
+                let mut read_buf = ReadBuf::new(&mut me.buf);
+                match reader.as_mut().poll_read(cx, &mut read_buf) {
+                    Poll::Ready(Ok(())) => {
+                        let n = read_buf.filled().len();
+                        if n == 0 {
+                            self.read_done = true;
+                        } else {
+                            self.pos = 0;
+                            self.cap = n;
+                        }
+                    }
+                    Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+                    Poll::Pending => {
+                        if self.need_flush {
+                            ready!(writer.as_mut().poll_flush(cx))?;
+                            self.need_flush = false;
+                        }
+                        return Poll::Pending;
+                    }
+                }
+            }
+
+            while self.pos < self.cap {
+                let i = ready!(
+                    writer
+                        .as_mut()
+                        .poll_write(cx, &self.buf[self.pos..self.cap])
+                )?;
+                if i == 0 {
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "write zero byte into writer",
+                    )));
+                }
+                self.pos += i;
+                self.amt += i as u64;
+                self.need_flush = true;
+            }
+
+            if self.pos == self.cap && self.read_done {
+                ready!(writer.as_mut().poll_flush(cx))?;
+                return Poll::Ready(Ok(self.amt));
+            }
+        }
+    }
+}
+
+enum TransferState {
+    Running(AdaptiveCopyBuffer),
+    ShuttingDown { amt: u64, buf_size: usize },
+    Done { amt: u64, buf_size: usize },
+}
+
+fn transfer_one_direction<A, B>(
+    cx: &mut TaskContext<'_>,
+    state: &mut TransferState,
+    r: &mut A,
+    w: &mut B,
+) -> Poll<io::Result<(u64, usize)>>
+where
+    A: AsyncRead + AsyncWrite + Unpin + ?Sized,
+    B: AsyncRead + AsyncWrite + Unpin + ?Sized,
+{
+    let mut r = Pin::new(r);
+    let mut w = Pin::new(w);
+
+    loop {
+        match state {
+            TransferState::Running(buf) => {
+                let count = ready!(buf.poll_copy(cx, r.as_mut(), w.as_mut()))?;
+                let buf_size = buf.buf.len();
+                *state = TransferState::ShuttingDown {
+                    amt: count,
+                    buf_size,
+                };
+            }
+            TransferState::ShuttingDown { amt, buf_size } => {
+                ready!(w.as_mut().poll_shutdown(cx))?;
+                let done = (*amt, *buf_size);
+                *state = TransferState::Done {
+                    amt: done.0,
+                    buf_size: done.1,
+                };
+            }
+            TransferState::Done { amt, buf_size } => {
+                return Poll::Ready(Ok((*amt, *buf_size)));
+            }
+        }
+    }
+}
+
+struct CopyBidirectionalAdaptive<'a, A: ?Sized, B: ?Sized> {
+    a: &'a mut A,
+    b: &'a mut B,
+    a_to_b: TransferState,
+    b_to_a: TransferState,
+}
+
+impl<A, B> Future for CopyBidirectionalAdaptive<'_, A, B>
+where
+    A: AsyncRead + AsyncWrite + Unpin + ?Sized,
+    B: AsyncRead + AsyncWrite + Unpin + ?Sized,
+{
+    type Output = io::Result<AdaptiveCopyStats>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        let Self {
+            a,
+            b,
+            a_to_b,
+            b_to_a,
+        } = &mut *self;
+
+        let ab_poll = transfer_one_direction(cx, a_to_b, &mut *a, &mut *b);
+        let ba_poll = transfer_one_direction(cx, b_to_a, &mut *b, &mut *a);
+
+        let ab_done = match ab_poll {
+            Poll::Ready(Ok(val)) => Some(val),
+            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+            Poll::Pending => None,
+        };
+        let ba_done = match ba_poll {
+            Poll::Ready(Ok(val)) => Some(val),
+            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+            Poll::Pending => None,
+        };
+
+        match (ab_done, ba_done) {
+            (Some((a_to_b_bytes, a_to_b_buf_size)), Some((b_to_a_bytes, b_to_a_buf_size))) => {
+                Poll::Ready(Ok(AdaptiveCopyStats {
+                    a_to_b_bytes,
+                    b_to_a_bytes,
+                    a_to_b_buf_size,
+                    b_to_a_buf_size,
+                }))
+            }
+            _ => Poll::Pending,
+        }
+    }
+}
+
+async fn copy_bidirectional_adaptive_with_stats<A, B>(
+    a: &mut A,
+    b: &mut B,
+) -> io::Result<AdaptiveCopyStats>
+where
+    A: AsyncRead + AsyncWrite + Unpin + ?Sized,
+    B: AsyncRead + AsyncWrite + Unpin + ?Sized,
+{
+    CopyBidirectionalAdaptive {
+        a,
+        b,
+        a_to_b: TransferState::Running(AdaptiveCopyBuffer::new()),
+        b_to_a: TransferState::Running(AdaptiveCopyBuffer::new()),
+    }
+    .await
+}
+
+async fn copy_bidirectional_adaptive<A, B>(a: &mut A, b: &mut B) -> io::Result<(u64, u64)>
+where
+    A: AsyncRead + AsyncWrite + Unpin + ?Sized,
+    B: AsyncRead + AsyncWrite + Unpin + ?Sized,
+{
+    let stats = copy_bidirectional_adaptive_with_stats(a, b).await?;
+    Ok((stats.a_to_b_bytes, stats.b_to_a_bytes))
+}
+
+#[cfg(target_os = "linux")]
+mod linux_splice {
+    use std::io;
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    use tokio::io::{AsyncWriteExt, Interest};
+    use tokio::net::TcpStream;
+
+    const SPLICE_CHUNK_SIZE: usize = 64 * 1024;
+
+    struct SplicePipe {
+        read: OwnedFd,
+        write: OwnedFd,
+        buffered: usize,
+    }
+
+    impl SplicePipe {
+        fn new() -> io::Result<Self> {
+            let mut fds = [0 as nix::libc::c_int; 2];
+            let ret = unsafe {
+                nix::libc::pipe2(
+                    fds.as_mut_ptr(),
+                    nix::libc::O_NONBLOCK | nix::libc::O_CLOEXEC,
+                )
+            };
+            if ret < 0 {
+                return Err(io::Error::last_os_error());
+            }
+            // SAFETY: pipe2 initialized both descriptors on success.
+            let read = unsafe { OwnedFd::from_raw_fd(fds[0]) };
+            let write = unsafe { OwnedFd::from_raw_fd(fds[1]) };
+            Ok(Self {
+                read,
+                write,
+                buffered: 0,
+            })
+        }
+
+        fn drain_buffered(&mut self) -> io::Result<Vec<u8>> {
+            let expected = self.buffered;
+            if expected == 0 {
+                return Ok(Vec::new());
+            }
+            let mut buf = vec![0u8; expected];
+            let mut read_total = 0;
+            while read_total < expected {
+                let n = unsafe {
+                    nix::libc::read(
+                        self.read.as_raw_fd(),
+                        buf[read_total..].as_mut_ptr().cast(),
+                        expected - read_total,
+                    )
+                };
+                if n > 0 {
+                    read_total += n as usize;
+                } else if n == 0 {
+                    break;
+                } else {
+                    let err = io::Error::last_os_error();
+                    if err.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    if err.kind() == io::ErrorKind::WouldBlock {
+                        break;
+                    }
+                    return Err(err);
+                }
+            }
+            buf.truncate(read_total);
+            self.buffered = 0;
+            Ok(buf)
+        }
+    }
+
+    enum SpliceError {
+        Unsupported,
+        Io(io::Error),
+    }
+
+    fn is_splice_unsupported(err: &io::Error) -> bool {
+        matches!(
+            err.raw_os_error(),
+            Some(nix::libc::ENOSYS | nix::libc::EINVAL | nix::libc::EPERM)
+        )
+    }
+
+    fn splice_once(fd_in: RawFd, fd_out: RawFd, len: usize) -> io::Result<usize> {
+        loop {
+            let n = unsafe {
+                nix::libc::splice(
+                    fd_in,
+                    std::ptr::null_mut(),
+                    fd_out,
+                    std::ptr::null_mut(),
+                    len,
+                    nix::libc::SPLICE_F_MOVE | nix::libc::SPLICE_F_NONBLOCK,
+                )
+            };
+            if n >= 0 {
+                return Ok(n as usize);
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(err);
+        }
+    }
+
+    fn shutdown_write_fd(fd: RawFd) -> io::Result<()> {
+        let ret = unsafe { nix::libc::shutdown(fd, nix::libc::SHUT_WR) };
+        if ret == 0 {
+            Ok(())
+        } else {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() == Some(nix::libc::ENOTCONN) {
+                Ok(())
+            } else {
+                Err(err)
+            }
+        }
+    }
+
+    async fn splice_one_direction(
+        src: &TcpStream,
+        dst: &TcpStream,
+        pipe: &mut SplicePipe,
+    ) -> Result<u64, SpliceError> {
+        let src_fd = src.as_raw_fd();
+        let dst_fd = dst.as_raw_fd();
+        let pipe_r = pipe.read.as_raw_fd();
+        let pipe_w = pipe.write.as_raw_fd();
+        let mut total = 0u64;
+
+        loop {
+            // The pipe is drained to zero before refilling, so EAGAIN from
+            // splicing `src -> pipe_w` reliably reflects `src` readability.
+            debug_assert_eq!(pipe.buffered, 0);
+            let moved = loop {
+                src.readable().await.map_err(SpliceError::Io)?;
+                match src.try_io(Interest::READABLE, || {
+                    splice_once(src_fd, pipe_w, SPLICE_CHUNK_SIZE)
+                }) {
+                    Ok(0) => {
+                        shutdown_write_fd(dst_fd).map_err(SpliceError::Io)?;
+                        return Ok(total);
+                    }
+                    Ok(n) => break n,
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                    Err(e) if is_splice_unsupported(&e) => return Err(SpliceError::Unsupported),
+                    Err(e) => return Err(SpliceError::Io(e)),
+                }
+            };
+            pipe.buffered = moved;
+
+            // Drain all buffered bytes before polling `src` again so EAGAIN
+            // from splicing `pipe_r -> dst` reliably reflects `dst` writability.
+            while pipe.buffered > 0 {
+                dst.writable().await.map_err(SpliceError::Io)?;
+                let to_write = pipe.buffered;
+                match dst.try_io(Interest::WRITABLE, || splice_once(pipe_r, dst_fd, to_write)) {
+                    Ok(0) => {
+                        return Err(SpliceError::Io(io::Error::new(
+                            io::ErrorKind::WriteZero,
+                            "splice wrote zero bytes into destination socket",
+                        )));
+                    }
+                    Ok(n) => {
+                        pipe.buffered -= n;
+                        total += n as u64;
+                    }
+                    Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                    Err(e) if is_splice_unsupported(&e) => return Err(SpliceError::Unsupported),
+                    Err(e) => return Err(SpliceError::Io(e)),
+                }
+            }
+        }
+    }
+
+    pub(super) async fn copy_bidirectional_splice_or_fallback(
+        a: &mut TcpStream,
+        b: &mut TcpStream,
+    ) -> io::Result<(u64, u64)> {
+        let (mut pipe_ab, mut pipe_ba) = match (SplicePipe::new(), SplicePipe::new()) {
+            (Ok(ab), Ok(ba)) => (ab, ba),
+            (Err(err), _) | (_, Err(err)) if is_splice_unsupported(&err) => {
+                return super::copy_bidirectional_adaptive(a, b).await;
+            }
+            (Err(err), _) | (_, Err(err)) => return Err(err),
+        };
+
+        let splice_result = {
+            let a_ref: &TcpStream = &*a;
+            let b_ref: &TcpStream = &*b;
+            tokio::try_join!(
+                splice_one_direction(a_ref, b_ref, &mut pipe_ab),
+                splice_one_direction(b_ref, a_ref, &mut pipe_ba),
+            )
+        };
+
+        match splice_result {
+            Ok(counts) => Ok(counts),
+            Err(SpliceError::Io(err)) => Err(err),
+            Err(SpliceError::Unsupported) => {
+                let pending_ab = pipe_ab.drain_buffered()?;
+                let pending_ba = pipe_ba.drain_buffered()?;
+                drop(pipe_ab);
+                drop(pipe_ba);
+                if !pending_ab.is_empty() {
+                    b.write_all(&pending_ab).await?;
+                }
+                if !pending_ba.is_empty() {
+                    a.write_all(&pending_ba).await?;
+                }
+                let (ab_rest, ba_rest) = super::copy_bidirectional_adaptive(a, b).await?;
+                Ok((
+                    ab_rest + pending_ab.len() as u64,
+                    ba_rest + pending_ba.len() as u64,
+                ))
+            }
+        }
+    }
+}
+
 impl ProxyTcpStream {
     pub fn set_nodelay(&self, nodelay: bool) -> Result<()> {
         match self {
@@ -106,18 +569,22 @@ impl ProxyTcpStream {
         }
     }
 
-    pub async fn copy_bidirectional<D: AsyncRead + AsyncWrite + Unpin>(
-        &mut self,
-        dst: &mut D,
-    ) -> Result<()> {
+    pub async fn copy_bidirectional(&mut self, dst: &mut TcpStream) -> Result<()> {
         match self {
             Self::KernelTcpStream(stream) => {
-                copy_bidirectional(stream, dst).await?;
+                #[cfg(target_os = "linux")]
+                {
+                    linux_splice::copy_bidirectional_splice_or_fallback(stream, dst).await?;
+                }
+                #[cfg(not(target_os = "linux"))]
+                {
+                    copy_bidirectional_adaptive(stream, dst).await?;
+                }
                 Ok(())
             }
             #[cfg(feature = "smoltcp")]
             Self::SmolTcpStream(stream) => {
-                copy_bidirectional(stream, dst).await?;
+                copy_bidirectional_adaptive(stream, dst).await?;
                 Ok(())
             }
         }
@@ -328,6 +795,7 @@ impl NicPacketFilter for TcpProxy {
         if tcp_packet.get_source() != self.get_local_port() {
             return false;
         }
+        let is_tcp_syn = tcp_packet.get_flags() & pnet::packet::tcp::TcpFlags::SYN != 0;
 
         let mut dst_addr = SocketAddr::V4(SocketAddrV4::new(
             ip_packet.get_destination(),
@@ -380,6 +848,9 @@ impl NicPacketFilter for TcpProxy {
             nat_entry.real_dst.port(),
             destination_port,
         );
+        if is_tcp_syn {
+            Self::clamp_tcp_syn_mss(&mut ip_packet, self.effective_overlay_mtu());
+        }
 
         tracing::trace!(dst_addr = ?dst_addr, nat_entry = ?nat_entry, packet = ?ip_packet, "tcp packet after modified");
 
@@ -463,6 +934,25 @@ impl TcpProxy {
         self.peer_manager.upgrade()
     }
 
+    fn rfc1624_replace(sum: &mut u32, old: u16, new: u16) {
+        *sum += u32::from(!old) + u32::from(new);
+    }
+
+    fn rfc1624_finish(mut sum: u32) -> u16 {
+        while sum >> 16 != 0 {
+            sum = (sum & 0xffff) + (sum >> 16);
+        }
+        !(sum as u16)
+    }
+
+    fn effective_overlay_mtu(&self) -> u16 {
+        let mtu = self.global_ctx.get_flags().mtu;
+        if mtu == 0 {
+            return 0;
+        }
+        mtu.saturating_sub(20).clamp(576, u32::from(u16::MAX)) as u16
+    }
+
     // RFC 1624: update the header and pseudo-header words without rescanning
     // the TCP payload. An invalid incoming checksum remains invalid.
     fn rewrite_tcp_packet(
@@ -472,15 +962,6 @@ impl TcpProxy {
         source_port: u16,
         destination_port: u16,
     ) {
-        fn replace(sum: &mut u32, old: u16, new: u16) {
-            *sum += u32::from(!old) + u32::from(new);
-        }
-        fn finish(mut sum: u32) -> u16 {
-            while sum >> 16 != 0 {
-                sum = (sum & 0xffff) + (sum >> 16);
-            }
-            !(sum as u16)
-        }
         let old_source = ip.get_source().octets();
         let old_destination = ip.get_destination().octets();
         let mut address_delta = 0_u32;
@@ -489,24 +970,109 @@ impl TcpProxy {
             (old_destination, destination.octets()),
         ] {
             for offset in [0, 2] {
-                replace(
+                Self::rfc1624_replace(
                     &mut address_delta,
                     u16::from_be_bytes([old[offset], old[offset + 1]]),
                     u16::from_be_bytes([new[offset], new[offset + 1]]),
                 );
             }
         }
-        let ip_checksum = finish(u32::from(!ip.get_checksum()) + address_delta);
+        let ip_checksum = Self::rfc1624_finish(u32::from(!ip.get_checksum()) + address_delta);
         ip.set_source(source);
         ip.set_destination(destination);
         ip.set_checksum(ip_checksum);
         let mut tcp = MutableTcpPacket::new(ip.payload_mut()).unwrap();
         let mut tcp_sum = u32::from(!tcp.get_checksum()) + address_delta;
-        replace(&mut tcp_sum, tcp.get_source(), source_port);
-        replace(&mut tcp_sum, tcp.get_destination(), destination_port);
+        Self::rfc1624_replace(&mut tcp_sum, tcp.get_source(), source_port);
+        Self::rfc1624_replace(&mut tcp_sum, tcp.get_destination(), destination_port);
         tcp.set_source(source_port);
         tcp.set_destination(destination_port);
-        tcp.set_checksum(finish(tcp_sum));
+        tcp.set_checksum(Self::rfc1624_finish(tcp_sum));
+    }
+
+    // Clamp TCP MSS on SYN / SYN-ACK packets to fit inside the overlay MTU and
+    // update the TCP checksum incrementally via RFC 1624 without rescanning.
+    fn clamp_tcp_syn_mss(ip: &mut MutableIpv4Packet<'_>, effective_mtu: u16) {
+        const TCP_MIN_HEADER_LEN: usize = 20;
+        const TCP_MIN_MSS: u16 = 536;
+        const TCP_OPT_EOL: u8 = 0;
+        const TCP_OPT_NOP: u8 = 1;
+        const TCP_OPT_MSS: u8 = 2;
+        const TCP_OPT_MSS_LEN: usize = 4;
+
+        if effective_mtu == 0 || ip.get_next_level_protocol() != IpNextHeaderProtocols::Tcp {
+            return;
+        }
+        let ip_hdr_len = usize::from(ip.get_header_length()) * 4;
+        if ip_hdr_len < 20 || ip_hdr_len > ip.packet().len() {
+            return;
+        }
+        let max_mss = effective_mtu
+            .saturating_sub((ip_hdr_len + TCP_MIN_HEADER_LEN) as u16)
+            .max(TCP_MIN_MSS);
+
+        let tcp_bytes = ip.payload_mut();
+        if tcp_bytes.len() < TCP_MIN_HEADER_LEN {
+            return;
+        }
+        let Some(tcp) = TcpPacket::new(tcp_bytes) else {
+            return;
+        };
+        if tcp.get_flags() & pnet::packet::tcp::TcpFlags::SYN == 0 {
+            return;
+        }
+        let tcp_hdr_len = usize::from(tcp.get_data_offset()) * 4;
+        if tcp_hdr_len <= TCP_MIN_HEADER_LEN || tcp_hdr_len > tcp_bytes.len() {
+            return;
+        }
+        let old_checksum = tcp.get_checksum();
+
+        let options = &mut tcp_bytes[TCP_MIN_HEADER_LEN..tcp_hdr_len];
+        let mut i = 0;
+        while i < options.len() {
+            match options[i] {
+                TCP_OPT_EOL => return,
+                TCP_OPT_NOP => {
+                    i += 1;
+                }
+                TCP_OPT_MSS => {
+                    if i + TCP_OPT_MSS_LEN > options.len()
+                        || usize::from(options[i + 1]) != TCP_OPT_MSS_LEN
+                    {
+                        return;
+                    }
+                    let current_mss = u16::from_be_bytes([options[i + 2], options[i + 3]]);
+                    if current_mss <= max_mss {
+                        return;
+                    }
+                    options[i + 2..i + 4].copy_from_slice(&max_mss.to_be_bytes());
+                    let mut tcp_sum = u32::from(!old_checksum);
+                    // Options start at byte offset 20 (even). When `i + 2` is odd,
+                    // the 2-byte MSS straddles two 16-bit checksum words; swapping
+                    // bytes computes the exact 1's-complement delta across both.
+                    let (old_word, new_word) = if (i + 2) % 2 == 0 {
+                        (current_mss, max_mss)
+                    } else {
+                        (current_mss.swap_bytes(), max_mss.swap_bytes())
+                    };
+                    Self::rfc1624_replace(&mut tcp_sum, old_word, new_word);
+                    let new_checksum = Self::rfc1624_finish(tcp_sum);
+                    let mut tcp_mut = MutableTcpPacket::new(tcp_bytes).unwrap();
+                    tcp_mut.set_checksum(new_checksum);
+                    return;
+                }
+                _ => {
+                    if i + 2 > options.len() {
+                        return;
+                    }
+                    let opt_len = usize::from(options[i + 1]);
+                    if opt_len < 2 || i + opt_len > options.len() {
+                        return;
+                    }
+                    i += opt_len;
+                }
+            }
+        }
     }
 
     pub async fn start(self: &Arc<Self>, add_pipeline: bool) -> Result<()> {
@@ -590,7 +1156,8 @@ impl TcpProxy {
                 .store(8899, std::sync::atomic::Ordering::Relaxed);
 
             let mut cap = smoltcp::phy::DeviceCapabilities::default();
-            cap.max_transmission_unit = 1280;
+            cap.max_transmission_unit =
+                self.global_ctx.get_flags().mtu.saturating_sub(20).max(1280) as usize;
             cap.medium = smoltcp::phy::Medium::Ip;
             let (dev, stack_sink, mut stack_stream) = channel_device::ChannelDevice::new(cap);
 
@@ -598,8 +1165,17 @@ impl TcpProxy {
                 self.smoltcp_stack_receiver.lock().await.take().unwrap();
             self.tasks.lock().unwrap().spawn(async move {
                 while let Some(packet) = smoltcp_stack_receiver.recv().await {
+                    let mut batch = PacketBatch::new();
                     tracing::trace!(?packet, "receive from peer send to smoltcp packet");
-                    if let Err(e) = stack_sink.send(Ok(PacketBatch::singleton(packet))).await {
+                    batch.try_push(packet).expect("the new batch has capacity");
+                    while batch.len() < crate::tunnel::batch::MAX_PACKET_BATCH_SIZE {
+                        let Ok(packet) = smoltcp_stack_receiver.try_recv() else {
+                            break;
+                        };
+                        tracing::trace!(?packet, "receive from peer send to smoltcp packet");
+                        batch.try_push(packet).expect("the batch has capacity");
+                    }
+                    if let Err(e) = stack_sink.send(Ok(batch)).await {
                         tracing::error!("send to smoltcp stack failed: {:?}", e);
                     }
                 }
@@ -648,8 +1224,8 @@ impl TcpProxy {
                         .unwrap(),
                     vec![format!("{}", self.get_local_ip().unwrap()).parse().unwrap()],
                     Some(BufferSize {
-                        tcp_rx_size: 1024 * 16,
-                        tcp_tx_size: 1024 * 16,
+                        tcp_rx_size: 64 * 1024,
+                        tcp_tx_size: 64 * 1024,
                         ..Default::default()
                     }),
                 ),
@@ -1029,6 +1605,9 @@ impl TcpProxy {
             source_port,
             self.get_local_port(),
         );
+        if is_tcp_syn {
+            Self::clamp_tcp_syn_mss(&mut ip_packet, self.effective_overlay_mtu());
+        }
 
         tracing::trace!(?source, ?ipv4_addr, ?packet, "tcp packet after modified");
 
@@ -1125,5 +1704,235 @@ mod rewrite_tests {
                 assert_eq!(&tcp.payload(), &vec![0x5a; payload_len].as_slice());
             }
         }
+    }
+
+    fn build_tcp_ipv4_packet(
+        source: Ipv4Addr,
+        destination: Ipv4Addr,
+        flags: u8,
+        options: &[u8],
+        payload: &[u8],
+    ) -> Vec<u8> {
+        assert_eq!(options.len() % 4, 0);
+        let tcp_len = 20 + options.len() + payload.len();
+        let total_len = 20 + tcp_len;
+        let mut data = vec![0u8; total_len];
+        let mut ip = MutableIpv4Packet::new(&mut data).unwrap();
+        ip.set_version(4);
+        ip.set_header_length(5);
+        ip.set_total_length(total_len as u16);
+        ip.set_next_level_protocol(IpNextHeaderProtocols::Tcp);
+        ip.set_source(source);
+        ip.set_destination(destination);
+        let tcp_bytes = ip.payload_mut();
+        {
+            let mut tcp = MutableTcpPacket::new(tcp_bytes).unwrap();
+            tcp.set_data_offset(((20 + options.len()) / 4) as u8);
+            tcp.set_source(40000);
+            tcp.set_destination(443);
+            tcp.set_flags(flags);
+        }
+        tcp_bytes[20..20 + options.len()].copy_from_slice(options);
+        tcp_bytes[20 + options.len()..].copy_from_slice(payload);
+        {
+            let mut tcp = MutableTcpPacket::new(tcp_bytes).unwrap();
+            let csum = pnet::packet::tcp::ipv4_checksum(&tcp.to_immutable(), &source, &destination);
+            tcp.set_checksum(csum);
+        }
+        ip.set_checksum(pnet::packet::ipv4::checksum(&ip.to_immutable()));
+        data
+    }
+
+    fn read_tcp_mss_option(packet: &[u8]) -> Option<u16> {
+        let ip = Ipv4Packet::new(packet)?;
+        let tcp_bytes = ip.payload();
+        let tcp = TcpPacket::new(tcp_bytes)?;
+        let hdr_len = usize::from(tcp.get_data_offset()) * 4;
+        let options = &tcp_bytes[20..hdr_len];
+        let mut i = 0;
+        while i < options.len() {
+            match options[i] {
+                0 => return None,
+                1 => i += 1,
+                2 if i + 4 <= options.len() && options[i + 1] == 4 => {
+                    return Some(u16::from_be_bytes([options[i + 2], options[i + 3]]));
+                }
+                _ => {
+                    if i + 2 > options.len() {
+                        return None;
+                    }
+                    let len = usize::from(options[i + 1]);
+                    if len < 2 || i + len > options.len() {
+                        return None;
+                    }
+                    i += len;
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn clamp_tcp_syn_mss_clamps_aligned_and_unaligned_and_preserves_checksums() {
+        let src = Ipv4Addr::new(10, 0, 0, 1);
+        let dst = Ipv4Addr::new(10, 0, 0, 2);
+        let syn = pnet::packet::tcp::TcpFlags::SYN;
+        let syn_ack = pnet::packet::tcp::TcpFlags::SYN | pnet::packet::tcp::TcpFlags::ACK;
+        let ack = pnet::packet::tcp::TcpFlags::ACK;
+
+        // 1) Aligned MSS=1460 on SYN with MTU=1360 -> clamps to 1320.
+        let aligned_opts = [2, 4, 0x05, 0xb4, 4, 2, 1, 1];
+        for flags in [syn, syn_ack] {
+            let mut pkt = build_tcp_ipv4_packet(src, dst, flags, &aligned_opts, &[]);
+            let mut ip = MutableIpv4Packet::new(&mut pkt).unwrap();
+            TcpProxy::clamp_tcp_syn_mss(&mut ip, 1360);
+            assert_eq!(read_tcp_mss_option(&pkt), Some(1320));
+            let ip_ro = Ipv4Packet::new(&pkt).unwrap();
+            let tcp = TcpPacket::new(ip_ro.payload()).unwrap();
+            assert_eq!(
+                tcp.get_checksum(),
+                pnet::packet::tcp::ipv4_checksum(&tcp, &src, &dst)
+            );
+            assert_eq!(ip_ro.get_checksum(), pnet::packet::ipv4::checksum(&ip_ro));
+        }
+
+        // 2) Unaligned MSS=1460 preceded by a single NOP -> clamps to 1320 with valid checksum.
+        let unaligned_opts = [1, 2, 4, 0x05, 0xb4, 1, 1, 0];
+        let mut pkt = build_tcp_ipv4_packet(src, dst, syn, &unaligned_opts, b"syn-data");
+        let mut ip = MutableIpv4Packet::new(&mut pkt).unwrap();
+        TcpProxy::clamp_tcp_syn_mss(&mut ip, 1360);
+        assert_eq!(read_tcp_mss_option(&pkt), Some(1320));
+        let ip_ro = Ipv4Packet::new(&pkt).unwrap();
+        let tcp = TcpPacket::new(ip_ro.payload()).unwrap();
+        assert_eq!(
+            tcp.get_checksum(),
+            pnet::packet::tcp::ipv4_checksum(&tcp, &src, &dst)
+        );
+
+        // 3) MSS already <= max_mss stays untouched.
+        let small_mss_opts = [2, 4, 0x04, 0xb0]; // 1200
+        let orig_small = build_tcp_ipv4_packet(src, dst, syn, &small_mss_opts, &[]);
+        let mut pkt = orig_small.clone();
+        let mut ip = MutableIpv4Packet::new(&mut pkt).unwrap();
+        TcpProxy::clamp_tcp_syn_mss(&mut ip, 1360);
+        assert_eq!(pkt, orig_small);
+
+        // 4) Non-SYN packet stays untouched even if options contain kind=2.
+        let orig_ack = build_tcp_ipv4_packet(src, dst, ack, &aligned_opts, b"hello");
+        let mut pkt = orig_ack.clone();
+        let mut ip = MutableIpv4Packet::new(&mut pkt).unwrap();
+        TcpProxy::clamp_tcp_syn_mss(&mut ip, 1360);
+        assert_eq!(pkt, orig_ack);
+
+        // 5) Very small effective MTU never clamps below 536.
+        let mut pkt = build_tcp_ipv4_packet(src, dst, syn, &aligned_opts, &[]);
+        let mut ip = MutableIpv4Packet::new(&mut pkt).unwrap();
+        TcpProxy::clamp_tcp_syn_mss(&mut ip, 400);
+        assert_eq!(read_tcp_mss_option(&pkt), Some(536));
+        let ip_ro = Ipv4Packet::new(&pkt).unwrap();
+        let tcp = TcpPacket::new(ip_ro.payload()).unwrap();
+        assert_eq!(
+            tcp.get_checksum(),
+            pnet::packet::tcp::ipv4_checksum(&tcp, &src, &dst)
+        );
+    }
+
+    #[tokio::test]
+    async fn copy_bidirectional_adaptive_grows_for_bulk_and_preserves_half_close() {
+        use tokio::io::AsyncReadExt;
+
+        // Small transfer stays at 8 KiB in both directions.
+        let (mut client_a, mut proxy_a) = tokio::io::duplex(16 * 1024);
+        let (mut proxy_b, mut server_b) = tokio::io::duplex(16 * 1024);
+        let small_req = vec![0x41u8; 4096];
+        let small_resp = vec![0x42u8; 2048];
+        let req_clone = small_req.clone();
+        let resp_clone = small_resp.clone();
+
+        let client_task = tokio::spawn(async move {
+            client_a.write_all(&req_clone).await.unwrap();
+            client_a.shutdown().await.unwrap();
+            let mut got = Vec::new();
+            client_a.read_to_end(&mut got).await.unwrap();
+            got
+        });
+        let server_task = tokio::spawn(async move {
+            let mut got = Vec::new();
+            server_b.read_to_end(&mut got).await.unwrap();
+            server_b.write_all(&resp_clone).await.unwrap();
+            server_b.shutdown().await.unwrap();
+            got
+        });
+
+        let stats = copy_bidirectional_adaptive_with_stats(&mut proxy_a, &mut proxy_b)
+            .await
+            .unwrap();
+        assert_eq!(server_task.await.unwrap(), small_req);
+        assert_eq!(client_task.await.unwrap(), small_resp);
+        assert_eq!(stats.a_to_b_bytes, small_req.len() as u64);
+        assert_eq!(stats.b_to_a_bytes, small_resp.len() as u64);
+        assert_eq!(stats.a_to_b_buf_size, ADAPTIVE_COPY_INITIAL_BUF);
+        assert_eq!(stats.b_to_a_buf_size, ADAPTIVE_COPY_INITIAL_BUF);
+
+        // Medium transfer (>=64 KiB, <256 KiB) grows to 32 KiB.
+        let (mut client_a, mut proxy_a) = tokio::io::duplex(32 * 1024);
+        let (mut proxy_b, mut server_b) = tokio::io::duplex(32 * 1024);
+        let med_payload: Vec<u8> = (0..(128 * 1024)).map(|i| (i % 199) as u8).collect();
+        let med_clone = med_payload.clone();
+        let client_task = tokio::spawn(async move {
+            client_a.write_all(&med_clone).await.unwrap();
+            client_a.shutdown().await.unwrap();
+            let mut got = Vec::new();
+            client_a.read_to_end(&mut got).await.unwrap();
+            got
+        });
+        let server_task = tokio::spawn(async move {
+            let mut got = Vec::new();
+            server_b.read_to_end(&mut got).await.unwrap();
+            server_b.shutdown().await.unwrap();
+            got
+        });
+        let stats = copy_bidirectional_adaptive_with_stats(&mut proxy_a, &mut proxy_b)
+            .await
+            .unwrap();
+        assert_eq!(server_task.await.unwrap(), med_payload);
+        assert!(client_task.await.unwrap().is_empty());
+        assert_eq!(stats.a_to_b_buf_size, ADAPTIVE_COPY_MEDIUM_BUF);
+        assert_eq!(stats.b_to_a_buf_size, ADAPTIVE_COPY_INITIAL_BUF);
+
+        // Bulk transfer (>256 KiB) in one direction grows to 64 KiB while small
+        // reply direction stays at 8 KiB, with clean half-close and exact bytes.
+        let (mut client_a, mut proxy_a) = tokio::io::duplex(64 * 1024);
+        let (mut proxy_b, mut server_b) = tokio::io::duplex(64 * 1024);
+        let bulk_payload: Vec<u8> = (0..(400 * 1024)).map(|i| (i % 251) as u8).collect();
+        let ack_reply = b"done-after-half-close".to_vec();
+        let bulk_clone = bulk_payload.clone();
+        let ack_clone = ack_reply.clone();
+
+        let client_task = tokio::spawn(async move {
+            client_a.write_all(&bulk_clone).await.unwrap();
+            client_a.shutdown().await.unwrap();
+            let mut got = Vec::new();
+            client_a.read_to_end(&mut got).await.unwrap();
+            got
+        });
+        let server_task = tokio::spawn(async move {
+            let mut got = Vec::new();
+            server_b.read_to_end(&mut got).await.unwrap();
+            // Only send reply after seeing clean half-close EOF from client.
+            server_b.write_all(&ack_clone).await.unwrap();
+            server_b.shutdown().await.unwrap();
+            got
+        });
+
+        let stats = copy_bidirectional_adaptive_with_stats(&mut proxy_a, &mut proxy_b)
+            .await
+            .unwrap();
+        assert_eq!(server_task.await.unwrap(), bulk_payload);
+        assert_eq!(client_task.await.unwrap(), ack_reply);
+        assert_eq!(stats.a_to_b_bytes, bulk_payload.len() as u64);
+        assert_eq!(stats.b_to_a_bytes, ack_reply.len() as u64);
+        assert_eq!(stats.a_to_b_buf_size, ADAPTIVE_COPY_MAX_BUF);
+        assert_eq!(stats.b_to_a_buf_size, ADAPTIVE_COPY_INITIAL_BUF);
     }
 }

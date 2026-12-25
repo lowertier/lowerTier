@@ -152,7 +152,6 @@ fn is_usable_public_ipv6_candidate_with_mode(
         && (testing
             || (!ip.is_loopback()
                 && !ip.is_unspecified()
-                && !ip.is_unique_local()
                 && !ip.is_unicast_link_local()
                 && !ip.is_multicast()))
 }

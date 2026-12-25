@@ -30,18 +30,34 @@ use crate::{
     tunnel::{
         PacketBatchSink, PacketBatchStream, StreamItem, Tunnel, TunnelError,
         batch::PacketBatch,
-        common::{FramedWriter, TunnelWrapper, ZCPacketToBytes},
         packet_def::{ZCPacket, ZCPacketType},
     },
 };
+
+#[cfg(any(
+    test,
+    not(any(target_os = "macos", target_os = "ios", target_os = "windows"))
+))]
+use crate::tunnel::common::ZCPacketToBytes;
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows")))]
+use crate::tunnel::common::{FramedWriter, TunnelWrapper};
 
 #[cfg(test)]
 use crate::peers::fabric::FabricPacket;
 #[cfg(test)]
 use crate::tunnel::batch::MAX_PACKET_BATCH_SIZE;
 
+#[cfg(any(
+    test,
+    not(any(target_os = "macos", target_os = "ios", target_os = "windows"))
+))]
 use byteorder::WriteBytesExt as _;
-use bytes::{Buf, BufMut, BytesMut};
+#[cfg(any(
+    test,
+    not(any(target_os = "macos", target_os = "ios", target_os = "windows"))
+))]
+use bytes::Buf;
+use bytes::{BufMut, BytesMut};
 use cidr::{Ipv4Inet, Ipv6Inet};
 #[cfg(test)]
 use futures::FutureExt;
@@ -53,11 +69,19 @@ use tokio::{
     sync::{Mutex, Notify},
     task::JoinSet,
 };
+#[cfg(any(
+    test,
+    not(any(target_os = "macos", target_os = "ios", target_os = "windows"))
+))]
 use tokio_util::bytes::Bytes;
 use tokio_util::sync::CancellationToken;
 #[cfg(target_os = "windows")]
 use tokio_util::task::AbortOnDropHandle;
 use tun::{AbstractDevice, AsyncDevice, Configuration, Layer};
+#[cfg(any(
+    test,
+    not(any(target_os = "macos", target_os = "ios", target_os = "windows"))
+))]
 use zerocopy::{NativeEndian, NetworkEndian};
 
 use super::tap_mac::TapMac;
@@ -347,6 +371,10 @@ impl Stream for TunStream {
     }
 }
 
+#[cfg(any(
+    test,
+    not(any(target_os = "macos", target_os = "ios", target_os = "windows"))
+))]
 #[derive(Debug, Clone, Copy, Default)]
 enum PacketProtocol {
     #[default]
@@ -356,6 +384,10 @@ enum PacketProtocol {
 }
 
 // Note: the protocol in the packet information header is platform dependent.
+#[cfg(any(
+    test,
+    not(any(target_os = "macos", target_os = "ios", target_os = "windows"))
+))]
 impl PacketProtocol {
     #[cfg(target_os = "linux")]
     fn into_pi_field(self) -> Result<u16, io::Error> {
@@ -384,6 +416,10 @@ impl PacketProtocol {
 }
 
 /// Infer the protocol based on the first nibble in the packet buffer.
+#[cfg(any(
+    test,
+    not(any(target_os = "macos", target_os = "ios", target_os = "windows"))
+))]
 fn infer_proto(buf: &[u8]) -> PacketProtocol {
     match buf[0] >> 4 {
         4 => PacketProtocol::IPv4,
@@ -392,10 +428,18 @@ fn infer_proto(buf: &[u8]) -> PacketProtocol {
     }
 }
 
+#[cfg(any(
+    test,
+    not(any(target_os = "macos", target_os = "ios", target_os = "windows"))
+))]
 struct TunZCPacketToBytes {
     has_packet_info: bool,
 }
 
+#[cfg(any(
+    test,
+    not(any(target_os = "macos", target_os = "ios", target_os = "windows"))
+))]
 impl TunZCPacketToBytes {
     pub fn new(has_packet_info: bool) -> Self {
         Self { has_packet_info }
@@ -414,6 +458,10 @@ impl TunZCPacketToBytes {
     }
 }
 
+#[cfg(any(
+    test,
+    not(any(target_os = "macos", target_os = "ios", target_os = "windows"))
+))]
 impl ZCPacketToBytes for TunZCPacketToBytes {
     fn zcpacket_into_bytes(&self, zc_packet: ZCPacket) -> Result<Bytes, TunnelError> {
         let payload_offset = zc_packet.payload_offset();
@@ -431,7 +479,7 @@ impl ZCPacketToBytes for TunZCPacketToBytes {
             inner
         };
 
-        tracing::debug!(?ret, ?payload_offset, "convert zc packet to tun packet");
+        tracing::trace!(?ret, ?payload_offset, "convert zc packet to tun packet");
 
         Ok(ret.into())
     }
@@ -532,17 +580,25 @@ impl VirtualNic {
 
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         {
-            let (stream, writer) =
-                crate::instance::darwin_tun::split_device(dev, payload_prefix_len, mtu)?;
-            let tunnel = TunnelWrapper::new(
-                stream,
-                FramedWriter::new_with_converter(writer, TunZCPacketToBytes::new(has_packet_info)),
-                None,
-            );
-            Ok(Box::new(tunnel))
+            Ok(crate::instance::darwin_tun::wrap_device(
+                dev,
+                has_packet_info,
+                payload_prefix_len,
+                mtu,
+            )?)
         }
 
-        #[cfg(not(any(target_os = "macos", target_os = "ios")))]
+        #[cfg(target_os = "windows")]
+        {
+            let _ = has_packet_info;
+            Ok(crate::instance::windows_tun::wrap_device(
+                dev,
+                payload_prefix_len,
+                mtu,
+            )?)
+        }
+
+        #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "windows")))]
         {
             let _ = mtu;
             let dev = AsyncDevice::new(dev)?;

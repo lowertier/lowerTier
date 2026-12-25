@@ -1,3 +1,11 @@
+#[cfg(target_os = "macos")]
+use std::{
+    ffi::{c_int, c_uint, c_void},
+    mem::MaybeUninit,
+    os::fd::AsRawFd,
+    ptr,
+    sync::atomic::{AtomicU8, Ordering},
+};
 use std::{
     future::Future,
     io,
@@ -13,6 +21,60 @@ use tokio::{
 };
 
 use super::{AsyncTimer, AsyncUdpSocket, Runtime, UdpPollHelper};
+
+#[cfg(target_os = "macos")]
+const DARWIN_BATCH_SIZE: usize = 32;
+#[cfg(target_os = "macos")]
+const DARWIN_IPPROTO_IP: c_int = 0;
+#[cfg(target_os = "macos")]
+const DARWIN_IP_TOS: c_int = 3;
+#[cfg(target_os = "macos")]
+const DARWIN_IPPROTO_IPV6: c_int = 41;
+#[cfg(target_os = "macos")]
+const DARWIN_IPV6_TCLASS: c_int = 36;
+#[cfg(target_os = "macos")]
+const DARWIN_ECN_UNSUPPORTED: u8 = u8::MAX;
+#[cfg(target_os = "macos")]
+const DARWIN_EINVAL: i32 = 22;
+#[cfg(target_os = "macos")]
+const DARWIN_EMSGSIZE: i32 = 40;
+#[cfg(target_os = "macos")]
+const DARWIN_ENOTSUP: i32 = 45;
+
+#[cfg(target_os = "macos")]
+#[derive(Copy, Clone)]
+#[repr(C)]
+struct DarwinIoVec {
+    base: *mut c_void,
+    len: usize,
+}
+
+// XNU `struct msghdr_x` ABI (`<sys/socket.h>`).
+#[cfg(target_os = "macos")]
+#[derive(Copy, Clone)]
+#[repr(C)]
+struct DarwinMsgHdrX {
+    msg_name: *mut c_void,
+    msg_namelen: u32,
+    msg_iov: *mut DarwinIoVec,
+    msg_iovlen: c_int,
+    msg_control: *mut c_void,
+    msg_controllen: u32,
+    msg_flags: c_int,
+    msg_datalen: usize,
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    fn sendmsg_x(s: c_int, msgp: *const DarwinMsgHdrX, cnt: c_uint, flags: c_int) -> isize;
+    fn setsockopt(
+        socket: c_int,
+        level: c_int,
+        option_name: c_int,
+        option_value: *const c_void,
+        option_len: u32,
+    ) -> c_int;
+}
 
 /// A Quinn runtime for Tokio
 #[derive(Debug)]
@@ -53,16 +115,106 @@ struct UdpSocket {
     // new socket, so it obtains fresh state without querying the kernel per packet.
     #[cfg(target_os = "macos")]
     connected: bool,
+    #[cfg(target_os = "macos")]
+    connected_ipv4: bool,
+    #[cfg(target_os = "macos")]
+    connected_ecn: AtomicU8,
 }
 
 impl UdpSocket {
     fn from_std(sock: std::net::UdpSocket) -> io::Result<Self> {
+        #[cfg(target_os = "macos")]
+        let peer_addr = sock.peer_addr().ok();
         Ok(Self {
             #[cfg(target_os = "macos")]
-            connected: sock.peer_addr().is_ok(),
+            connected: peer_addr.is_some(),
+            #[cfg(target_os = "macos")]
+            connected_ipv4: peer_addr.is_some_and(|addr| {
+                addr.is_ipv4()
+                    || matches!(
+                        addr.ip(),
+                        std::net::IpAddr::V6(v6) if v6.to_ipv4_mapped().is_some()
+                    )
+            }),
+            #[cfg(target_os = "macos")]
+            connected_ecn: AtomicU8::new(0),
             inner: udp::UdpSocketState::new((&sock).into())?,
             io: tokio::net::UdpSocket::from_std(sock)?,
         })
+    }
+
+    #[cfg(target_os = "macos")]
+    fn sync_connected_ecn(&self, ecn: Option<udp::EcnCodepoint>) {
+        let desired = ecn.map_or(0u8, |codepoint| codepoint as u8);
+        let current = self.connected_ecn.load(Ordering::Relaxed);
+        if current == desired || current == DARWIN_ECN_UNSUPPORTED {
+            return;
+        }
+        let (level, option) = if self.connected_ipv4 {
+            (DARWIN_IPPROTO_IP, DARWIN_IP_TOS)
+        } else {
+            (DARWIN_IPPROTO_IPV6, DARWIN_IPV6_TCLASS)
+        };
+        let value = c_int::from(desired);
+        // SAFETY: `self.io` owns a live socket fd and `value` is initialized for the call.
+        let rc = unsafe {
+            setsockopt(
+                self.io.as_raw_fd(),
+                level,
+                option,
+                (&value as *const c_int).cast(),
+                std::mem::size_of::<c_int>() as u32,
+            )
+        };
+        if rc == 0 {
+            self.connected_ecn.store(desired, Ordering::Relaxed);
+        } else {
+            self.connected_ecn
+                .store(DARWIN_ECN_UNSUPPORTED, Ordering::Relaxed);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn try_send_connected_single(&self, payload: &[u8]) -> io::Result<()> {
+        loop {
+            match self.io.try_send(payload) {
+                Err(ref error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                result => return connected_send_result(result, payload.len()),
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn try_send_connected_partial(&self, transmit: &udp::Transmit) -> io::Result<usize> {
+        self.sync_connected_ecn(transmit.ecn);
+        if let Some(segment) = transmit.segment_size {
+            if segment == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "empty UDP segment",
+                ));
+            }
+            if segment < transmit.contents.len() {
+                let result = self.io.try_io(Interest::WRITABLE, || {
+                    darwin_send_connected_batch(self.io.as_raw_fd(), transmit.contents, segment)
+                });
+                match result {
+                    Ok(sent) => return Ok(sent),
+                    Err(ref error)
+                        if matches!(
+                            error.raw_os_error(),
+                            Some(DARWIN_EINVAL | DARWIN_EMSGSIZE | DARWIN_ENOTSUP)
+                        ) =>
+                    {
+                        self.try_send_connected_single(&transmit.contents[..segment])?;
+                        return Ok(segment);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        }
+        self.try_send_connected_single(transmit.contents)?;
+        Ok(transmit.contents.len())
     }
 }
 
@@ -77,10 +229,38 @@ impl AsyncUdpSocket for UdpSocket {
     fn try_send(&self, transmit: &udp::Transmit) -> io::Result<()> {
         #[cfg(target_os = "macos")]
         if self.connected {
-            return connected_send_result(
-                self.io.try_send(transmit.contents),
-                transmit.contents.len(),
-            );
+            if transmit
+                .segment_size
+                .is_none_or(|segment| segment >= transmit.contents.len())
+            {
+                self.try_send_connected_partial(transmit)?;
+                return Ok(());
+            }
+            let mut offset = 0usize;
+            while offset < transmit.contents.len() {
+                let slice = &transmit.contents[offset..];
+                let remaining = udp::Transmit {
+                    contents: slice,
+                    ..*transmit
+                };
+                match self.try_send_connected_partial(&remaining) {
+                    Ok(sent) => {
+                        if sent == 0 || sent > slice.len() {
+                            return Err(io::Error::new(
+                                io::ErrorKind::WriteZero,
+                                "connected UDP send was partial",
+                            ));
+                        }
+                        offset += sent;
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock && offset > 0 => {
+                        // Some datagrams already left the socket; treat unsent tail as UDP loss.
+                        return Ok(());
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+            return Ok(());
         }
         self.io.try_io(Interest::WRITABLE, || {
             self.inner.send((&self.io).into(), transmit)
@@ -88,6 +268,10 @@ impl AsyncUdpSocket for UdpSocket {
     }
 
     fn try_send_partial(&self, transmit: &udp::Transmit) -> io::Result<usize> {
+        #[cfg(target_os = "macos")]
+        if self.connected {
+            return self.try_send_connected_partial(transmit);
+        }
         if let Some(segment) = transmit.segment_size {
             if self.max_transmit_segments() == 1
                 && segment != 0
@@ -137,7 +321,7 @@ impl AsyncUdpSocket for UdpSocket {
     fn max_transmit_segments(&self) -> usize {
         #[cfg(target_os = "macos")]
         if self.connected {
-            return 1;
+            return DARWIN_BATCH_SIZE;
         }
         self.inner.max_gso_segments()
     }
@@ -145,6 +329,77 @@ impl AsyncUdpSocket for UdpSocket {
     fn max_receive_segments(&self) -> usize {
         self.inner.gro_segments()
     }
+}
+
+#[cfg(target_os = "macos")]
+fn darwin_send_connected_batch(fd: c_int, contents: &[u8], segment: usize) -> io::Result<usize> {
+    if segment == 0 || contents.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "empty UDP segment",
+        ));
+    }
+    let count = contents.len().div_ceil(segment).min(DARWIN_BATCH_SIZE);
+    let mut iovs = [MaybeUninit::<DarwinIoVec>::uninit(); DARWIN_BATCH_SIZE];
+    let mut messages = [MaybeUninit::<DarwinMsgHdrX>::uninit(); DARWIN_BATCH_SIZE];
+    for ((chunk, iov), message) in contents
+        .chunks(segment)
+        .take(count)
+        .zip(&mut iovs)
+        .zip(&mut messages)
+    {
+        let iov_ptr = iov.write(DarwinIoVec {
+            base: chunk.as_ptr().cast_mut().cast(),
+            len: chunk.len(),
+        }) as *mut DarwinIoVec;
+        message.write(DarwinMsgHdrX {
+            msg_name: ptr::null_mut(),
+            msg_namelen: 0,
+            msg_iov: iov_ptr,
+            msg_iovlen: 1,
+            msg_control: ptr::null_mut(),
+            msg_controllen: 0,
+            msg_flags: 0,
+            msg_datalen: chunk.len(),
+        });
+    }
+
+    let sent = loop {
+        // SAFETY: `messages[..count]` and `iovs[..count]` are initialized and point into
+        // `contents`, which stays alive for the synchronous `sendmsg_x` syscall.
+        let n = unsafe { sendmsg_x(fd, messages.as_ptr().cast(), count as c_uint, 0) };
+        if n >= 0 {
+            break n as usize;
+        }
+        let error = io::Error::last_os_error();
+        if error.kind() == io::ErrorKind::Interrupted {
+            continue;
+        }
+        if error.kind() == io::ErrorKind::WouldBlock
+            || matches!(
+                error.raw_os_error(),
+                Some(DARWIN_EINVAL | DARWIN_EMSGSIZE | DARWIN_ENOTSUP)
+            )
+        {
+            return Err(error);
+        }
+        // Match `connected_send_result` / `UdpSocketState::send`: UDP send errors
+        // (e.g. `ENOBUFS`) represent packet loss and must not kill the driver.
+        tracing::debug!(
+            ?error,
+            "connected UDP sendmsg_x failed; QUIC will recover packet loss"
+        );
+        return Ok(contents.len());
+    };
+
+    if sent == 0 || sent > count {
+        return Err(io::Error::new(
+            io::ErrorKind::WriteZero,
+            "invalid UDP batch completion",
+        ));
+    }
+
+    Ok(sent.saturating_mul(segment).min(contents.len()))
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -255,6 +510,65 @@ mod tests {
                     .unwrap();
                 }
             });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn connected_32_segment_batch_delivers_all_33_segments_intact() {
+        let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let destination = receiver.local_addr().unwrap();
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.set_nonblocking(true).unwrap();
+        socket.connect(destination).unwrap();
+        let socket = UdpSocket::from_std(socket).unwrap();
+        assert_eq!(socket.max_transmit_segments(), 32);
+
+        let payload: Vec<u8> = (0_u8..32)
+            .flat_map(|i| [i; 1400])
+            .chain([0xAB; 37])
+            .collect();
+        assert_eq!(payload.len(), 32 * 1400 + 37);
+
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            let mut remaining = payload.as_slice();
+            let mut calls = 0usize;
+            let mut first_sent = None;
+            while !remaining.is_empty() {
+                socket.io.writable().await.unwrap();
+                let transmit = udp::Transmit {
+                    destination,
+                    ecn: Some(udp::EcnCodepoint::Ect0),
+                    contents: remaining,
+                    segment_size: Some(1400),
+                    src_ip: None,
+                };
+                match socket.try_send_partial(&transmit) {
+                    Ok(sent) => {
+                        if first_sent.is_none() {
+                            first_sent = Some(sent);
+                        }
+                        assert!(sent > 0 && sent <= remaining.len());
+                        if sent < remaining.len() {
+                            assert_eq!(sent % 1400, 0);
+                        }
+                        calls += 1;
+                        remaining = &remaining[sent..];
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                    Err(e) => panic!("batch send: {e}"),
+                }
+            }
+            assert!(first_sent.unwrap() <= 32 * 1400);
+            assert!(calls >= 2);
+            for (idx, expected) in payload.chunks(1400).enumerate() {
+                let mut received = [0u8; 1500];
+                let (len, source) = receiver.recv_from(&mut received).await.unwrap();
+                assert_eq!(&received[..len], expected, "segment {idx} payload mismatch");
+                assert_eq!(source, socket.local_addr().unwrap());
+            }
+        })
+        .await
+        .unwrap();
     }
 
     #[test]

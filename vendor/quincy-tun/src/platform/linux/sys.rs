@@ -23,6 +23,20 @@ ioctl_read_bad!(siocgifhwaddr, 0x8927, ifreq);
 ioctl_write_ptr_bad!(siocsifhwaddr, 0x8924, ifreq);
 ioctl_read_bad!(tx_queue_len, 0x8942, ifreq);
 ioctl_write_ptr_bad!(change_tx_queue_len, 0x8943, ifreq);
+ioctl_read_bad!(siocethtool, SIOCETHTOOL, ifreq);
+
+pub(crate) const SIOCETHTOOL: libc::c_uint = 0x8946;
+pub(crate) const ETHTOOL_GRXCSUM: u32 = 0x0000_0014;
+pub(crate) const ETHTOOL_SRXCSUM: u32 = 0x0000_0015;
+pub(crate) const ETHTOOL_GTXCSUM: u32 = 0x0000_0016;
+pub(crate) const ETHTOOL_STXCSUM: u32 = 0x0000_0017;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct EthtoolValue {
+    pub(crate) cmd: u32,
+    pub(crate) data: u32,
+}
 
 ioctl_read!(tungetiff, b'T', 210, c_int);
 

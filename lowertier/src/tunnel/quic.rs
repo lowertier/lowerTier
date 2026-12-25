@@ -37,9 +37,11 @@ use quinn::{
 };
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+#[cfg(target_os = "macos")]
+use std::sync::atomic::AtomicBool;
 use std::sync::{
     OnceLock, Weak,
-    atomic::{AtomicU32, AtomicU64, Ordering},
+    atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 use std::{
     io::IoSliceMut,
@@ -50,17 +52,16 @@ use std::{
     task::{Context as TaskContext, Poll},
     time::{Duration, Instant, SystemTime},
 };
-use tokio::{
-    net::UdpSocket,
-    sync::{mpsc, oneshot},
-    task::JoinHandle,
-};
+#[cfg(test)]
+use tokio::sync::oneshot;
+use tokio::{net::UdpSocket, sync::mpsc, task::JoinHandle};
 
 use super::packet_def::ZCPacketType;
 use super::packet_def::{NIC_TUNNEL_HEADROOM, PEER_MANAGER_HEADER_SIZE, ZCPacket};
 
 #[cfg(test)]
 mod decoy_tests;
+pub(super) mod fast_h3;
 mod fragments;
 mod migration;
 use super::stream_proxy as proxy;
@@ -80,7 +81,7 @@ use darwin_runtime::default_runtime;
 use quinn::default_runtime;
 pub(crate) mod tunnel_cc;
 
-use self::sni::quic_initial_sni_eq;
+use self::sni::{InitialSniInspect, InitialSniStatus, inspect_assembled_sni, inspect_initial_sni};
 use migration::QuicMigrationPolicy;
 
 // Begin at QUIC's Internet-safe UDP payload size. PMTUD probes upward before
@@ -91,11 +92,13 @@ const DATAGRAM_CONTEXT_FRAGMENT: u64 = 1;
 const DATAGRAM_FRAGMENT_HEADER_LEN: usize = 6;
 const DATAGRAM_FRAGMENT_MAX_PENDING: usize = 64;
 // Preserve the WAN queue and flow-control windows. Quinn allocates storage from demand.
-const QUIC_DATAGRAM_SEND_BUFFER_BYTES: usize = 1024 * 1024;
-const QUIC_DATAGRAM_RECEIVE_BUFFER_BYTES: usize = 2 * 1024 * 1024;
-const QUIC_STREAM_RECEIVE_WINDOW_BYTES: u64 = 2 * 1024 * 1024;
-const QUIC_CONNECTION_RECEIVE_WINDOW_BYTES: u64 = 4 * 1024 * 1024;
-const QUIC_CONNECTION_SEND_WINDOW_BYTES: u64 = 2 * 1024 * 1024;
+const QUIC_DATAGRAM_SEND_BUFFER_BYTES: usize = 2 * 1024 * 1024;
+const QUIC_DATAGRAM_RECEIVE_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+const QUIC_STREAM_RECEIVE_WINDOW_BYTES: u64 = 8 * 1024 * 1024;
+const QUIC_MAX_STREAM_RECEIVE_WINDOW_BYTES: u64 = 16 * 1024 * 1024;
+const QUIC_CONNECTION_RECEIVE_WINDOW_BYTES: u64 = 16 * 1024 * 1024;
+const QUIC_MAX_CONNECTION_RECEIVE_WINDOW_BYTES: u64 = 32 * 1024 * 1024;
+const QUIC_CONNECTION_SEND_WINDOW_BYTES: u64 = 8 * 1024 * 1024;
 const QUIC_PENDING_ACCEPT_BUFFER_BYTES: u64 = 256 * 1024;
 // Idle loopback RSS grew by about 260 KiB per endpoint. Allow approximately four times that amount.
 // This charge bounds admission, not peak RSS when connections fill their windows together.
@@ -107,9 +110,12 @@ pub(crate) const QUIC_CONNECTION_MEMORY_CHARGE_BYTES: usize = 1024 * 1024;
 // incarnation before the next private-tracker rediscovery cycle.
 const QUIC_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 const QUIC_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(3);
-const QUIC_RELIABLE_INITIAL_BUFFER_SIZE: usize = 4500;
+const QUIC_RELIABLE_INITIAL_BUFFER_SIZE: usize = 64 * 1024;
 /// Bound reliable frame allocation even though the wire length field is 32-bit.
 const QUIC_RELIABLE_MAX_PACKET_SIZE: usize = 64 * 1024;
+const QUIC_RELIABLE_MAX_INCOMPLETE_BUFFER_BYTES: usize = QUIC_RELIABLE_MAX_PACKET_SIZE + 16;
+/// Coalesce up to one full batch of RFC 9297 capsules per HTTP/3 DATA frame.
+const QUIC_RELIABLE_MAX_H3_DATA_FRAME_BYTES: usize = 128 * 1024;
 const QUIC_SOCKET_BUFFER_BYTES: usize = 7 * 1024 * 1024;
 const QUIC_TRANSPORT_BINDING_LABEL: &[u8] = b"EXPORTER-LowTier-PeerConn-v1";
 const QUIC_TRANSPORT_BINDING_CONTEXT: &[u8] =
@@ -224,9 +230,291 @@ fn force_linux_quic_socket_buffer(
 fn prepare_quic_udp_socket(
     std_socket: std::net::UdpSocket,
 ) -> Result<std::net::UdpSocket, TunnelError> {
-    // An unconnected socket lets Quinn authenticate packets after a NAT port change.
     std_socket.set_nonblocking(true)?;
     Ok(std_socket)
+}
+
+#[cfg(target_os = "macos")]
+#[derive(Debug)]
+struct DarwinConnectedPoller {
+    connected: Pin<Box<dyn quinn::UdpPoller>>,
+    unconnected: Pin<Box<dyn quinn::UdpPoller>>,
+    last_blocked_unconnected: Arc<AtomicBool>,
+}
+
+#[cfg(target_os = "macos")]
+impl quinn::UdpPoller for DarwinConnectedPoller {
+    fn poll_writable(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        if self.last_blocked_unconnected.load(Ordering::Acquire) {
+            self.unconnected.as_mut().poll_writable(cx)
+        } else {
+            self.connected.as_mut().poll_writable(cx)
+        }
+    }
+}
+
+/// Dedicated macOS client UDP socket: uses a `connect()`ed primary socket on
+/// the hot path (XNU connected route cache + batched `sendmsg_x` with
+/// `msg_name = NULL`) paired with an unconnected sibling bound to the exact
+/// same local port so packets from a rebound server NAT port still reach Quinn.
+#[cfg(target_os = "macos")]
+#[derive(Debug)]
+struct DarwinConnectedUdpSocket {
+    connected: Arc<dyn AsyncUdpSocket>,
+    unconnected: Arc<dyn AsyncUdpSocket>,
+    peer: SocketAddr,
+    fallback_active: AtomicBool,
+    last_blocked_unconnected: Arc<AtomicBool>,
+}
+
+#[cfg(target_os = "macos")]
+impl DarwinConnectedUdpSocket {
+    fn is_transient_connected_icmp_error(error: &std::io::Error) -> bool {
+        matches!(
+            error.kind(),
+            std::io::ErrorKind::ConnectionRefused
+                | std::io::ErrorKind::ConnectionReset
+                | std::io::ErrorKind::HostUnreachable
+                | std::io::ErrorKind::NetworkUnreachable
+        )
+    }
+
+    fn poll_connected_recv(
+        &self,
+        cx: &mut TaskContext<'_>,
+        bufs: &mut [IoSliceMut<'_>],
+        meta: &mut [quinn::udp::RecvMeta],
+    ) -> Poll<std::io::Result<usize>> {
+        // Connected UDP sockets surface ICMP Port/Host/Network Unreachable
+        // (for example, after a server NAT port change closes the old port)
+        // as ECONNREFUSED on recvmsg. Consume transient ICMP errors so the
+        // EndpointDriver stays alive and falls through to the unconnected sibling.
+        for _ in 0..4 {
+            match self.connected.poll_recv(cx, bufs, meta) {
+                Poll::Ready(Err(ref error)) if Self::is_transient_connected_icmp_error(error) => {
+                    tracing::trace!(
+                        ?error,
+                        peer = %self.peer,
+                        "ignoring transient ICMP error on connected macOS QUIC UDP socket"
+                    );
+                    continue;
+                }
+                other => return other,
+            }
+        }
+        Poll::Pending
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl AsyncUdpSocket for DarwinConnectedUdpSocket {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn quinn::UdpPoller>> {
+        Box::pin(DarwinConnectedPoller {
+            connected: self.connected.clone().create_io_poller(),
+            unconnected: self.unconnected.clone().create_io_poller(),
+            last_blocked_unconnected: self.last_blocked_unconnected.clone(),
+        })
+    }
+
+    fn try_send(&self, transmit: &quinn::udp::Transmit<'_>) -> std::io::Result<()> {
+        if transmit.destination == self.peer {
+            if self.fallback_active.load(Ordering::Relaxed) {
+                self.fallback_active.store(false, Ordering::Relaxed);
+            }
+            let result = self.connected.try_send(transmit);
+            if let Err(ref error) = result
+                && error.kind() == std::io::ErrorKind::WouldBlock
+            {
+                self.last_blocked_unconnected
+                    .store(false, Ordering::Release);
+            }
+            result
+        } else {
+            if !self.fallback_active.load(Ordering::Relaxed) {
+                self.fallback_active.store(true, Ordering::Relaxed);
+            }
+            let result = self.unconnected.try_send(transmit);
+            if let Err(ref error) = result
+                && error.kind() == std::io::ErrorKind::WouldBlock
+            {
+                self.last_blocked_unconnected.store(true, Ordering::Release);
+            }
+            result
+        }
+    }
+
+    fn try_send_partial(&self, transmit: &quinn::udp::Transmit<'_>) -> std::io::Result<usize> {
+        if transmit.destination == self.peer {
+            if self.fallback_active.load(Ordering::Relaxed) {
+                self.fallback_active.store(false, Ordering::Relaxed);
+            }
+            let result = self.connected.try_send_partial(transmit);
+            if let Err(ref error) = result
+                && error.kind() == std::io::ErrorKind::WouldBlock
+            {
+                self.last_blocked_unconnected
+                    .store(false, Ordering::Release);
+            }
+            result
+        } else {
+            if !self.fallback_active.load(Ordering::Relaxed) {
+                self.fallback_active.store(true, Ordering::Relaxed);
+            }
+            let result = self.unconnected.try_send_partial(transmit);
+            if let Err(ref error) = result
+                && error.kind() == std::io::ErrorKind::WouldBlock
+            {
+                self.last_blocked_unconnected.store(true, Ordering::Release);
+            }
+            result
+        }
+    }
+
+    fn max_batch_segments(&self) -> usize {
+        if self.fallback_active.load(Ordering::Relaxed) {
+            self.unconnected.max_batch_segments()
+        } else {
+            self.connected.max_batch_segments()
+        }
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut TaskContext<'_>,
+        bufs: &mut [IoSliceMut<'_>],
+        meta: &mut [quinn::udp::RecvMeta],
+    ) -> Poll<std::io::Result<usize>> {
+        if !self.fallback_active.load(Ordering::Relaxed) {
+            match self.poll_connected_recv(cx, bufs, meta) {
+                Poll::Ready(result) => Poll::Ready(result),
+                Poll::Pending => self.unconnected.poll_recv(cx, bufs, meta),
+            }
+        } else {
+            match self.unconnected.poll_recv(cx, bufs, meta) {
+                Poll::Ready(result) => Poll::Ready(result),
+                Poll::Pending => self.poll_connected_recv(cx, bufs, meta),
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::io::Result<SocketAddr> {
+        self.connected.local_addr()
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        if self.fallback_active.load(Ordering::Relaxed) {
+            self.unconnected.max_transmit_segments()
+        } else {
+            self.connected.max_transmit_segments()
+        }
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        self.connected
+            .max_receive_segments()
+            .max(self.unconnected.max_receive_segments())
+    }
+
+    fn may_fragment(&self) -> bool {
+        self.connected.may_fragment() || self.unconnected.may_fragment()
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn try_bind_connected_darwin_sibling(
+    bound_local: SocketAddr,
+    only_v6: bool,
+    socket_mark: Option<u32>,
+    destination: SocketAddr,
+) -> std::io::Result<(std::net::UdpSocket, SocketAddr)> {
+    let connected = bind::<std::net::UdpSocket>()
+        .addr(bound_local)
+        .only_v6(only_v6)
+        .maybe_socket_mark(socket_mark)
+        .reuse_port(true)
+        .reuse_address(true)
+        .call()
+        .map_err(|error| std::io::Error::other(error.to_string()))?;
+    let peer =
+        match (bound_local, destination) {
+            (SocketAddr::V6(_), SocketAddr::V4(dest)) => SocketAddr::V6(
+                std::net::SocketAddrV6::new(dest.ip().to_ipv6_mapped(), dest.port(), 0, 0),
+            ),
+            (_, dest) => dest,
+        };
+    connected.connect(peer)?;
+    if connected.local_addr()?.port() != bound_local.port() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AddrInUse,
+            "connected macOS UDP sibling socket bound a different port",
+        ));
+    }
+    let peer = connected.peer_addr().unwrap_or(peer);
+    Ok((connected, peer))
+}
+
+#[cfg(target_os = "macos")]
+fn create_darwin_client_socket(
+    addr: SocketAddr,
+    only_v6: bool,
+    socket_mark: Option<u32>,
+    destination: SocketAddr,
+    runtime: &Arc<dyn quinn::Runtime>,
+) -> Result<Arc<dyn AsyncUdpSocket>, TunnelError> {
+    let unconnected = bind::<std::net::UdpSocket>()
+        .addr(addr)
+        .only_v6(only_v6)
+        .maybe_socket_mark(socket_mark)
+        .reuse_port(true)
+        .reuse_address(true)
+        .call()?;
+    let bound_local = unconnected.local_addr()?;
+    let sibling = if bound_local.port() != 0 {
+        try_bind_connected_darwin_sibling(bound_local, only_v6, socket_mark, destination)
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::AddrNotAvailable,
+            "ephemeral port was not assigned",
+        ))
+    };
+    match sibling {
+        Ok((connected, peer)) => {
+            let unconnected_ref = socket2::SockRef::from(&unconnected);
+            let _ = unconnected_ref.set_reuse_port(false);
+            let _ = unconnected_ref.set_reuse_address(false);
+            let connected_ref = socket2::SockRef::from(&connected);
+            let _ = connected_ref.set_reuse_port(false);
+            let _ = connected_ref.set_reuse_address(false);
+            configure_quic_socket_buffers(&connected_ref);
+            let target = quic_socket_buffer_bytes();
+            let _ = unconnected_ref.set_recv_buffer_size(target);
+            let _ = unconnected_ref.set_send_buffer_size(target);
+            let connected = runtime.wrap_udp_socket(prepare_quic_udp_socket(connected)?)?;
+            let unconnected = runtime.wrap_udp_socket(prepare_quic_udp_socket(unconnected)?)?;
+            Ok(Arc::new(DarwinConnectedUdpSocket {
+                connected,
+                unconnected,
+                peer,
+                fallback_active: AtomicBool::new(false),
+                last_blocked_unconnected: Arc::new(AtomicBool::new(false)),
+            }))
+        }
+        Err(error) => {
+            tracing::debug!(
+                ?error,
+                ?bound_local,
+                ?destination,
+                "connected macOS QUIC client UDP socket unavailable; falling back to unconnected"
+            );
+            let unconnected_ref = socket2::SockRef::from(&unconnected);
+            let _ = unconnected_ref.set_reuse_port(false);
+            configure_quic_socket_buffers(&unconnected_ref);
+            Ok(runtime.wrap_udp_socket(prepare_quic_udp_socket(unconnected)?)?)
+        }
+    }
 }
 
 fn configure_quic_socket_buffers(socket_ref: &socket2::SockRef<'_>) {
@@ -335,57 +623,91 @@ fn configure_quic_socket_buffers(socket_ref: &socket2::SockRef<'_>) {
     }
 }
 
-type H3ClientStream = h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
-pub(super) type H3ServerStream = h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
+type H3ClientStream = h3::client::RequestStream<fast_h3::BidiStream<Bytes>, Bytes>;
+pub(super) type H3ServerStream = h3::server::RequestStream<fast_h3::BidiStream<Bytes>, Bytes>;
+type H3ClientSendStream = h3::client::RequestStream<fast_h3::SendStream<Bytes>, Bytes>;
+type H3ClientRecvStream = h3::client::RequestStream<fast_h3::RecvStream, Bytes>;
+type H3ServerSendStream = h3::server::RequestStream<fast_h3::SendStream<Bytes>, Bytes>;
+type H3ServerRecvStream = h3::server::RequestStream<fast_h3::RecvStream, Bytes>;
 
-#[async_trait::async_trait]
-trait ConnectIpRequestStream: Send {
-    async fn send_data(&mut self, data: Bytes) -> Result<(), TunnelError>;
-    async fn recv_data(&mut self) -> Result<Option<Bytes>, TunnelError>;
-    async fn finish(&mut self) -> Result<(), TunnelError>;
+enum ConnectIpStream {
+    Client(H3ClientStream),
+    Server(H3ServerStream),
 }
 
-#[async_trait::async_trait]
-impl ConnectIpRequestStream for H3ClientStream {
-    async fn send_data(&mut self, data: Bytes) -> Result<(), TunnelError> {
-        H3ClientStream::send_data(self, data)
-            .await
-            .map_err(|error| TunnelError::InternalError(format!("send HTTP/3 DATA: {error}")))
+impl ConnectIpStream {
+    fn split(self) -> (ConnectIpSendStream, ConnectIpRecvStream) {
+        match self {
+            Self::Client(stream) => {
+                let (send, recv) = stream.split();
+                (
+                    ConnectIpSendStream::Client(send),
+                    ConnectIpRecvStream::Client(recv),
+                )
+            }
+            Self::Server(stream) => {
+                let (send, recv) = stream.split();
+                (
+                    ConnectIpSendStream::Server(send),
+                    ConnectIpRecvStream::Server(recv),
+                )
+            }
+        }
     }
+}
 
-    async fn recv_data(&mut self) -> Result<Option<Bytes>, TunnelError> {
-        H3ClientStream::recv_data(self)
-            .await
-            .map(|data| data.map(|mut data| data.copy_to_bytes(data.remaining())))
-            .map_err(|error| TunnelError::InternalError(format!("receive HTTP/3 DATA: {error}")))
+enum ConnectIpSendStream {
+    Client(H3ClientSendStream),
+    Server(H3ServerSendStream),
+}
+
+impl ConnectIpSendStream {
+    async fn send_data(&mut self, data: Bytes) -> Result<(), TunnelError> {
+        match self {
+            Self::Client(stream) => stream.send_data(data).await,
+            Self::Server(stream) => stream.send_data(data).await,
+        }
+        .map_err(|error| TunnelError::InternalError(format!("send HTTP/3 DATA: {error}")))
     }
 
     async fn finish(&mut self) -> Result<(), TunnelError> {
-        H3ClientStream::finish(self)
-            .await
-            .map_err(|error| TunnelError::InternalError(format!("finish HTTP/3 request: {error}")))
+        match self {
+            Self::Client(stream) => stream.finish().await.map_err(|error| {
+                TunnelError::InternalError(format!("finish HTTP/3 request: {error}"))
+            }),
+            Self::Server(stream) => stream.finish().await.map_err(|error| {
+                TunnelError::InternalError(format!("finish HTTP/3 response: {error}"))
+            }),
+        }
     }
 }
 
-#[async_trait::async_trait]
-impl ConnectIpRequestStream for H3ServerStream {
-    async fn send_data(&mut self, data: Bytes) -> Result<(), TunnelError> {
-        H3ServerStream::send_data(self, data)
-            .await
-            .map_err(|error| TunnelError::InternalError(format!("send HTTP/3 DATA: {error}")))
-    }
+enum ConnectIpRecvStream {
+    Client(H3ClientRecvStream),
+    Server(H3ServerRecvStream),
+}
 
-    async fn recv_data(&mut self) -> Result<Option<Bytes>, TunnelError> {
-        H3ServerStream::recv_data(self)
-            .await
-            .map(|data| data.map(|mut data| data.copy_to_bytes(data.remaining())))
-            .map_err(|error| TunnelError::InternalError(format!("receive HTTP/3 DATA: {error}")))
-    }
-
-    async fn finish(&mut self) -> Result<(), TunnelError> {
-        H3ServerStream::finish(self)
-            .await
-            .map_err(|error| TunnelError::InternalError(format!("finish HTTP/3 response: {error}")))
+impl ConnectIpRecvStream {
+    fn poll_recv_data(
+        &mut self,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Result<Option<Bytes>, TunnelError>> {
+        match self {
+            Self::Client(stream) => stream.poll_recv_data(cx).map(|result| {
+                result
+                    .map(|data| data.map(|mut data| data.copy_to_bytes(data.remaining())))
+                    .map_err(|error| {
+                        TunnelError::InternalError(format!("receive HTTP/3 DATA: {error}"))
+                    })
+            }),
+            Self::Server(stream) => stream.poll_recv_data(cx).map(|result| {
+                result
+                    .map(|data| data.map(|mut data| data.copy_to_bytes(data.remaining())))
+                    .map_err(|error| {
+                        TunnelError::InternalError(format!("receive HTTP/3 DATA: {error}"))
+                    })
+            }),
+        }
     }
 }
 
@@ -398,18 +720,11 @@ async fn open_connect_ip_request(
     authority: &str,
     bearer: Option<&str>,
     context: ArcGlobalCtx,
-) -> Result<
-    (
-        Box<dyn ConnectIpRequestStream>,
-        u64,
-        Arc<proxy::ProxyEndpoint>,
-    ),
-    TunnelError,
-> {
+) -> Result<(ConnectIpStream, u64, Arc<proxy::ProxyEndpoint>), TunnelError> {
     let mut builder = h3::client::builder();
     builder.enable_extended_connect(true).enable_datagram(true);
     let (mut driver, mut requests) = builder
-        .build::<h3_quinn::Connection, h3_quinn::OpenStreams, Bytes>(h3_quinn::Connection::new(
+        .build::<fast_h3::Connection, fast_h3::OpenStreams, Bytes>(fast_h3::Connection::new(
             connection.clone(),
         ))
         .await
@@ -457,7 +772,7 @@ async fn open_connect_ip_request(
         let _requests = requests;
         let _ = guard_connection.closed().await;
     });
-    Ok((Box::new(stream), stream_id, proxy))
+    Ok((ConnectIpStream::Client(stream), stream_id, proxy))
 }
 
 const CONNECT_IP_PATH: &str = "/.well-known/masque/ip/%2A/%2A/";
@@ -637,7 +952,7 @@ async fn send_normal_http3_response(
 }
 
 async fn serve_additional_http3_requests(
-    connection: h3::server::Connection<h3_quinn::Connection, Bytes>,
+    connection: h3::server::Connection<fast_h3::Connection, Bytes>,
     fallback_root: Option<PathBuf>,
     proxy: Option<Arc<proxy::ProxyEndpoint>>,
 ) {
@@ -645,21 +960,17 @@ async fn serve_additional_http3_requests(
 }
 
 struct Http3Website {
-    connection: h3::server::Connection<h3_quinn::Connection, Bytes>,
+    connection: h3::server::Connection<fast_h3::Connection, Bytes>,
     first: (http::Request<()>, H3ServerStream),
 }
 
 enum ConnectIpAccept {
-    Tunnel(
-        Box<dyn ConnectIpRequestStream>,
-        u64,
-        Option<Arc<proxy::ProxyEndpoint>>,
-    ),
+    Tunnel(ConnectIpStream, u64, Option<Arc<proxy::ProxyEndpoint>>),
     Website(Box<Http3Website>),
 }
 
 async fn serve_http3_requests(
-    mut connection: h3::server::Connection<h3_quinn::Connection, Bytes>,
+    mut connection: h3::server::Connection<fast_h3::Connection, Bytes>,
     fallback_root: Option<PathBuf>,
     first: Option<(http::Request<()>, H3ServerStream)>,
     proxy: Option<Arc<proxy::ProxyEndpoint>>,
@@ -719,7 +1030,7 @@ async fn accept_connect_ip_request(
     let mut builder = h3::server::builder();
     builder.enable_extended_connect(true).enable_datagram(true);
     let mut h3 = builder
-        .build::<h3_quinn::Connection, Bytes>(h3_quinn::Connection::new(connection.clone()))
+        .build::<fast_h3::Connection, Bytes>(fast_h3::Connection::new(connection.clone()))
         .await
         .map_err(|error| TunnelError::InternalError(format!("start HTTP/3 server: {error}")))?;
 
@@ -770,7 +1081,7 @@ async fn accept_connect_ip_request(
             proxy.clone(),
         ));
         return Ok(ConnectIpAccept::Tunnel(
-            Box::new(stream) as Box<dyn ConnectIpRequestStream>,
+            ConnectIpStream::Server(stream),
             stream_id,
             proxy,
         ));
@@ -843,18 +1154,20 @@ mod tls {
 }
 pub fn transport_config(flags: &Flags) -> Result<Arc<TransportConfig>, TunnelError> {
     let mut config = TransportConfig::default();
-    config.pacing_burst_size(std::num::NonZeroU16::new(64).unwrap());
+    config.pacing_burst_size(std::num::NonZeroU16::new(256).unwrap());
 
-    let stream_receive_window = VarInt::from_u64(
-        flags
-            .quic_initial_receive_window
-            .min(QUIC_STREAM_RECEIVE_WINDOW_BYTES),
-    )
+    let stream_receive_window = VarInt::from_u64(flags.quic_initial_receive_window.clamp(
+        QUIC_STREAM_RECEIVE_WINDOW_BYTES,
+        QUIC_MAX_STREAM_RECEIVE_WINDOW_BYTES,
+    ))
     .map_err(|error| TunnelError::InternalError(error.to_string()))?;
     let receive_window = VarInt::from_u64(
         flags
             .quic_receive_window
-            .min(QUIC_CONNECTION_RECEIVE_WINDOW_BYTES)
+            .clamp(
+                QUIC_CONNECTION_RECEIVE_WINDOW_BYTES,
+                QUIC_MAX_CONNECTION_RECEIVE_WINDOW_BYTES,
+            )
             .max(stream_receive_window.into_inner()),
     )
     .map_err(|error| TunnelError::InternalError(error.to_string()))?;
@@ -872,8 +1185,9 @@ pub fn transport_config(flags: &Flags) -> Result<Arc<TransportConfig>, TunnelErr
         .enable_segmentation_offload(true)
         .ack_frequency_config(Some({
             let mut ack_frequency = AckFrequencyConfig::default();
+            // ACK every 9th packet (32-pkt initial window + >= 16*mtu BBR floor)
+            // to avoid tripling ACK traffic while preventing 1 ms MaxAckDelay stalls.
             ack_frequency.ack_eliciting_threshold(VarInt::from_u32(8));
-            // The initial ten-packet window must elicit an ACK without a timer.
             ack_frequency.max_ack_delay(Some(Duration::from_millis(1)));
             ack_frequency
         }))
@@ -992,6 +1306,7 @@ impl<Item> RwPool<Item> {
         self.resize();
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn disable(&self) {
         self.ephemeral.write().enabled = false;
         self.resize();
@@ -1083,6 +1398,7 @@ pub struct QuicEndpointManager {
     both: RwPool<Endpoint>,
     servers: dashmap::DashMap<SocketAddr, Endpoint>,
     flags: Arc<Flags>,
+    cached_client_config: ParkingMutex<Option<(String, ClientConfig)>>,
     client_paths: ParkingMutex<Vec<Weak<ConnWrapper>>>,
     route_watcher: OnceLock<()>,
 }
@@ -1112,23 +1428,60 @@ impl QuicEndpointManager {
         dual_stack: bool,
         socket_mark: Option<u32>,
     ) -> Result<Endpoint, TunnelError> {
-        let socket = bind::<std::net::UdpSocket>()
-            .addr(addr)
-            .only_v6(addr.is_ipv6() && !dual_stack)
-            .maybe_socket_mark(socket_mark)
-            .call()?;
-        configure_quic_socket_buffers(&socket2::SockRef::from(&socket));
-        let std_socket = prepare_quic_udp_socket(socket)?;
+        #[cfg(target_os = "macos")]
+        {
+            Self::try_create_for_peer(addr, dual_stack, socket_mark, None)
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let socket = bind::<std::net::UdpSocket>()
+                .addr(addr)
+                .only_v6(addr.is_ipv6() && !dual_stack)
+                .maybe_socket_mark(socket_mark)
+                .call()?;
+            configure_quic_socket_buffers(&socket2::SockRef::from(&socket));
+            let std_socket = prepare_quic_udp_socket(socket)?;
+            let runtime = default_runtime().ok_or(TunnelError::InternalError(
+                "no async runtime found".to_owned(),
+            ))?;
+            let socket = runtime.wrap_udp_socket(std_socket)?;
+            let mut endpoint =
+                Endpoint::new_with_abstract_socket(endpoint_config(), None, socket, runtime)?;
+            endpoint.set_default_client_config(client_config(&gen_default_flags())?);
+            Ok(endpoint)
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    fn try_create_for_peer(
+        addr: SocketAddr,
+        dual_stack: bool,
+        socket_mark: Option<u32>,
+        destination: Option<SocketAddr>,
+    ) -> Result<Endpoint, TunnelError> {
+        let only_v6 = addr.is_ipv6() && !dual_stack;
         let runtime = default_runtime().ok_or(TunnelError::InternalError(
             "no async runtime found".to_owned(),
         ))?;
-        let socket = runtime.wrap_udp_socket(std_socket)?;
+        let socket = if let Some(destination) = destination {
+            create_darwin_client_socket(addr, only_v6, socket_mark, destination, &runtime)?
+        } else {
+            let socket = bind::<std::net::UdpSocket>()
+                .addr(addr)
+                .only_v6(only_v6)
+                .maybe_socket_mark(socket_mark)
+                .call()?;
+            configure_quic_socket_buffers(&socket2::SockRef::from(&socket));
+            let std_socket = prepare_quic_udp_socket(socket)?;
+            runtime.wrap_udp_socket(std_socket)?
+        };
         let mut endpoint =
             Endpoint::new_with_abstract_socket(endpoint_config(), None, socket, runtime)?;
         endpoint.set_default_client_config(client_config(&gen_default_flags())?);
         Ok(endpoint)
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn create<F>(
         &self,
         socket_mark: Option<u32>,
@@ -1172,9 +1525,25 @@ impl QuicEndpointManager {
             both,
             servers: dashmap::DashMap::new(),
             flags,
+            cached_client_config: ParkingMutex::new(None),
             client_paths: ParkingMutex::new(Vec::new()),
             route_watcher: OnceLock::new(),
         }
+    }
+
+    fn cached_client_config(&self, flags: &Flags) -> Result<ClientConfig, TunnelError> {
+        let secret = &flags.camouflage_config().admission_secret;
+        {
+            let cache = self.cached_client_config.lock();
+            if let Some((cached_secret, config)) = cache.as_ref()
+                && cached_secret == secret
+            {
+                return Ok(config.clone());
+            }
+        }
+        let config = client_config(flags)?;
+        *self.cached_client_config.lock() = Some((secret.clone(), config.clone()));
+        Ok(config)
     }
 
     fn manager_key_for_flags(global_ctx: &ArcGlobalCtx, flags: &Flags) -> QuicEndpointManagerKey {
@@ -1248,22 +1617,30 @@ impl QuicEndpointManager {
         _global_ctx: &ArcGlobalCtx,
         mgr: &Arc<Self>,
         addr: SocketAddr,
+        only_v6: bool,
     ) -> Result<Endpoint, TunnelError> {
         let socket_mark = mgr.flags.socket_mark;
+        let endpoint = if addr.is_ipv6() && only_v6 {
+            Self::try_create(addr, false, socket_mark)?
+        } else if addr.ip() == Ipv6Addr::UNSPECIFIED && mgr.both.is_enabled() {
+            match Self::try_create(addr, true, socket_mark) {
+                Ok(endpoint) => endpoint,
+                Err(TunnelError::IOError(error))
+                    if error.kind() == std::io::ErrorKind::AddrInUse =>
+                {
+                    // An IPv4 listener already owns this port; bind IPv6-only without
+                    // disabling dual-stack for client endpoints.
+                    Self::try_create(addr, false, socket_mark)?
+                }
+                Err(error) => {
+                    tracing::warn!(?error, "create dual stack quic server endpoint failed");
+                    Self::try_create(addr, false, socket_mark)?
+                }
+            }
+        } else {
+            Self::try_create(addr, false, socket_mark)?
+        };
 
-        let (_pool, endpoint) = mgr.create(socket_mark, |mgr| {
-            let dual_stack = addr.ip() == Ipv6Addr::UNSPECIFIED && mgr.both.is_enabled();
-            let pool = if addr.is_ipv4() {
-                &mgr.ipv4
-            } else if dual_stack {
-                &mgr.both
-            } else {
-                &mgr.ipv6
-            };
-            (pool, Some((addr, dual_stack)))
-        })?;
-
-        let endpoint = endpoint.expect("server endpoint creation should not return None");
         endpoint.set_server_config(Some(server_config(&mgr.flags)?));
         mgr.servers.insert(endpoint.local_addr()?, endpoint.clone());
 
@@ -1273,16 +1650,33 @@ impl QuicEndpointManager {
     fn server_with_decoy(
         mgr: &Arc<Self>,
         addr: SocketAddr,
+        only_v6: bool,
         upstreams: QuicDecoyUpstreams,
         secret: Arc<[u8]>,
         sni_routing: bool,
         server_names: Arc<[String]>,
     ) -> Result<Endpoint, TunnelError> {
-        let socket = bind::<std::net::UdpSocket>()
+        let request_only_v6 = addr.is_ipv6() && (only_v6 || !addr.ip().is_unspecified());
+        let socket = match bind::<std::net::UdpSocket>()
             .addr(addr)
-            .only_v6(addr.is_ipv6() && !addr.ip().is_unspecified())
+            .only_v6(request_only_v6)
             .maybe_socket_mark(mgr.flags.socket_mark)
-            .call()?;
+            .call()
+        {
+            Ok(socket) => socket,
+            Err(TunnelError::IOError(error))
+                if !request_only_v6
+                    && addr.is_ipv6()
+                    && error.kind() == std::io::ErrorKind::AddrInUse =>
+            {
+                bind::<std::net::UdpSocket>()
+                    .addr(addr)
+                    .only_v6(true)
+                    .maybe_socket_mark(mgr.flags.socket_mark)
+                    .call()?
+            }
+            Err(error) => return Err(error),
+        };
         configure_quic_socket_buffers(&socket2::SockRef::from(&socket));
         let std_socket = prepare_quic_udp_socket(socket)?;
         let runtime = default_runtime().ok_or(TunnelError::InternalError(
@@ -1324,7 +1718,7 @@ impl QuicEndpointManager {
         } else {
             (Ipv6Addr::UNSPECIFIED, 0).into()
         };
-        Self::try_create(addr, false, socket_mark)
+        Self::try_create_for_peer(addr, false, socket_mark, Some(destination))
     }
 
     #[cfg(not(target_os = "macos"))]
@@ -1368,12 +1762,15 @@ impl QuicEndpointManager {
         source: SocketAddr,
         socket_mark: Option<u32>,
         policy: &UnderlayPolicy,
+        destination: SocketAddr,
     ) -> Result<Endpoint, TunnelError> {
         ensure_local_allowed(policy, source)?;
         #[cfg(target_os = "macos")]
         if source.port() == 0 {
-            return Self::try_create(source, false, socket_mark);
+            return Self::try_create_for_peer(source, false, socket_mark, Some(destination));
         }
+        #[cfg(not(target_os = "macos"))]
+        let _ = destination;
 
         let pool = if source.is_ipv4() {
             &self.ipv4
@@ -1504,31 +1901,34 @@ impl QuicEndpointManager {
         let mut endpoint_stopping_retries = 0;
 
         loop {
-            let endpoint = self.client_endpoint_for_source(source, socket_mark, &policy)?;
+            let endpoint = self.client_endpoint_for_source(source, socket_mark, &policy, addr)?;
             let server_name = security
                 .flags
                 .camouflage_config()
                 .effective_server_name_for(addr.ip())
                 .to_owned();
-            let connecting =
-                match endpoint.connect_with(client_config(security.flags)?, addr, &server_name) {
-                    Ok(connecting) => connecting,
-                    Err(ConnectError::EndpointStopping) => {
-                        self.remove_endpoint(&endpoint);
-                        endpoint_stopping_retries += 1;
-                        if endpoint_stopping_retries > max_endpoint_stopping_retries {
-                            return Err(anyhow::Error::new(ConnectError::EndpointStopping)
-                                .context(format!("failed to create connection to {}", addr))
-                                .into());
-                        }
-                        continue;
-                    }
-                    Err(error) => {
-                        return Err(anyhow::Error::new(error)
+            let connecting = match endpoint.connect_with(
+                self.cached_client_config(security.flags)?,
+                addr,
+                &server_name,
+            ) {
+                Ok(connecting) => connecting,
+                Err(ConnectError::EndpointStopping) => {
+                    self.remove_endpoint(&endpoint);
+                    endpoint_stopping_retries += 1;
+                    if endpoint_stopping_retries > max_endpoint_stopping_retries {
+                        return Err(anyhow::Error::new(ConnectError::EndpointStopping)
                             .context(format!("failed to create connection to {}", addr))
                             .into());
                     }
-                };
+                    continue;
+                }
+                Err(error) => {
+                    return Err(anyhow::Error::new(error)
+                        .context(format!("failed to create connection to {}", addr))
+                        .into());
+                }
+            };
             let connection = connecting
                 .await
                 .with_context(|| format!("failed to connect Noise-protected QUIC to {addr}"))?;
@@ -1556,32 +1956,35 @@ impl QuicEndpointManager {
                 .camouflage_config()
                 .effective_server_name_for(addr.ip())
                 .to_owned();
-            let connecting =
-                match endpoint.connect_with(client_config(security.flags)?, addr, &server_name) {
-                    Ok(connecting) => connecting,
-                    Err(ConnectError::EndpointStopping) => {
-                        let local_addr = endpoint.local_addr().ok();
-                        let removed = self.remove_endpoint(&endpoint);
-                        endpoint_stopping_retries += 1;
-                        tracing::warn!(
-                            ?addr,
-                            ?local_addr,
-                            removed,
-                            "removed stopped quic endpoint and retry connect"
-                        );
-                        if endpoint_stopping_retries > max_endpoint_stopping_retries {
-                            return Err(anyhow::Error::new(ConnectError::EndpointStopping)
-                                .context(format!("failed to create connection to {}", addr))
-                                .into());
-                        }
-                        continue;
-                    }
-                    Err(e) => {
-                        return Err(anyhow::Error::new(e)
+            let connecting = match endpoint.connect_with(
+                self.cached_client_config(security.flags)?,
+                addr,
+                &server_name,
+            ) {
+                Ok(connecting) => connecting,
+                Err(ConnectError::EndpointStopping) => {
+                    let local_addr = endpoint.local_addr().ok();
+                    let removed = self.remove_endpoint(&endpoint);
+                    endpoint_stopping_retries += 1;
+                    tracing::warn!(
+                        ?addr,
+                        ?local_addr,
+                        removed,
+                        "removed stopped quic endpoint and retry connect"
+                    );
+                    if endpoint_stopping_retries > max_endpoint_stopping_retries {
+                        return Err(anyhow::Error::new(ConnectError::EndpointStopping)
                             .context(format!("failed to create connection to {}", addr))
                             .into());
                     }
-                };
+                    continue;
+                }
+                Err(e) => {
+                    return Err(anyhow::Error::new(e)
+                        .context(format!("failed to create connection to {}", addr))
+                        .into());
+                }
+            };
             let connection = connecting
                 .await
                 .with_context(|| format!("failed to connect Noise-protected QUIC to {addr}"))?;
@@ -2022,14 +2425,18 @@ fn decode_quic_datagram_parts(
 }
 
 /// Combines reliable QUIC control frames with the unordered DATAGRAM data
-/// lane. Poll preference alternates so a saturated data lane cannot starve
-/// control traffic and vice versa.
+/// lane. Avoids locking `conn.state` on every reliable batch when datagrams are
+/// idle, while polling datagrams whenever reliable is pending and periodically
+/// under sustained load so neither lane can starve the other.
 struct QuicHybridReader {
     reliable: mpsc::Receiver<BatchStreamItem>,
     connection: Arc<ConnWrapper>,
     datagrams: Pin<Box<quinn::ReadDatagrams>>,
     connect_stream_id: u64,
     poll_datagram_first: bool,
+    datagrams_active: bool,
+    datagram_waker_registered: bool,
+    reliable_streak: u8,
     fragments: DatagramFragments,
 }
 
@@ -2051,6 +2458,9 @@ impl QuicHybridReader {
             datagrams,
             connect_stream_id,
             poll_datagram_first: true,
+            datagrams_active: false,
+            datagram_waker_registered: false,
+            reliable_streak: 0,
             fragments: DatagramFragments::new(),
         }
     }
@@ -2082,10 +2492,14 @@ impl QuicHybridReader {
         for _ in 0..MAX_INVALID_BATCHES_PER_POLL {
             match self.datagrams.as_mut().poll(cx) {
                 Poll::Pending => {
+                    self.datagrams_active = false;
+                    self.datagram_waker_registered = true;
                     self.fragments.poll_expiry(cx);
                     return Poll::Pending;
                 }
                 Poll::Ready(Ok(mut datagrams)) => {
+                    self.datagrams_active = true;
+                    self.datagram_waker_registered = false;
                     let batch = self.decode_datagram_batch(&mut datagrams);
                     self.datagrams.as_mut().set(
                         self.connection
@@ -2097,6 +2511,8 @@ impl QuicHybridReader {
                     }
                 }
                 Poll::Ready(Err(error)) => {
+                    self.datagrams_active = false;
+                    self.datagram_waker_registered = false;
                     if is_clean_quic_close(&error) {
                         return Poll::Ready(None);
                     }
@@ -2106,6 +2522,8 @@ impl QuicHybridReader {
                 }
             }
         }
+        self.datagrams_active = true;
+        self.datagram_waker_registered = false;
         cx.waker().wake_by_ref();
         Poll::Pending
     }
@@ -2119,20 +2537,35 @@ impl Stream for QuicHybridReader {
     type Item = BatchStreamItem;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
-        let datagram_first = self.poll_datagram_first;
-        self.poll_datagram_first = !datagram_first;
+        const RELIABLE_STARVATION_CHECK_INTERVAL: u8 = 8;
 
-        if datagram_first {
+        let check_datagram_first = if self.datagrams_active {
+            let first = self.poll_datagram_first;
+            self.poll_datagram_first = !first;
+            first
+        } else {
+            !self.datagram_waker_registered
+                || self.reliable_streak >= RELIABLE_STARVATION_CHECK_INTERVAL
+        };
+
+        if check_datagram_first {
+            self.reliable_streak = 0;
             if let Poll::Ready(item) = self.poll_datagram(cx) {
                 return Poll::Ready(item);
             }
-            self.poll_reliable(cx)
-        } else {
             if let Poll::Ready(item) = self.poll_reliable(cx) {
+                self.reliable_streak = 1;
                 return Poll::Ready(item);
             }
-            self.poll_datagram(cx)
+            return Poll::Pending;
         }
+
+        if let Poll::Ready(item) = self.poll_reliable(cx) {
+            self.reliable_streak = self.reliable_streak.saturating_add(1);
+            return Poll::Ready(item);
+        }
+        self.reliable_streak = 0;
+        self.poll_datagram(cx)
     }
 }
 
@@ -2144,29 +2577,21 @@ struct QuicHybridWriter {
     pending_datagram_send: Option<DatagramBatchSend>,
     spare_datagrams: VecDeque<Bytes>,
     spare_datagram_send: Option<DatagramBatchSend>,
-    reliable_tx: Option<mpsc::Sender<ReliableWriteRequest>>,
-    pending_reliable: Option<ReliableWriteRequest>,
+    reliable_tx: Option<mpsc::Sender<PacketBatch>>,
+    pending_reliable: Option<PacketBatch>,
     pending_reliable_since: Option<Instant>,
     reliable_reserve: Option<ReliableReserve>,
-    reliable_completion: Option<oneshot::Receiver<Result<(), TunnelError>>>,
+    reliable_error: Arc<OnceLock<TunnelError>>,
     reliable_task: Option<JoinHandle<Result<(), TunnelError>>>,
+    datagrams_drained_on_close: bool,
     graceful_close: bool,
     connect_stream_id: u64,
 }
 
-struct ReliableWriteRequest {
-    batch: PacketBatch,
-    completed: oneshot::Sender<Result<(), TunnelError>>,
-}
-
 type ReliableReserve = Pin<
     Box<
-        dyn Future<
-                Output = Result<
-                    mpsc::OwnedPermit<ReliableWriteRequest>,
-                    mpsc::error::SendError<()>,
-                >,
-            > + Send,
+        dyn Future<Output = Result<mpsc::OwnedPermit<PacketBatch>, mpsc::error::SendError<()>>>
+            + Send,
     >,
 >;
 type DatagramBatchSend = tokio_util::sync::ReusableBoxFuture<
@@ -2180,12 +2605,13 @@ type DatagramBatchSend = tokio_util::sync::ReusableBoxFuture<
     ),
 >;
 
-const RELIABLE_LANE_QUEUE_BATCHES: usize = 1;
+const RELIABLE_LANE_QUEUE_BATCHES: usize = 8;
 
 fn poll_reliable_reservation(
     reservation: &mut Option<ReliableReserve>,
+    reliable_error: &OnceLock<TunnelError>,
     cx: &mut TaskContext<'_>,
-) -> Poll<Result<mpsc::OwnedPermit<ReliableWriteRequest>, SinkError>> {
+) -> Poll<Result<mpsc::OwnedPermit<PacketBatch>, SinkError>> {
     let reserve = reservation
         .as_mut()
         .expect("the reliable reservation exists before polling");
@@ -2197,9 +2623,12 @@ fn poll_reliable_reservation(
         }
         Poll::Ready(Err(_)) => {
             *reservation = None;
-            Poll::Ready(Err(TunnelError::InternalError(
-                "reliable QUIC lane stopped".to_owned(),
-            )))
+            Poll::Ready(Err(reliable_error
+                .get()
+                .map(clone_reliable_error)
+                .unwrap_or_else(|| {
+                    TunnelError::InternalError("reliable QUIC lane stopped".to_owned())
+                })))
         }
     }
 }
@@ -2226,23 +2655,58 @@ fn is_clean_quic_close(error: &quinn::ConnectionError) -> bool {
 
 const LOWTIER_PACKET_CAPSULE_TYPE: u64 = 0x4554;
 
-fn encode_packet_capsule(packet: ZCPacket) -> Result<Bytes, TunnelError> {
-    let body = packet.tunnel_payload_into_bytes();
+fn encode_packet_capsule_into(packet: ZCPacket, out: &mut BytesMut) -> Result<(), TunnelError> {
+    let body = packet.tunnel_payload();
     if body.len() < PEER_MANAGER_HEADER_SIZE || body.len() > QUIC_RELIABLE_MAX_PACKET_SIZE {
         return Err(TunnelError::InvalidPacket(
             "CONNECT-IP capsule packet has an invalid length".to_owned(),
         ));
     }
-    let mut capsule = BytesMut::with_capacity(16 + body.len());
-    put_quic_varint(&mut capsule, LOWTIER_PACKET_CAPSULE_TYPE);
-    put_quic_varint(&mut capsule, body.len() as u64);
-    capsule.extend_from_slice(&body);
+    put_quic_varint(out, LOWTIER_PACKET_CAPSULE_TYPE);
+    put_quic_varint(out, body.len() as u64);
+    out.extend_from_slice(body);
+    Ok(())
+}
+
+#[cfg(test)]
+fn encode_packet_capsule(packet: ZCPacket) -> Result<Bytes, TunnelError> {
+    let mut capsule = BytesMut::with_capacity(16 + packet.tunnel_payload().len());
+    encode_packet_capsule_into(packet, &mut capsule)?;
     Ok(capsule.freeze())
 }
 
-fn decode_packet_capsules(buffer: &mut BytesMut) -> Result<PacketBatch, TunnelError> {
-    let mut batch = PacketBatch::new();
-    while batch.len() < MAX_PACKET_BATCH_SIZE {
+fn encode_packet_batch_into(
+    batch: PacketBatch,
+    scratch: &mut BytesMut,
+    frames: &mut Vec<Bytes>,
+) -> Result<(), TunnelError> {
+    for packet in batch {
+        let body_len = packet.tunnel_payload().len();
+        if body_len < PEER_MANAGER_HEADER_SIZE || body_len > QUIC_RELIABLE_MAX_PACKET_SIZE {
+            return Err(TunnelError::InvalidPacket(
+                "CONNECT-IP capsule packet has an invalid length".to_owned(),
+            ));
+        }
+        let max_capsule_len = 16 + body_len;
+        if !scratch.is_empty()
+            && scratch.len() + max_capsule_len > QUIC_RELIABLE_MAX_H3_DATA_FRAME_BYTES
+        {
+            frames.push(scratch.split().freeze());
+        }
+        if scratch.capacity() - scratch.len() < max_capsule_len {
+            scratch.reserve(QUIC_RELIABLE_MAX_H3_DATA_FRAME_BYTES.max(max_capsule_len));
+        }
+        encode_packet_capsule_into(packet, scratch)?;
+    }
+    Ok(())
+}
+
+fn decode_packet_capsules_into(
+    buffer: &mut BytesMut,
+    pending_batches: &mut VecDeque<PacketBatch>,
+    current_batch: &mut PacketBatch,
+) -> Result<(), TunnelError> {
+    loop {
         let Some((capsule_type, type_length)) = decode_quic_varint(buffer) else {
             break;
         };
@@ -2275,109 +2739,297 @@ fn decode_packet_capsules(buffer: &mut BytesMut) -> Result<PacketBatch, TunnelEr
                 "CONNECT-IP packet capsule is too short".to_owned(),
             ));
         }
-        batch
+        if current_batch.len() >= MAX_PACKET_BATCH_SIZE {
+            let full = std::mem::replace(
+                current_batch,
+                PacketBatch::with_capacity(MAX_PACKET_BATCH_SIZE),
+            );
+            pending_batches.push_back(full);
+        }
+        current_batch
             .try_push(ZCPacket::new_from_buf(payload, ZCPacketType::DummyTunnel))
             .expect("the CONNECT-IP capsule batch checks its bound");
     }
-    Ok(batch)
+    Ok(())
 }
 
-async fn run_http3_reliable_lane(
-    connection: Connection,
-    mut stream: Box<dyn ConnectIpRequestStream>,
-    mut outgoing: mpsc::Receiver<ReliableWriteRequest>,
-    incoming: &mut Option<mpsc::Sender<BatchStreamItem>>,
-    writer_done: oneshot::Sender<Result<(), TunnelError>>,
+fn ingest_capsule_chunk(
+    receive_buffer: &mut BytesMut,
+    mut chunk: Bytes,
+    pending_batches: &mut VecDeque<PacketBatch>,
+    current_batch: &mut PacketBatch,
 ) -> Result<(), TunnelError> {
-    let mut receive_buffer = BytesMut::with_capacity(QUIC_RELIABLE_INITIAL_BUFFER_SIZE);
-    let mut outgoing_open = true;
-    let mut writer_done = Some(writer_done);
-    loop {
-        tokio::select! {
-            error = connection.closed() => {
-                return if is_clean_quic_close(&error) {
-                    if let Some(done) = writer_done.take() {
-                        let _ = done.send(Ok(()));
+    while !chunk.is_empty() {
+        let available =
+            QUIC_RELIABLE_MAX_INCOMPLETE_BUFFER_BYTES.saturating_sub(receive_buffer.len());
+        if available == 0 {
+            return Err(TunnelError::InvalidPacket(
+                "CONNECT-IP capsule receive buffer is full".to_owned(),
+            ));
+        }
+        let take = chunk.len().min(available);
+        if receive_buffer.capacity() - receive_buffer.len() < take {
+            receive_buffer.reserve(take.max(QUIC_RELIABLE_INITIAL_BUFFER_SIZE));
+        }
+        receive_buffer.extend_from_slice(&chunk[..take]);
+        chunk.advance(take);
+        decode_packet_capsules_into(receive_buffer, pending_batches, current_batch)?;
+    }
+    if receive_buffer.len() > QUIC_RELIABLE_MAX_INCOMPLETE_BUFFER_BYTES {
+        return Err(TunnelError::InvalidPacket(
+            "CONNECT-IP capsule receive buffer is full".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn decode_packet_capsules(buffer: &mut BytesMut) -> Result<PacketBatch, TunnelError> {
+    let mut pending = VecDeque::new();
+    let mut current = PacketBatch::with_capacity(MAX_PACKET_BATCH_SIZE);
+    decode_packet_capsules_into(buffer, &mut pending, &mut current)?;
+    if let Some(first) = pending.pop_front() {
+        Ok(first)
+    } else {
+        Ok(current)
+    }
+}
+
+async fn run_http3_reliable_tx(
+    connection: Connection,
+    mut send_stream: ConnectIpSendStream,
+    mut outgoing: mpsc::Receiver<PacketBatch>,
+    tx_error: Arc<OnceLock<TunnelError>>,
+) -> Result<(), TunnelError> {
+    let mut scratch = BytesMut::with_capacity(QUIC_RELIABLE_MAX_H3_DATA_FRAME_BYTES);
+    let mut frames = Vec::with_capacity(2);
+    let result: Result<(), TunnelError> = async {
+        let closed = connection.closed();
+        tokio::pin!(closed);
+        loop {
+            let batch = tokio::select! {
+                error = &mut closed => {
+                    return if is_clean_quic_close(&error) {
+                        Ok(())
+                    } else {
+                        Err(connection_closed_error(
+                            error,
+                            "QUIC connection closed during CONNECT-IP send",
+                        ))
+                    };
+                }
+                batch = outgoing.recv() => batch,
+            };
+            let Some(batch) = batch else {
+                break;
+            };
+            encode_packet_batch_into(batch, &mut scratch, &mut frames)?;
+            let mut channel_closed = false;
+            while scratch.len() < QUIC_RELIABLE_MAX_H3_DATA_FRAME_BYTES && frames.is_empty() {
+                match outgoing.try_recv() {
+                    Ok(next_batch) => {
+                        encode_packet_batch_into(next_batch, &mut scratch, &mut frames)?;
                     }
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        channel_closed = true;
+                        break;
+                    }
+                }
+            }
+            if !scratch.is_empty() {
+                frames.push(scratch.split().freeze());
+            }
+            for frame in frames.drain(..) {
+                tokio::select! {
+                    error = &mut closed => {
+                        return if is_clean_quic_close(&error) {
+                            Ok(())
+                        } else {
+                            Err(connection_closed_error(
+                                error,
+                                "QUIC connection closed during CONNECT-IP send",
+                            ))
+                        };
+                    }
+                    sent = send_stream.send_data(frame) => {
+                        match sent {
+                            Ok(()) => {}
+                            Err(_) if connection.close_reason().as_ref().is_some_and(is_clean_quic_close) => {
+                                return Ok(());
+                            }
+                            Err(error) => return Err(error),
+                        }
+                    }
+                }
+            }
+            if channel_closed {
+                break;
+            }
+        }
+        tokio::select! {
+            error = &mut closed => {
+                if is_clean_quic_close(&error) {
                     Ok(())
                 } else {
                     Err(connection_closed_error(
                         error,
-                        "QUIC connection closed during CONNECT-IP operation",
+                        "QUIC connection closed during CONNECT-IP finish",
                     ))
-                };
-            }
-            request = outgoing.recv(), if outgoing_open => {
-                let Some(request) = request else {
-                    outgoing_open = false;
-                    let result = stream.finish().await;
-                    if let Some(done) = writer_done.take() {
-                        let _ = done.send(result.as_ref().map(|_| ()).map_err(clone_reliable_error));
-                    }
-                    result?;
-                    if incoming.is_none() {
-                        return Ok(());
-                    }
-                    continue;
-                };
-                let mut result = Ok(());
-                for packet in request.batch {
-                    match encode_packet_capsule(packet) {
-                        Ok(capsule) => {
-                            if let Err(error) = stream.send_data(capsule).await {
-                                result = Err(error);
-                                break;
-                            }
-                        }
-                        Err(error) => {
-                            result = Err(error);
-                            break;
-                        }
-                    }
-                }
-                let failed = result.as_ref().err().map(clone_reliable_error);
-                let _ = request.completed.send(result);
-                if let Some(error) = failed {
-                    return Err(error);
                 }
             }
-            data = stream.recv_data(), if incoming.is_some() => {
-                let data = match data {
-                    Ok(data) => data,
+            finished = send_stream.finish() => {
+                match finished {
+                    Ok(()) => Ok(()),
                     Err(_) if connection.close_reason().as_ref().is_some_and(is_clean_quic_close) => {
-                        if let Some(done) = writer_done.take() {
-                            let _ = done.send(Ok(()));
-                        }
-                        return Ok(());
+                        Ok(())
                     }
-                    Err(error) => return Err(error),
-                };
-                let Some(data) = data else {
-                    if !receive_buffer.is_empty() {
-                        return Err(TunnelError::InvalidPacket(
-                            "CONNECT-IP stream ended inside a packet capsule".to_owned(),
-                        ));
-                    }
-                    incoming.take();
-                    if !outgoing_open {
-                        return Ok(());
-                    }
-                    continue;
-                };
-                if receive_buffer.len().saturating_add(data.len())
-                    > QUIC_RELIABLE_MAX_PACKET_SIZE + 16
-                {
-                    return Err(TunnelError::InvalidPacket(
-                        "CONNECT-IP capsule receive buffer is full".to_owned(),
-                    ));
+                    Err(error) => Err(error),
                 }
-                receive_buffer.extend_from_slice(&data);
-                let batch = decode_packet_capsules(&mut receive_buffer)?;
-                if !batch.is_empty()
-                    && incoming.as_ref().unwrap().send(Ok(batch)).await.is_err()
-                {
-                    return Ok(());
+            }
+        }
+    }
+    .await;
+
+    if let Err(error) = &result {
+        let _ = tx_error.set(clone_reliable_error(error));
+    }
+    result
+}
+
+enum ReliableRxStep {
+    Batch(PacketBatch),
+    Eof,
+}
+
+async fn next_reliable_rx_batch(
+    recv_stream: &mut ConnectIpRecvStream,
+    receive_buffer: &mut BytesMut,
+    pending_batches: &mut VecDeque<PacketBatch>,
+    current_batch: &mut PacketBatch,
+    eof: &mut bool,
+) -> Result<ReliableRxStep, TunnelError> {
+    futures::future::poll_fn(|cx| {
+        loop {
+            if let Some(batch) = pending_batches.pop_front() {
+                return Poll::Ready(Ok(ReliableRxStep::Batch(batch)));
+            }
+            if current_batch.len() >= MAX_PACKET_BATCH_SIZE {
+                let batch = std::mem::replace(
+                    current_batch,
+                    PacketBatch::with_capacity(MAX_PACKET_BATCH_SIZE),
+                );
+                return Poll::Ready(Ok(ReliableRxStep::Batch(batch)));
+            }
+            if *eof {
+                if !current_batch.is_empty() {
+                    let batch = std::mem::replace(
+                        current_batch,
+                        PacketBatch::with_capacity(MAX_PACKET_BATCH_SIZE),
+                    );
+                    return Poll::Ready(Ok(ReliableRxStep::Batch(batch)));
                 }
+                if !receive_buffer.is_empty() {
+                    return Poll::Ready(Err(TunnelError::InvalidPacket(
+                        "CONNECT-IP stream ended inside a packet capsule".to_owned(),
+                    )));
+                }
+                return Poll::Ready(Ok(ReliableRxStep::Eof));
+            }
+            match recv_stream.poll_recv_data(cx) {
+                Poll::Pending => {
+                    if !current_batch.is_empty() {
+                        let batch = std::mem::replace(
+                            current_batch,
+                            PacketBatch::with_capacity(MAX_PACKET_BATCH_SIZE),
+                        );
+                        return Poll::Ready(Ok(ReliableRxStep::Batch(batch)));
+                    }
+                    return Poll::Pending;
+                }
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Ready(Ok(None)) => {
+                    *eof = true;
+                }
+                Poll::Ready(Ok(Some(chunk))) => {
+                    if let Err(error) =
+                        ingest_capsule_chunk(receive_buffer, chunk, pending_batches, current_batch)
+                    {
+                        return Poll::Ready(Err(error));
+                    }
+                }
+            }
+        }
+    })
+    .await
+}
+
+async fn run_http3_reliable_rx(
+    connection: Connection,
+    mut recv_stream: ConnectIpRecvStream,
+    incoming: mpsc::Sender<BatchStreamItem>,
+) {
+    let mut receive_buffer = BytesMut::with_capacity(QUIC_RELIABLE_INITIAL_BUFFER_SIZE);
+    let mut pending_batches = VecDeque::new();
+    let mut current_batch = PacketBatch::with_capacity(MAX_PACKET_BATCH_SIZE);
+    let mut eof = false;
+    let closed = connection.closed();
+    tokio::pin!(closed);
+
+    loop {
+        let step = if !pending_batches.is_empty() || eof {
+            next_reliable_rx_batch(
+                &mut recv_stream,
+                &mut receive_buffer,
+                &mut pending_batches,
+                &mut current_batch,
+                &mut eof,
+            )
+            .await
+        } else {
+            tokio::select! {
+                step = next_reliable_rx_batch(
+                    &mut recv_stream,
+                    &mut receive_buffer,
+                    &mut pending_batches,
+                    &mut current_batch,
+                    &mut eof,
+                ) => step,
+                error = &mut closed => {
+                    if is_clean_quic_close(&error) {
+                        return;
+                    }
+                    send_reliable_lane_error(
+                        incoming,
+                        connection_closed_error(
+                            error,
+                            "QUIC connection closed during CONNECT-IP receive",
+                        ),
+                    )
+                    .await;
+                    return;
+                }
+            }
+        };
+
+        match step {
+            Ok(ReliableRxStep::Batch(batch)) => {
+                if incoming.send(Ok(batch)).await.is_err() {
+                    return;
+                }
+            }
+            Ok(ReliableRxStep::Eof) => return,
+            Err(_)
+                if connection
+                    .close_reason()
+                    .as_ref()
+                    .is_some_and(is_clean_quic_close) =>
+            {
+                return;
+            }
+            Err(error) => {
+                send_reliable_lane_error(incoming, error).await;
+                return;
             }
         }
     }
@@ -2385,7 +3037,8 @@ async fn run_http3_reliable_lane(
 
 impl QuicHybridWriter {
     fn new(
-        reliable_tx: mpsc::Sender<ReliableWriteRequest>,
+        reliable_tx: mpsc::Sender<PacketBatch>,
+        reliable_error: Arc<OnceLock<TunnelError>>,
         reliable_task: JoinHandle<Result<(), TunnelError>>,
         connection: Arc<ConnWrapper>,
         connect_stream_id: u64,
@@ -2402,11 +3055,19 @@ impl QuicHybridWriter {
             pending_reliable: None,
             pending_reliable_since: None,
             reliable_reserve: None,
-            reliable_completion: None,
+            reliable_error,
             reliable_task: Some(reliable_task),
+            datagrams_drained_on_close: false,
             graceful_close: false,
             connect_stream_id,
         }
+    }
+
+    fn check_reliable_error(&self) -> Result<(), SinkError> {
+        if let Some(error) = self.reliable_error.get() {
+            return Err(clone_reliable_error(error));
+        }
+        Ok(())
     }
 
     fn take_datagram_batch(
@@ -2532,6 +3193,9 @@ impl QuicHybridWriter {
     }
 
     fn poll_ready_queues(&mut self, cx: &mut TaskContext<'_>) -> Poll<Result<(), SinkError>> {
+        if let Err(error) = self.check_reliable_error() {
+            return Poll::Ready(Err(error));
+        }
         match self.poll_reliable_queue(cx) {
             Poll::Pending => return Poll::Pending,
             Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
@@ -2539,11 +3203,6 @@ impl QuicHybridWriter {
         }
         if self.pending_reliable.is_some() {
             return Poll::Pending;
-        }
-        match self.poll_reliable_completion(cx) {
-            Poll::Pending => return Poll::Pending,
-            Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-            Poll::Ready(Ok(())) => {}
         }
         loop {
             if self
@@ -2574,6 +3233,9 @@ impl QuicHybridWriter {
     }
 
     fn poll_flush_queues(&mut self, cx: &mut TaskContext<'_>) -> Poll<Result<(), SinkError>> {
+        if let Err(error) = self.check_reliable_error() {
+            return Poll::Ready(Err(error));
+        }
         match self.poll_reliable_queue(cx) {
             Poll::Pending => return Poll::Pending,
             Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
@@ -2592,45 +3254,9 @@ impl QuicHybridWriter {
                     if staged || self.pending_datagram_send.is_some() {
                         continue;
                     }
-                    match self.poll_reliable_completion(cx) {
-                        Poll::Ready(Ok(())) => {}
-                        other => return other,
-                    }
-                    return self
-                        .connection
-                        .conn
-                        .poll_datagrams_drained(cx)
-                        .map(|result| {
-                            result.map_err(|error| {
-                                TunnelError::Anyhow(
-                                    anyhow::Error::new(error)
-                                        .context("drain QUIC DATAGRAM queue failed"),
-                                )
-                            })
-                        });
+                    // Keep pipelining active during flush; full FIFO drain waits in poll_close.
+                    return Poll::Ready(self.check_reliable_error());
                 }
-            }
-        }
-    }
-
-    fn poll_reliable_completion(
-        &mut self,
-        cx: &mut TaskContext<'_>,
-    ) -> Poll<Result<(), SinkError>> {
-        let Some(completion) = self.reliable_completion.as_mut() else {
-            return Poll::Ready(Ok(()));
-        };
-        match Pin::new(completion).poll(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Ok(result)) => {
-                self.reliable_completion = None;
-                Poll::Ready(result)
-            }
-            Poll::Ready(Err(_)) => {
-                self.reliable_completion = None;
-                Poll::Ready(Err(TunnelError::InternalError(
-                    "reliable QUIC lane stopped before batch completion".to_owned(),
-                )))
             }
         }
     }
@@ -2641,19 +3267,23 @@ impl QuicHybridWriter {
         }
         if self.reliable_reserve.is_none() {
             let Some(sender) = self.reliable_tx.as_ref() else {
-                return Poll::Ready(Err(TunnelError::InternalError(
-                    "reliable QUIC lane is closed".to_owned(),
-                )));
+                return Poll::Ready(Err(self
+                    .reliable_error
+                    .get()
+                    .map(clone_reliable_error)
+                    .unwrap_or_else(|| {
+                        TunnelError::InternalError("reliable QUIC lane is closed".to_owned())
+                    })));
             };
             self.reliable_reserve = Some(Box::pin(sender.clone().reserve_owned()));
         }
 
-        match poll_reliable_reservation(&mut self.reliable_reserve, cx) {
+        match poll_reliable_reservation(&mut self.reliable_reserve, &self.reliable_error, cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(Ok(permit)) => {
-                let request = self.pending_reliable.take().unwrap();
+                let batch = self.pending_reliable.take().unwrap();
                 let _ = self.pending_reliable_since.take();
-                permit.send(request);
+                permit.send(batch);
                 Poll::Ready(Ok(()))
             }
             Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
@@ -2683,8 +3313,6 @@ impl Sink<PacketBatch> for QuicHybridWriter {
 
     fn start_send(mut self: Pin<&mut Self>, batch: PacketBatch) -> Result<(), Self::Error> {
         let writer = self.as_mut().get_mut();
-        let maximum = writer.connection.conn.max_datagram_size();
-        let mut reliable = PacketBatch::with_capacity(batch.len());
         if writer.pending_reliable.is_some() {
             return Err(TunnelError::InternalError(
                 "QUIC batch started without sink readiness".to_owned(),
@@ -2700,18 +3328,25 @@ impl Sink<PacketBatch> for QuicHybridWriter {
                 "QUIC batch started without sink readiness".to_owned(),
             ));
         }
-        writer.pending_datagrams_since = Some(std::time::Instant::now());
+
+        let batch_len = batch.len();
+        let mut maximum: Option<Option<usize>> = None;
+        let mut reliable: Option<PacketBatch> = None;
 
         for mut packet in batch {
-            match select_quic_delivery(&packet, maximum) {
+            match select_quic_delivery(&packet, None) {
                 QuicDelivery::PlainDatagram => {
+                    let max_size = *maximum.get_or_insert_with(|| {
+                        writer.pending_datagrams_since = Some(std::time::Instant::now());
+                        writer.connection.conn.max_datagram_size()
+                    });
                     if let Some(feedback) = &packet.queue_feedback {
                         feedback.bind(&writer.queue_feedback);
                     }
                     encode_lossy_quic_datagrams(
                         packet,
                         writer.connect_stream_id,
-                        maximum,
+                        max_size,
                         datagrams,
                     );
                 }
@@ -2720,41 +3355,38 @@ impl Sink<PacketBatch> for QuicHybridWriter {
                         feedback.clear();
                     }
                     reliable
+                        .get_or_insert_with(|| PacketBatch::with_capacity(batch_len))
                         .try_push(packet)
                         .expect("the reliable subset cannot exceed its input batch");
                 }
             }
         }
 
-        if reliable.is_empty() {
+        let Some(reliable) = reliable else {
             return Ok(());
-        }
-        let (completed, completion) = oneshot::channel();
-        let request = ReliableWriteRequest {
-            batch: reliable,
-            completed,
         };
+        writer.check_reliable_error()?;
         let Some(sender) = writer.reliable_tx.as_ref() else {
             return Err(TunnelError::InternalError(
                 "reliable QUIC lane is closed".to_owned(),
             ));
         };
-        match sender.try_send(request) {
-            Ok(()) => {
-                writer.reliable_completion = Some(completion);
-                Ok(())
-            }
-            Err(mpsc::error::TrySendError::Full(request)) => {
-                writer.pending_reliable = Some(request);
-                writer.reliable_completion = Some(completion);
+        match sender.try_send(reliable) {
+            Ok(()) => Ok(()),
+            Err(mpsc::error::TrySendError::Full(batch)) => {
+                writer.pending_reliable = Some(batch);
                 if writer.pending_reliable_since.is_none() {
                     writer.pending_reliable_since = Some(Instant::now());
                 }
                 Ok(())
             }
-            Err(mpsc::error::TrySendError::Closed(_)) => Err(TunnelError::InternalError(
-                "reliable QUIC lane stopped".to_owned(),
-            )),
+            Err(mpsc::error::TrySendError::Closed(_)) => Err(writer
+                .reliable_error
+                .get()
+                .map(clone_reliable_error)
+                .unwrap_or_else(|| {
+                    TunnelError::InternalError("reliable QUIC lane stopped".to_owned())
+                })),
         }
     }
 
@@ -2774,7 +3406,21 @@ impl Sink<PacketBatch> for QuicHybridWriter {
 
         let writer = self.as_mut().get_mut();
         writer.reliable_tx.take();
+        if !writer.datagrams_drained_on_close {
+            match writer.connection.conn.poll_datagrams_drained(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Err(error)) => {
+                    return Poll::Ready(Err(TunnelError::Anyhow(
+                        anyhow::Error::new(error).context("drain QUIC DATAGRAM queue failed"),
+                    )));
+                }
+                Poll::Ready(Ok(())) => {
+                    writer.datagrams_drained_on_close = true;
+                }
+            }
+        }
         let Some(task) = writer.reliable_task.as_mut() else {
+            writer.graceful_close = true;
             return Poll::Ready(Ok(()));
         };
         match Pin::new(task).poll(cx) {
@@ -2795,7 +3441,7 @@ impl Sink<PacketBatch> for QuicHybridWriter {
 #[allow(clippy::too_many_arguments)]
 fn build_connect_ip_tunnel(
     connection: Connection,
-    stream: Box<dyn ConnectIpRequestStream>,
+    stream: ConnectIpStream,
     connect_stream_id: u64,
     proxy: Option<Arc<proxy::ProxyEndpoint>>,
     info: TunnelInfo,
@@ -2854,37 +3500,33 @@ fn build_connect_ip_tunnel(
         paths.push(Arc::downgrade(&connection));
     }
     observe_quic_path(&connection);
+    let (send_stream, recv_stream) = stream.split();
     let (reliable_tx, reliable_outgoing) = mpsc::channel(RELIABLE_LANE_QUEUE_BATCHES);
     let (reliable_incoming, reliable_rx) = mpsc::channel(RELIABLE_LANE_QUEUE_BATCHES);
-    let (writer_done_tx, writer_done_rx) = oneshot::channel();
-    let supervisor_connection = connection.conn.clone();
-    tokio::spawn(async move {
-        let mut reliable_incoming = Some(reliable_incoming);
-        let result = run_http3_reliable_lane(
-            supervisor_connection,
-            stream,
-            reliable_outgoing,
-            &mut reliable_incoming,
-            writer_done_tx,
-        )
-        .await;
-        if let Err(error) = result
-            && let Some(reliable_incoming) = reliable_incoming
-        {
-            send_reliable_lane_error(reliable_incoming, error).await;
-        }
-    });
-    let writer_task = tokio::spawn(async move {
-        writer_done_rx.await.unwrap_or_else(|_| {
-            Err(TunnelError::InternalError(
-                "CONNECT-IP supervisor stopped".to_owned(),
-            ))
-        })
-    });
+    let reliable_error = Arc::new(OnceLock::new());
+    let rx_connection = connection.conn.clone();
+    tokio::spawn(run_http3_reliable_rx(
+        rx_connection,
+        recv_stream,
+        reliable_incoming,
+    ));
+    let tx_connection = connection.conn.clone();
+    let writer_task = tokio::spawn(run_http3_reliable_tx(
+        tx_connection,
+        send_stream,
+        reliable_outgoing,
+        reliable_error.clone(),
+    ));
     Ok(Box::new(
         BatchTunnelWrapper::new_with_transport_authentication_and_binding(
             QuicHybridReader::new(reliable_rx, connection.clone(), connect_stream_id),
-            QuicHybridWriter::new(reliable_tx, writer_task, connection, connect_stream_id),
+            QuicHybridWriter::new(
+                reliable_tx,
+                reliable_error,
+                writer_task,
+                connection,
+                connect_stream_id,
+            ),
             Some(info),
             transport_authenticated,
             Some(transport_binding),
@@ -2897,6 +3539,7 @@ fn build_connect_ip_tunnel(
 pub struct QuicTunnelListener {
     addr: url::Url,
     global_ctx: ArcGlobalCtx,
+    only_v6: bool,
     endpoint: Option<Endpoint>,
     endpoint_manager: Option<Arc<QuicEndpointManager>>,
     pending_state: std::sync::Mutex<PendingQuicAcceptState>,
@@ -2947,22 +3590,56 @@ impl QuicDecoyUpstreams {
 
     fn for_client(self, client: SocketAddr) -> Option<SocketAddr> {
         if client.ip().to_canonical().is_ipv4() {
-            self.v4
+            self.v4.or(self.v6)
         } else {
-            self.v6
+            self.v6.or(self.v4)
         }
     }
+}
+
+#[inline]
+fn all_short_header_segments(bytes: &[u8], len: usize, stride: usize) -> bool {
+    if len == 0 || len > bytes.len() {
+        return false;
+    }
+    let stride = stride.max(1);
+    let mut offset = 0;
+    while offset < len {
+        if bytes[offset] & 0x80 != 0 {
+            return false;
+        }
+        offset += stride;
+    }
+    true
+}
+
+const MAX_PENDING_SNI_FLOWS: usize = 64;
+const MAX_PENDING_SNI_PACKETS_PER_FLOW: usize = 4;
+const MAX_PENDING_SNI_CRYPTO_BYTES: usize = 8 * 1024;
+const PENDING_SNI_TTL: Duration = Duration::from_secs(2);
+
+#[derive(Debug)]
+struct PendingSniFlow {
+    dcid: Vec<u8>,
+    created: Instant,
+    segments: Vec<(usize, Vec<u8>)>,
+    crypto_bytes: usize,
+    packets: Vec<(quinn::udp::RecvMeta, Vec<u8>)>,
 }
 
 #[derive(Debug)]
 struct QuicDecoySocket {
     inner: Arc<dyn AsyncUdpSocket>,
     routes: Arc<dashmap::DashMap<SocketAddr, QuicSocketRouteEntry>>,
+    active_decoy_routes: Arc<AtomicUsize>,
     upstreams: QuicDecoyUpstreams,
     secret: Arc<[u8]>,
     sni_routing: bool,
     server_names: Arc<[String]>,
     replay: ParkingMutex<QuicRoutingReplayState>,
+    pending_sni: ParkingMutex<HashMap<SocketAddr, PendingSniFlow>>,
+    replay_local: ParkingMutex<VecDeque<(quinn::udp::RecvMeta, Vec<u8>)>>,
+    replay_local_count: AtomicUsize,
     decoy_tx: Option<mpsc::Sender<QuicDecoyPacket>>,
     last_route_cleanup_seconds: AtomicU64,
 }
@@ -2977,6 +3654,7 @@ impl QuicDecoySocket {
         server_names: Arc<[String]>,
     ) -> Arc<Self> {
         let routes = Arc::new(dashmap::DashMap::new());
+        let active_decoy_routes = Arc::new(AtomicUsize::new(0));
         // Keep unauthenticated ingress bounded independently of VPN routing.
         let decoy_tx = upstreams.any().then(|| {
             let (decoy_tx, decoy_rx) = mpsc::channel(64);
@@ -2985,6 +3663,7 @@ impl QuicDecoySocket {
                 upstreams,
                 socket_mark,
                 routes.clone(),
+                active_decoy_routes.clone(),
                 decoy_rx,
                 super::decoy::process_limiter(),
             ));
@@ -2993,6 +3672,7 @@ impl QuicDecoySocket {
         Arc::new(Self {
             inner,
             routes,
+            active_decoy_routes,
             upstreams,
             secret,
             sni_routing,
@@ -3001,9 +3681,137 @@ impl QuicDecoySocket {
                 markers: HashMap::new(),
                 last_cleanup: Instant::now(),
             }),
+            pending_sni: ParkingMutex::new(HashMap::new()),
+            replay_local: ParkingMutex::new(VecDeque::new()),
+            replay_local_count: AtomicUsize::new(0),
             decoy_tx,
             last_route_cleanup_seconds: AtomicU64::new(Self::now_seconds()),
         })
+    }
+
+    #[inline]
+    fn no_active_decoys(&self) -> bool {
+        !self.upstreams.any() || self.active_decoy_routes.load(Ordering::Acquire) == 0
+    }
+
+    fn matches_server_name(&self, sni: &str) -> bool {
+        self.server_names
+            .iter()
+            .any(|name| sni.eq_ignore_ascii_case(name))
+    }
+
+    fn queue_replay_local(&self, packets: Vec<(quinn::udp::RecvMeta, Vec<u8>)>) {
+        if packets.is_empty() {
+            return;
+        }
+        let mut queue = self.replay_local.lock();
+        let added = packets.len();
+        queue.extend(packets);
+        self.replay_local_count.fetch_add(added, Ordering::Release);
+    }
+
+    fn drain_replay_local(
+        &self,
+        bufs: &mut [IoSliceMut<'_>],
+        meta: &mut [quinn::udp::RecvMeta],
+    ) -> usize {
+        if self.replay_local_count.load(Ordering::Acquire) == 0 {
+            return 0;
+        }
+        let mut queue = self.replay_local.lock();
+        let mut out = 0;
+        while out < bufs.len() && out < meta.len() {
+            let Some((mut pkt_meta, bytes)) = queue.pop_front() else {
+                break;
+            };
+            self.replay_local_count.fetch_sub(1, Ordering::Release);
+            if bytes.len() <= bufs[out].len() {
+                bufs[out][..bytes.len()].copy_from_slice(&bytes);
+                pkt_meta.len = bytes.len();
+                pkt_meta.stride = bytes.len();
+                meta[out] = pkt_meta;
+                out += 1;
+            }
+        }
+        out
+    }
+
+    fn handle_incomplete_sni(
+        &self,
+        datagram: quinn::udp::RecvMeta,
+        packet: &[u8],
+        dcid: Vec<u8>,
+        segments: Vec<(usize, Vec<u8>)>,
+        now_seconds: u64,
+    ) {
+        let now = Instant::now();
+        let added_bytes: usize = segments.iter().map(|(_, data)| data.len()).sum();
+        let resolved: Option<(Option<bool>, Vec<(quinn::udp::RecvMeta, Vec<u8>)>)> = {
+            let mut pending = self.pending_sni.lock();
+            pending.retain(|_, flow| now.saturating_duration_since(flow.created) < PENDING_SNI_TTL);
+
+            if !pending.contains_key(&datagram.addr) && pending.len() >= MAX_PENDING_SNI_FLOWS {
+                Some((Some(false), vec![(datagram, packet.to_vec())]))
+            } else {
+                let flow = pending
+                    .entry(datagram.addr)
+                    .or_insert_with(|| PendingSniFlow {
+                        dcid: dcid.clone(),
+                        created: now,
+                        segments: Vec::new(),
+                        crypto_bytes: 0,
+                        packets: Vec::new(),
+                    });
+                if flow.dcid != dcid {
+                    flow.dcid = dcid;
+                    flow.created = now;
+                    flow.segments.clear();
+                    flow.crypto_bytes = 0;
+                    flow.packets.clear();
+                }
+                flow.segments.extend(segments);
+                flow.crypto_bytes = flow.crypto_bytes.saturating_add(added_bytes);
+                flow.packets.push((datagram, packet.to_vec()));
+
+                match inspect_assembled_sni(&flow.segments) {
+                    InitialSniStatus::Found(sni) => {
+                        let matched = self.matches_server_name(&sni);
+                        let packets = pending.remove(&datagram.addr).unwrap().packets;
+                        Some((Some(matched), packets))
+                    }
+                    InitialSniStatus::Missing => {
+                        let packets = pending.remove(&datagram.addr).unwrap().packets;
+                        Some((Some(false), packets))
+                    }
+                    InitialSniStatus::Incomplete
+                        if flow.packets.len() >= MAX_PENDING_SNI_PACKETS_PER_FLOW
+                            || flow.crypto_bytes >= MAX_PENDING_SNI_CRYPTO_BYTES =>
+                    {
+                        let packets = pending.remove(&datagram.addr).unwrap().packets;
+                        Some((Some(false), packets))
+                    }
+                    InitialSniStatus::Incomplete => None,
+                }
+            }
+        };
+
+        let Some((Some(matched), packets)) = resolved else {
+            return;
+        };
+        if matched {
+            self.routes.insert(
+                datagram.addr,
+                QuicSocketRouteEntry {
+                    route: QuicSocketRoute::Local,
+                    last_seen_seconds: AtomicU64::new(now_seconds),
+                },
+            );
+            self.queue_replay_local(packets);
+        } else if self.decoy_tx.is_some() && self.upstreams.for_client(datagram.addr).is_some() {
+            for (pkt_meta, bytes) in packets {
+                self.forward_decoy(pkt_meta, &bytes);
+            }
+        }
     }
 
     fn now_seconds() -> u64 {
@@ -3013,7 +3821,7 @@ impl QuicDecoySocket {
 
     #[cfg(test)]
     fn route(&self, client: SocketAddr, packet: &[u8]) -> Option<QuicSocketRoute> {
-        self.route_at(client, packet, Self::now_seconds())
+        self.route_at(client, packet, Self::now_seconds(), None)
     }
 
     fn route_at(
@@ -3021,6 +3829,7 @@ impl QuicDecoySocket {
         client: SocketAddr,
         packet: &[u8],
         now_seconds: u64,
+        datagram_meta: Option<quinn::udp::RecvMeta>,
     ) -> Option<QuicSocketRoute> {
         if let Some(entry) = self.routes.get(&client) {
             if entry.last_seen_seconds.load(Ordering::Relaxed) != now_seconds {
@@ -3060,11 +3869,25 @@ impl QuicDecoySocket {
         let has_marker = !self.secret.is_empty()
             && valid_quic_routing_marker(packet, &self.secret, SystemTime::now())
                 .is_some_and(|marker| self.admit_marker(marker));
-        let matches_sni = self
-            .server_names
-            .iter()
-            .any(|name| quic_initial_sni_eq(packet, name));
-        let route = if has_marker || ((self.sni_routing || self.secret.is_empty()) && matches_sni) {
+        let check_sni = !has_marker
+            && (self.sni_routing || self.secret.is_empty())
+            && !self.server_names.is_empty();
+        let matches_sni = if check_sni {
+            match inspect_initial_sni(packet) {
+                Some(InitialSniInspect::Found(sni)) => self.matches_server_name(&sni),
+                Some(InitialSniInspect::Incomplete { dcid, segments }) => {
+                    if let Some(meta) = datagram_meta {
+                        self.handle_incomplete_sni(meta, packet, dcid, segments, now_seconds);
+                        return None;
+                    }
+                    false
+                }
+                Some(InitialSniInspect::Missing) | None => false,
+            }
+        } else {
+            false
+        };
+        let route = if has_marker || matches_sni {
             QuicSocketRoute::Local
         } else if super::decoy::is_quic_initial(packet)
             && self.decoy_tx.is_some()
@@ -3134,6 +3957,11 @@ impl QuicDecoySocket {
         bytes: &mut [u8],
         now_seconds: u64,
     ) -> usize {
+        if self.no_active_decoys()
+            && all_short_header_segments(bytes, received.len, received.stride)
+        {
+            return received.len;
+        }
         if let Some(entry) = self.routes.get(&received.addr) {
             if entry.last_seen_seconds.load(Ordering::Relaxed) != now_seconds {
                 entry
@@ -3153,7 +3981,15 @@ impl QuicDecoySocket {
         // A GRO buffer can mix established traffic and a new Initial packet.
         for offset in (0..received.len).step_by(stride) {
             let end = (offset + stride).min(received.len);
-            match self.route_at(received.addr, &bytes[offset..end], now_seconds) {
+            let mut datagram = received;
+            datagram.len = end - offset;
+            datagram.stride = datagram.len;
+            match self.route_at(
+                received.addr,
+                &bytes[offset..end],
+                now_seconds,
+                Some(datagram),
+            ) {
                 Some(QuicSocketRoute::Local) => {
                     if offset != local_len {
                         bytes.copy_within(offset..end, local_len);
@@ -3161,9 +3997,6 @@ impl QuicDecoySocket {
                     local_len += end - offset;
                 }
                 Some(QuicSocketRoute::Decoy) => {
-                    let mut datagram = received;
-                    datagram.len = end - offset;
-                    datagram.stride = datagram.len;
                     self.forward_decoy(datagram, &bytes[offset..end]);
                 }
                 None => {}
@@ -3196,6 +4029,10 @@ impl AsyncUdpSocket for QuicDecoySocket {
         bufs: &mut [IoSliceMut<'_>],
         meta: &mut [quinn::udp::RecvMeta],
     ) -> Poll<std::io::Result<usize>> {
+        let replayed = self.drain_replay_local(bufs, meta);
+        if replayed != 0 {
+            return Poll::Ready(Ok(replayed));
+        }
         const MAX_DECOY_BATCHES_PER_POLL: usize = 8;
         for _ in 0..MAX_DECOY_BATCHES_PER_POLL {
             let count = match self.inner.poll_recv(cx, bufs, meta) {
@@ -3203,6 +4040,13 @@ impl AsyncUdpSocket for QuicDecoySocket {
                 Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
                 Poll::Ready(Ok(count)) => count,
             };
+            if self.no_active_decoys()
+                && (0..count).all(|index| {
+                    all_short_header_segments(&bufs[index], meta[index].len, meta[index].stride)
+                })
+            {
+                return Poll::Ready(Ok(count));
+            }
             let now_seconds = Self::now_seconds();
             let mut local_count = 0;
             for index in 0..count {
@@ -3217,6 +4061,10 @@ impl AsyncUdpSocket for QuicDecoySocket {
                     meta[local_count] = received;
                     local_count += 1;
                 }
+            }
+            if local_count < bufs.len() && self.replay_local_count.load(Ordering::Acquire) != 0 {
+                local_count +=
+                    self.drain_replay_local(&mut bufs[local_count..], &mut meta[local_count..]);
             }
             if local_count != 0 {
                 return Poll::Ready(Ok(local_count));
@@ -3357,6 +4205,7 @@ async fn run_quic_decoy_relays(
     upstreams: QuicDecoyUpstreams,
     socket_mark: Option<u32>,
     routes: Arc<dashmap::DashMap<SocketAddr, QuicSocketRouteEntry>>,
+    active_decoy_routes: Arc<AtomicUsize>,
     mut packets: mpsc::Receiver<QuicDecoyPacket>,
     limiter: Arc<super::decoy::DecoyLimiter>,
 ) {
@@ -3393,6 +4242,7 @@ async fn run_quic_decoy_relays(
                     continue;
                 }
                 drop(route);
+                active_decoy_routes.fetch_add(1, Ordering::Release);
                 let (flow_tx, flow_rx) = mpsc::channel(4);
                 let _ = flow_tx.try_send(packet.bytes);
                 tokio::spawn(run_quic_decoy_flow(
@@ -3408,7 +4258,9 @@ async fn run_quic_decoy_relays(
                 flows.insert(packet.client, flow_tx);
             }
             Some(client) = cleanup_rx.recv() => {
-                flows.remove(&client);
+                if flows.remove(&client).is_some() {
+                    active_decoy_routes.fetch_sub(1, Ordering::Release);
+                }
                 routes.remove_if(&client, |_, entry| entry.route == QuicSocketRoute::Decoy);
             }
         }
@@ -3548,6 +4400,7 @@ impl QuicTunnelListener {
         QuicTunnelListener {
             addr,
             global_ctx,
+            only_v6: false,
             endpoint: None,
             endpoint_manager: None,
             probe_limiter: super::decoy::process_limiter(),
@@ -3557,6 +4410,10 @@ impl QuicTunnelListener {
                 admission_limiter: QuicAdmissionLimiter::new(),
             }),
         }
+    }
+
+    pub fn set_only_v6(&mut self, only_v6: bool) {
+        self.only_v6 = only_v6;
     }
 
     async fn finish_accept(
@@ -3784,10 +4641,8 @@ impl TunnelListener for QuicTunnelListener {
         let decoy_cfg = flags.camouflage_config();
         let server_names: Arc<[String]> = Arc::from(decoy_cfg.effective_server_names());
         let endpoint = if !decoy_cfg.website_root.is_empty() && !decoy_cfg.has_decoy() {
-            QuicEndpointManager::server(&self.global_ctx, &endpoint_manager, addr)?
+            QuicEndpointManager::server(&self.global_ctx, &endpoint_manager, addr, self.only_v6)?
         } else {
-            let allows_v4 = addr.is_ipv4() || (addr.is_ipv6() && addr.ip().is_unspecified());
-            let allows_v6 = addr.is_ipv6();
             let explicit_decoy = !decoy_cfg.udp_decoy().is_empty();
             let allow_default = !addr.ip().is_loopback() && !decoy_cfg.admission_secret.is_empty();
             let udp_decoy = decoy_cfg.effective_udp_decoy(allow_default);
@@ -3800,10 +4655,10 @@ impl TunnelListener for QuicTunnelListener {
                     .await
                     .with_context(|| format!("resolve QUIC decoy upstream {udp_decoy}"))?
                 {
-                    if candidate.is_ipv4() && allows_v4 && picked.v4.is_none() {
+                    if candidate.is_ipv4() && picked.v4.is_none() {
                         ensure_remote_allowed(&policy, candidate)?;
                         picked.v4 = Some(candidate);
-                    } else if candidate.is_ipv6() && allows_v6 && picked.v6.is_none() {
+                    } else if candidate.is_ipv6() && picked.v6.is_none() {
                         ensure_remote_allowed(&policy, candidate)?;
                         picked.v6 = Some(candidate);
                     }
@@ -3824,13 +4679,11 @@ impl TunnelListener for QuicTunnelListener {
                 {
                     for candidate in addrs {
                         if candidate.is_ipv4()
-                            && allows_v4
                             && picked.v4.is_none()
                             && ensure_remote_allowed(&policy, candidate).is_ok()
                         {
                             picked.v4 = Some(candidate);
                         } else if candidate.is_ipv6()
-                            && allows_v6
                             && picked.v6.is_none()
                             && ensure_remote_allowed(&policy, candidate).is_ok()
                         {
@@ -3850,6 +4703,7 @@ impl TunnelListener for QuicTunnelListener {
             QuicEndpointManager::server_with_decoy(
                 &endpoint_manager,
                 addr,
+                self.only_v6,
                 upstreams,
                 Arc::from(decoy_cfg.admission_secret.clone().into_bytes()),
                 decoy_cfg.sni_routing,
@@ -4062,7 +4916,17 @@ impl QuicTunnelConnector {
             ensure_local_allowed(&global_ctx.get_underlay_policy(), local)?;
             ensure_remote_allowed(&global_ctx.get_underlay_policy(), remote)?;
             // This path must retain the discovery source even without configured exclusions.
-            QuicEndpointManager::try_create(local, false, global_ctx.get_flags().socket_mark)?
+            #[cfg(target_os = "macos")]
+            let endpoint = QuicEndpointManager::try_create_for_peer(
+                local,
+                false,
+                global_ctx.get_flags().socket_mark,
+                Some(remote),
+            )?;
+            #[cfg(not(target_os = "macos"))]
+            let endpoint =
+                QuicEndpointManager::try_create(local, false, global_ctx.get_flags().socket_mark)?;
+            endpoint
         };
         Ok(Self::from_discovery_endpoint(endpoint, remote, global_ctx))
     }
@@ -4442,13 +5306,13 @@ mod tests {
     }
 
     fn hybrid_writer_without_reliable_io(connection: Arc<ConnWrapper>) -> QuicHybridWriter {
-        let (sender, mut receiver) =
-            mpsc::channel::<ReliableWriteRequest>(RELIABLE_LANE_QUEUE_BATCHES);
+        let (sender, mut receiver) = mpsc::channel::<PacketBatch>(RELIABLE_LANE_QUEUE_BATCHES);
+        let reliable_error = Arc::new(OnceLock::new());
         let task = tokio::spawn(async move {
             while receiver.recv().await.is_some() {}
             Ok(())
         });
-        QuicHybridWriter::new(sender, task, connection, 0)
+        QuicHybridWriter::new(sender, reliable_error, task, connection, 0)
     }
 
     #[test]
@@ -5013,6 +5877,163 @@ mod tests {
             .unwrap();
         assert_eq!(decoded.tunnel_payload(), expected);
         assert!(buffer.is_empty());
+    }
+
+    #[test]
+    fn coalesced_multi_capsule_batch_exceeding_64kib_round_trips_and_rejects_oversized_single_capsule()
+     {
+        let mut batch = PacketBatch::with_capacity(MAX_PACKET_BATCH_SIZE);
+        let mut expected_payloads = Vec::with_capacity(MAX_PACKET_BATCH_SIZE);
+        for index in 0..MAX_PACKET_BATCH_SIZE {
+            let mut payload = vec![(index as u8).wrapping_mul(13).wrapping_add(7); 1400];
+            payload[0] = index as u8;
+            let mut packet = ZCPacket::new_with_payload(&payload);
+            packet.fill_peer_manager_hdr(1, 2, PacketType::RpcReq as u8);
+            expected_payloads.push(packet.tunnel_payload().to_vec());
+            batch.try_push(packet).unwrap();
+        }
+
+        let mut scratch = BytesMut::with_capacity(QUIC_RELIABLE_MAX_H3_DATA_FRAME_BYTES);
+        let mut frames = Vec::new();
+        encode_packet_batch_into(batch, &mut scratch, &mut frames).unwrap();
+        if !scratch.is_empty() {
+            frames.push(scratch.split().freeze());
+        }
+        assert_eq!(
+            frames.len(),
+            1,
+            "64 x 1400 B capsules should coalesce into one H3 DATA frame"
+        );
+        let coalesced = frames.pop().unwrap();
+        assert!(
+            coalesced.len() > QUIC_RELIABLE_MAX_PACKET_SIZE + 16,
+            "coalesced frame ({} B) must exceed single-capsule limit to exercise multi-capsule decoding",
+            coalesced.len()
+        );
+
+        // Case 1: entire >64 KiB coalesced chunk delivered at once.
+        let mut receive_buffer = BytesMut::with_capacity(QUIC_RELIABLE_INITIAL_BUFFER_SIZE);
+        let mut pending = VecDeque::new();
+        let mut current = PacketBatch::with_capacity(MAX_PACKET_BATCH_SIZE);
+        ingest_capsule_chunk(
+            &mut receive_buffer,
+            coalesced.clone(),
+            &mut pending,
+            &mut current,
+        )
+        .unwrap();
+        assert!(receive_buffer.is_empty());
+        let mut decoded = Vec::new();
+        for batch in pending.drain(..) {
+            decoded.extend(batch);
+        }
+        decoded.extend(current);
+        assert_eq!(decoded.len(), MAX_PACKET_BATCH_SIZE);
+        for (packet, expected) in decoded.iter().zip(&expected_payloads) {
+            assert_eq!(packet.tunnel_payload(), expected.as_slice());
+        }
+
+        // Case 2: same coalesced frame arriving in QUIC-MTU-sized chunks.
+        let mut receive_buffer = BytesMut::with_capacity(QUIC_RELIABLE_INITIAL_BUFFER_SIZE);
+        let mut pending = VecDeque::new();
+        let mut current = PacketBatch::with_capacity(MAX_PACKET_BATCH_SIZE);
+        for piece in coalesced.chunks(1200) {
+            ingest_capsule_chunk(
+                &mut receive_buffer,
+                Bytes::copy_from_slice(piece),
+                &mut pending,
+                &mut current,
+            )
+            .unwrap();
+        }
+        assert!(receive_buffer.is_empty());
+        assert!(pending.is_empty());
+        assert_eq!(current.len(), MAX_PACKET_BATCH_SIZE);
+        for (packet, expected) in current.into_iter().zip(&expected_payloads) {
+            assert_eq!(packet.tunnel_payload(), expected.as_slice());
+        }
+
+        // Case 3: a single oversized capsule (> 64 KiB) MUST still be rejected immediately.
+        let mut oversized = BytesMut::new();
+        put_quic_varint(&mut oversized, LOWTIER_PACKET_CAPSULE_TYPE);
+        put_quic_varint(&mut oversized, (QUIC_RELIABLE_MAX_PACKET_SIZE + 1) as u64);
+        oversized.extend_from_slice(&[0xaa; 64]);
+        let mut receive_buffer = BytesMut::with_capacity(QUIC_RELIABLE_INITIAL_BUFFER_SIZE);
+        let mut pending = VecDeque::new();
+        let mut current = PacketBatch::with_capacity(MAX_PACKET_BATCH_SIZE);
+        let err = ingest_capsule_chunk(
+            &mut receive_buffer,
+            oversized.freeze(),
+            &mut pending,
+            &mut current,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, TunnelError::InvalidPacket(_)),
+            "expected InvalidPacket for oversized capsule, got {err:?}"
+        );
+    }
+
+    #[test]
+    fn quic_decoy_socket_fast_path_bypasses_routes_with_empty_upstreams() {
+        RUNTIME.block_on(async {
+            let runtime = default_runtime().unwrap();
+            let std_socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            std_socket.set_nonblocking(true).unwrap();
+            let server_addr = std_socket.local_addr().unwrap();
+            let public = runtime.wrap_udp_socket(std_socket).unwrap();
+            let decoy = QuicDecoySocket::new(
+                public,
+                QuicDecoyUpstreams::default(),
+                Arc::from(b"fast-path-secret".as_slice()),
+                None,
+                false,
+                Arc::from(vec![CAMOUFLAGE_HOST.to_owned()]),
+            );
+            assert!(decoy.no_active_decoys());
+
+            // Unmarked long-header Initial without decoy upstream must still be dropped.
+            let mut unmarked_initial = vec![0xc0, 0, 0, 0, 1, 8];
+            unmarked_initial.extend_from_slice(b"unmarked");
+            unmarked_initial.resize(1200, 0);
+            let local_len = decoy.route_received(
+                quinn::udp::RecvMeta {
+                    addr: "127.0.0.1:17000".parse().unwrap(),
+                    len: unmarked_initial.len(),
+                    stride: unmarked_initial.len(),
+                    ..Default::default()
+                },
+                &mut unmarked_initial,
+            );
+            assert_eq!(local_len, 0);
+            assert!(decoy.routes.is_empty());
+
+            // Short-header (1-RTT) packet delivered through poll_recv takes the
+            // fast path without inserting or locking route entries.
+            let sender = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let short_header_pkt = vec![0x42_u8; 64];
+            sender
+                .send_to(&short_header_pkt, server_addr)
+                .await
+                .unwrap();
+
+            let mut recv_buf = vec![0_u8; 2048];
+            let mut meta = [quinn::udp::RecvMeta::default()];
+            let received = tokio::time::timeout(
+                Duration::from_secs(2),
+                futures::future::poll_fn(|cx| {
+                    let mut slices = [IoSliceMut::new(&mut recv_buf)];
+                    decoy.poll_recv(cx, &mut slices, &mut meta)
+                }),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(received, 1);
+            assert_eq!(meta[0].len, short_header_pkt.len());
+            assert_eq!(&recv_buf[..meta[0].len], short_header_pkt.as_slice());
+            assert!(decoy.routes.is_empty());
+        });
     }
 
     #[test]
@@ -5840,6 +6861,182 @@ mod tests {
 
             assert!(!authenticated);
             connection.close(0_u32.into(), b"test complete");
+        });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn darwin_connected_client_socket_delivers_peer_and_rebound_server_ports_without_port_hijack() {
+        RUNTIME.block_on(async {
+            for bind_any in [
+                SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0)),
+                SocketAddr::from((Ipv6Addr::UNSPECIFIED, 0)),
+            ] {
+                let loop_ip: IpAddr = if bind_any.is_ipv4() {
+                    Ipv4Addr::LOCALHOST.into()
+                } else {
+                    Ipv6Addr::LOCALHOST.into()
+                };
+                let primary_peer = UdpSocket::bind((loop_ip, 0)).await.unwrap();
+                let primary_addr = primary_peer.local_addr().unwrap();
+                let rebound_peer = UdpSocket::bind((loop_ip, 0)).await.unwrap();
+                let rebound_addr = rebound_peer.local_addr().unwrap();
+
+                let runtime = default_runtime().unwrap();
+                let socket = create_darwin_client_socket(
+                    bind_any,
+                    bind_any.is_ipv6(),
+                    None,
+                    primary_addr,
+                    &runtime,
+                )
+                .unwrap();
+                let local_addr = socket.local_addr().unwrap();
+                assert_ne!(local_addr.port(), 0);
+                assert_eq!(
+                    socket
+                        .max_transmit_segments()
+                        .max(socket.max_batch_segments()),
+                    32,
+                    "connected macOS client socket must expose 32-segment sendmsg_x batching"
+                );
+                let mut poller = socket.clone().create_io_poller();
+
+                // Clearing SO_REUSEPORT/SO_REUSEADDR after sibling bind prevents
+                // any third socket from sharing the client's local UDP port.
+                let hijack = socket2::Socket::new(
+                    socket2::Domain::for_address(bind_any),
+                    socket2::Type::DGRAM,
+                    Some(socket2::Protocol::UDP),
+                )
+                .unwrap();
+                if bind_any.is_ipv6() {
+                    hijack.set_only_v6(true).unwrap();
+                }
+                hijack.set_reuse_address(true).unwrap();
+                hijack.set_reuse_port(true).unwrap();
+                let hijack_addr = SocketAddr::new(bind_any.ip(), local_addr.port());
+                assert!(
+                    hijack.bind(&socket2::SockAddr::from(hijack_addr)).is_err(),
+                    "third socket must not bind the same local port {hijack_addr}"
+                );
+
+                // Primary peer TX/RX uses the connected socket fast path,
+                // including multi-segment batched sendmsg_x via try_send_partial.
+                let batch_payload = b"seg-one!seg-two!";
+                let tx_batch = quinn::udp::Transmit {
+                    destination: primary_addr,
+                    ecn: None,
+                    contents: batch_payload,
+                    segment_size: Some(8),
+                    src_ip: None,
+                };
+                let mut sent_total = 0;
+                while sent_total < batch_payload.len() {
+                    let slice = &batch_payload[sent_total..];
+                    let transmit = quinn::udp::Transmit {
+                        contents: slice,
+                        ..tx_batch
+                    };
+                    match socket.try_send_partial(&transmit) {
+                        Ok(sent) => sent_total += sent,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            futures::future::poll_fn(|cx| poller.as_mut().poll_writable(cx))
+                                .await
+                                .unwrap();
+                        }
+                        Err(error) => panic!("primary batch send failed: {error}"),
+                    }
+                }
+                let mut rx_buf = [0_u8; 64];
+                let mut from = None;
+                for expected in [b"seg-one!".as_slice(), b"seg-two!".as_slice()] {
+                    let (len, source) = tokio::time::timeout(
+                        Duration::from_secs(2),
+                        primary_peer.recv_from(&mut rx_buf),
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                    assert_eq!(&rx_buf[..len], expected);
+                    assert_eq!(source.port(), local_addr.port());
+                    from = Some(source);
+                }
+                let from = from.unwrap();
+
+                primary_peer.send_to(b"from-primary", from).await.unwrap();
+                let mut recv_buf = vec![0_u8; 128];
+                let mut meta = [quinn::udp::RecvMeta::default()];
+                let count = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    futures::future::poll_fn(|cx| {
+                        let mut slices = [IoSliceMut::new(&mut recv_buf)];
+                        socket.poll_recv(cx, &mut slices, &mut meta)
+                    }),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                assert_eq!(count, 1);
+                assert_eq!(&recv_buf[..meta[0].len], b"from-primary");
+                assert_eq!(meta[0].addr, primary_addr);
+
+                // Closing the old peer port and triggering ICMP Port Unreachable
+                // must not kill poll_recv; packets from a new server NAT port
+                // still arrive via the unconnected sibling on the same local port.
+                drop(primary_peer);
+                let tx_primary = quinn::udp::Transmit {
+                    destination: primary_addr,
+                    ecn: None,
+                    contents: b"to-closed-primary",
+                    segment_size: None,
+                    src_ip: None,
+                };
+                let _ = socket.try_send(&tx_primary);
+                rebound_peer.send_to(b"from-rebound", from).await.unwrap();
+                let count = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    futures::future::poll_fn(|cx| {
+                        let mut slices = [IoSliceMut::new(&mut recv_buf)];
+                        socket.poll_recv(cx, &mut slices, &mut meta)
+                    }),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                assert_eq!(count, 1);
+                assert_eq!(&recv_buf[..meta[0].len], b"from-rebound");
+                assert_eq!(meta[0].addr, rebound_addr);
+
+                // Replies to the new server NAT port leave from the same local port.
+                let tx_rebound = quinn::udp::Transmit {
+                    destination: rebound_addr,
+                    ecn: None,
+                    contents: b"to-rebound",
+                    segment_size: None,
+                    src_ip: None,
+                };
+                loop {
+                    match socket.try_send(&tx_rebound) {
+                        Ok(()) => break,
+                        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                            futures::future::poll_fn(|cx| poller.as_mut().poll_writable(cx))
+                                .await
+                                .unwrap();
+                        }
+                        Err(error) => panic!("rebound send failed: {error}"),
+                    }
+                }
+                let (len, rebound_from) = tokio::time::timeout(
+                    Duration::from_secs(2),
+                    rebound_peer.recv_from(&mut rx_buf),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                assert_eq!(&rx_buf[..len], b"to-rebound");
+                assert_eq!(rebound_from.port(), local_addr.port());
+            }
         });
     }
 }

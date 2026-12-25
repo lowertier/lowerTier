@@ -273,16 +273,21 @@ impl RecvStream {
     /// Discards unread data and notifies the peer to stop transmitting. Once stopped, further
     /// attempts to operate on a stream will yield `ClosedStream` errors.
     pub fn stop(&mut self, error_code: VarInt) -> Result<(), ClosedStream> {
-        let mut conn = self.conn.state.lock("RecvStream::stop");
-        if self.is_0rtt && conn.check_0rtt().is_err() {
-            return Ok(());
+        let driver = {
+            let mut conn = self.conn.state.lock("RecvStream::stop");
+            if self.is_0rtt && conn.check_0rtt().is_err() {
+                return Ok(());
+            }
+            conn.inner.recv_stream(self.stream).stop(error_code)?;
+            self.all_data_read = true;
+            // Clean up shared state that might be left over from a cancalled read
+            // operation, so `drop` doesn't have to
+            conn.blocked_readers.remove(&self.stream);
+            conn.take_driver_waker()
+        };
+        if let Some(waker) = driver {
+            waker.wake();
         }
-        conn.inner.recv_stream(self.stream).stop(error_code)?;
-        conn.wake();
-        self.all_data_read = true;
-        // Clean up shared state that might be left over from a cancalled read
-        // operation, so `drop` doesn't have to
-        conn.blocked_readers.remove(&self.stream);
         Ok(())
     }
 
@@ -309,35 +314,40 @@ impl RecvStream {
     /// This operation is cancel-safe.
     pub async fn received_reset(&mut self) -> Result<Option<VarInt>, ResetError> {
         poll_fn(|cx| {
-            let mut conn = self.conn.state.lock("RecvStream::reset");
-            if self.is_0rtt && conn.check_0rtt().is_err() {
-                return Poll::Ready(Err(ResetError::ZeroRttRejected));
-            }
-
-            if let Some(code) = self.reset {
-                return Poll::Ready(Ok(Some(code)));
-            }
-
-            match conn.inner.recv_stream(self.stream).received_reset() {
-                Err(_) => Poll::Ready(Ok(None)),
-                Ok(Some(error_code)) => {
-                    // Stream state has just now been freed, so the connection may need to issue new
-                    // stream ID flow control credit
-                    conn.wake();
-                    Poll::Ready(Ok(Some(error_code)))
+            let (result, driver) = {
+                let mut conn = self.conn.state.lock("RecvStream::reset");
+                if self.is_0rtt && conn.check_0rtt().is_err() {
+                    return Poll::Ready(Err(ResetError::ZeroRttRejected));
                 }
-                Ok(None) => {
-                    if let Some(e) = &conn.error {
-                        return Poll::Ready(Err(e.clone().into()));
+
+                if let Some(code) = self.reset {
+                    return Poll::Ready(Ok(Some(code)));
+                }
+
+                match conn.inner.recv_stream(self.stream).received_reset() {
+                    Err(_) => (Poll::Ready(Ok(None)), None),
+                    Ok(Some(error_code)) => {
+                        // Stream state has just now been freed, so the connection may need to issue new
+                        // stream ID flow control credit
+                        (Poll::Ready(Ok(Some(error_code))), conn.take_driver_waker())
                     }
-                    // Resets always notify readers, since a reset is an immediate read error. We
-                    // could introduce a dedicated channel to reduce the risk of spurious wakeups,
-                    // but that increased complexity is probably not justified, as an application
-                    // that is expecting a reset is not likely to receive large amounts of data.
-                    conn.blocked_readers.insert(self.stream, cx.waker().clone());
-                    Poll::Pending
+                    Ok(None) => {
+                        if let Some(e) = &conn.error {
+                            return Poll::Ready(Err(e.clone().into()));
+                        }
+                        // Resets always notify readers, since a reset is an immediate read error. We
+                        // could introduce a dedicated channel to reduce the risk of spurious wakeups,
+                        // but that increased complexity is probably not justified, as an application
+                        // that is expecting a reset is not likely to receive large amounts of data.
+                        conn.blocked_readers.insert(self.stream, cx.waker().clone());
+                        (Poll::Pending, None)
+                    }
                 }
+            };
+            if let Some(waker) = driver {
+                waker.wake();
             }
+            result
         })
         .await
     }
@@ -362,54 +372,63 @@ impl RecvStream {
             return Poll::Ready(Ok(None));
         }
 
-        let mut conn = self.conn.state.lock("RecvStream::poll_read");
-        if self.is_0rtt {
-            conn.check_0rtt().map_err(|()| ReadError::ZeroRttRejected)?;
-        }
-
-        // If we stored an error during a previous call, return it now. This can happen if a
-        // `read_fn` both wants to return data and also returns an error in its final stream status.
-        let status = match self.reset {
-            Some(code) => ReadStatus::Failed(None, Reset(code)),
-            None => {
-                let mut recv = conn.inner.recv_stream(self.stream);
-                let mut chunks = recv.read(ordered)?;
-                let status = read_fn(&mut chunks);
-                if chunks.finalize().should_transmit() {
-                    conn.wake();
-                }
-                status
+        let (result, driver) = {
+            let mut conn = self.conn.state.lock("RecvStream::poll_read");
+            if self.is_0rtt {
+                conn.check_0rtt().map_err(|()| ReadError::ZeroRttRejected)?;
             }
-        };
 
-        match status {
-            ReadStatus::Readable(read) => Poll::Ready(Ok(Some(read))),
-            ReadStatus::Finished(read) => {
-                self.all_data_read = true;
-                Poll::Ready(Ok(read))
-            }
-            ReadStatus::Failed(read, Blocked) => match read {
-                Some(val) => Poll::Ready(Ok(Some(val))),
+            let mut driver = None;
+            // If we stored an error during a previous call, return it now. This can happen if a
+            // `read_fn` both wants to return data and also returns an error in its final stream status.
+            let status = match self.reset {
+                Some(code) => ReadStatus::Failed(None, Reset(code)),
                 None => {
-                    if let Some(ref x) = conn.error {
-                        return Poll::Ready(Err(ReadError::ConnectionLost(x.clone())));
+                    let mut recv = conn.inner.recv_stream(self.stream);
+                    let mut chunks = recv.read(ordered)?;
+                    let status = read_fn(&mut chunks);
+                    if chunks.finalize().should_transmit() {
+                        driver = conn.take_driver_waker();
                     }
-                    conn.blocked_readers.insert(self.stream, cx.waker().clone());
-                    Poll::Pending
+                    status
                 }
-            },
-            ReadStatus::Failed(read, Reset(error_code)) => match read {
-                None => {
+            };
+
+            let result = match status {
+                ReadStatus::Readable(read) => Poll::Ready(Ok(Some(read))),
+                ReadStatus::Finished(read) => {
                     self.all_data_read = true;
-                    self.reset = Some(error_code);
-                    Poll::Ready(Err(ReadError::Reset(error_code)))
+                    Poll::Ready(Ok(read))
                 }
-                done => {
-                    self.reset = Some(error_code);
-                    Poll::Ready(Ok(done))
-                }
-            },
+                ReadStatus::Failed(read, Blocked) => match read {
+                    Some(val) => Poll::Ready(Ok(Some(val))),
+                    None => {
+                        if let Some(ref x) = conn.error {
+                            Poll::Ready(Err(ReadError::ConnectionLost(x.clone())))
+                        } else {
+                            conn.blocked_readers.insert(self.stream, cx.waker().clone());
+                            Poll::Pending
+                        }
+                    }
+                },
+                ReadStatus::Failed(read, Reset(error_code)) => match read {
+                    None => {
+                        self.all_data_read = true;
+                        self.reset = Some(error_code);
+                        Poll::Ready(Err(ReadError::Reset(error_code)))
+                    }
+                    done => {
+                        self.reset = Some(error_code);
+                        Poll::Ready(Ok(done))
+                    }
+                },
+            };
+            (result, driver)
+        };
+        if let Some(waker) = driver {
+            waker.wake();
         }
+        result
     }
 }
 
@@ -521,18 +540,23 @@ impl Drop for RecvStream {
             );
             return;
         }
-        let mut conn = self.conn.state.lock("RecvStream::drop");
+        let driver = {
+            let mut conn = self.conn.state.lock("RecvStream::drop");
 
-        // clean up any previously registered wakers
-        conn.blocked_readers.remove(&self.stream);
+            // clean up any previously registered wakers
+            conn.blocked_readers.remove(&self.stream);
 
-        if conn.error.is_some() || (self.is_0rtt && conn.check_0rtt().is_err()) {
-            return;
+            if conn.error.is_some() || (self.is_0rtt && conn.check_0rtt().is_err()) {
+                return;
+            }
+
+            // Ignore ClosedStream errors
+            let _ = conn.inner.recv_stream(self.stream).stop(0u32.into());
+            conn.take_driver_waker()
+        };
+        if let Some(waker) = driver {
+            waker.wake();
         }
-
-        // Ignore ClosedStream errors
-        let _ = conn.inner.recv_stream(self.stream).stop(0u32.into());
-        conn.wake();
     }
 }
 

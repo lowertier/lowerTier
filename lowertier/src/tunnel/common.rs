@@ -106,6 +106,15 @@ pub fn eligible_bind_addrs(
             if addr.is_ipv4() != remote.is_ipv4() {
                 return false;
             }
+            if remote.ip().is_loopback() && !addr.ip().is_loopback() {
+                return false;
+            }
+            if let IpAddr::V6(v6) = addr.ip()
+                && v6.is_unicast_link_local()
+                && !matches!(remote.ip(), IpAddr::V6(dst) if dst.is_unicast_link_local())
+            {
+                return false;
+            }
             let interface = if policy.has_interface_rules() {
                 get_interface_name_by_ip(&addr.ip())
             } else {
@@ -118,15 +127,10 @@ pub fn eligible_bind_addrs(
         .sort_by_key(|addr| std::cmp::Reverse(underlay_source_affinity(addr.ip(), remote.ip())));
     // The affinity heuristic only chooses when unrestricted connections defer
     // to the kernel route. A strict policy needs an explicitly permitted local
-    // bind even across unrelated IPv4 prefixes (for example, a NAT uplink).
-    if remote.is_ipv4() && !policy.is_active() {
-        let best = eligible
-            .first()
-            .map(|addr| underlay_source_affinity(addr.ip(), remote.ip()))
-            .unwrap_or(0);
-        if best < 16 {
-            eligible.clear();
-        }
+    // bind even across unrelated prefixes (for example, a NAT uplink).
+    if !policy.is_active() {
+        let min_prefix = if remote.is_ipv4() { 16 } else { 32 };
+        eligible.retain(|addr| underlay_source_affinity(addr.ip(), remote.ip()) >= min_prefix);
     }
 
     if policy.is_active() && eligible.is_empty() {
@@ -1253,6 +1257,31 @@ pub mod tests {
             super::eligible_bind_addrs(&policy, &[physical], remote)
                 .unwrap()
                 .is_empty()
+        );
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn unrestricted_off_link_ipv6_uses_kernel_source_selection() {
+        let policy = UnderlayPolicy::default();
+        let lan_v6 = "[fd7a:115c:a1e0::1]:0".parse().unwrap();
+        let link_local = "[fe80::1]:0".parse().unwrap();
+        let remote_global = "[2001:db8:abcd::1]:11012".parse().unwrap();
+        let remote_loopback = "[::1]:11012".parse().unwrap();
+        assert!(
+            super::eligible_bind_addrs(&policy, &[lan_v6, link_local], remote_global)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            super::eligible_bind_addrs(&policy, &[lan_v6, link_local], remote_loopback)
+                .unwrap()
+                .is_empty()
+        );
+        let on_link = "[2001:db8:1111::2]:0".parse().unwrap();
+        assert_eq!(
+            super::eligible_bind_addrs(&policy, &[lan_v6, on_link], remote_global).unwrap(),
+            vec![on_link]
         );
     }
 

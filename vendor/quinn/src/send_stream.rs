@@ -139,30 +139,35 @@ impl SendStream {
         F: FnOnce(&mut proto::SendStream) -> Result<R, proto::WriteError>,
     {
         use proto::WriteError::*;
-        let mut conn = self.conn.state.lock("SendStream::poll_write");
-        if self.is_0rtt {
-            conn.check_0rtt()
-                .map_err(|()| WriteError::ZeroRttRejected)?;
-        }
-        if let Some(ref x) = conn.error {
-            return Poll::Ready(Err(WriteError::ConnectionLost(x.clone())));
-        }
+        let (result, driver) = {
+            let mut conn = self.conn.state.lock("SendStream::poll_write");
+            if self.is_0rtt {
+                conn.check_0rtt()
+                    .map_err(|()| WriteError::ZeroRttRejected)?;
+            }
+            if let Some(ref x) = conn.error {
+                return Poll::Ready(Err(WriteError::ConnectionLost(x.clone())));
+            }
 
-        let result = match write_fn(&mut conn.inner.send_stream(self.stream)) {
-            Ok(result) => result,
-            Err(Blocked) => {
-                conn.blocked_writers.insert(self.stream, cx.waker().clone());
-                return Poll::Pending;
-            }
-            Err(Stopped(error_code)) => {
-                return Poll::Ready(Err(WriteError::Stopped(error_code)));
-            }
-            Err(ClosedStream) => {
-                return Poll::Ready(Err(WriteError::ClosedStream));
-            }
+            let result = match write_fn(&mut conn.inner.send_stream(self.stream)) {
+                Ok(result) => result,
+                Err(Blocked) => {
+                    conn.blocked_writers.insert(self.stream, cx.waker().clone());
+                    return Poll::Pending;
+                }
+                Err(Stopped(error_code)) => {
+                    return Poll::Ready(Err(WriteError::Stopped(error_code)));
+                }
+                Err(ClosedStream) => {
+                    return Poll::Ready(Err(WriteError::ClosedStream));
+                }
+            };
+
+            (result, conn.take_driver_waker())
         };
-
-        conn.wake();
+        if let Some(waker) = driver {
+            waker.wake();
+        }
         Poll::Ready(Ok(result))
     }
 
@@ -178,17 +183,20 @@ impl SendStream {
     /// called. This error is harmless and serves only to indicate that the caller may have
     /// incorrect assumptions about the stream's state.
     pub fn finish(&mut self) -> Result<(), ClosedStream> {
-        let mut conn = self.conn.state.lock("finish");
-        match conn.inner.send_stream(self.stream).finish() {
-            Ok(()) => {
-                conn.wake();
-                Ok(())
+        let driver = {
+            let mut conn = self.conn.state.lock("finish");
+            match conn.inner.send_stream(self.stream).finish() {
+                Ok(()) => conn.take_driver_waker(),
+                Err(FinishError::ClosedStream) => return Err(ClosedStream::default()),
+                // Harmless. If the application needs to know about stopped streams at this point, it
+                // should call `stopped`.
+                Err(FinishError::Stopped(_)) => return Ok(()),
             }
-            Err(FinishError::ClosedStream) => Err(ClosedStream::default()),
-            // Harmless. If the application needs to know about stopped streams at this point, it
-            // should call `stopped`.
-            Err(FinishError::Stopped(_)) => Ok(()),
+        };
+        if let Some(waker) = driver {
+            waker.wake();
         }
+        Ok(())
     }
 
     /// Close the send stream immediately.
@@ -201,12 +209,17 @@ impl SendStream {
     /// called. This error is harmless and serves only to indicate that the caller may have
     /// incorrect assumptions about the stream's state.
     pub fn reset(&mut self, error_code: VarInt) -> Result<(), ClosedStream> {
-        let mut conn = self.conn.state.lock("SendStream::reset");
-        if self.is_0rtt && conn.check_0rtt().is_err() {
-            return Ok(());
+        let driver = {
+            let mut conn = self.conn.state.lock("SendStream::reset");
+            if self.is_0rtt && conn.check_0rtt().is_err() {
+                return Ok(());
+            }
+            conn.inner.send_stream(self.stream).reset(error_code)?;
+            conn.take_driver_waker()
+        };
+        if let Some(waker) = driver {
+            waker.wake();
         }
-        conn.inner.send_stream(self.stream).reset(error_code)?;
-        conn.wake();
         Ok(())
     }
 
@@ -343,23 +356,30 @@ impl tokio::io::AsyncWrite for SendStream {
 
 impl Drop for SendStream {
     fn drop(&mut self) {
-        let mut conn = self.conn.state.lock("SendStream::drop");
+        let driver = {
+            let mut conn = self.conn.state.lock("SendStream::drop");
 
-        // clean up any previously registered wakers
-        conn.blocked_writers.remove(&self.stream);
+            // clean up any previously registered wakers
+            conn.blocked_writers.remove(&self.stream);
 
-        if conn.error.is_some() || (self.is_0rtt && conn.check_0rtt().is_err()) {
-            return;
-        }
-        match conn.inner.send_stream(self.stream).finish() {
-            Ok(()) => conn.wake(),
-            Err(FinishError::Stopped(reason)) => {
-                if conn.inner.send_stream(self.stream).reset(reason).is_ok() {
-                    conn.wake();
-                }
+            if conn.error.is_some() || (self.is_0rtt && conn.check_0rtt().is_err()) {
+                return;
             }
-            // Already finished or reset, which is fine.
-            Err(FinishError::ClosedStream) => {}
+            match conn.inner.send_stream(self.stream).finish() {
+                Ok(()) => conn.take_driver_waker(),
+                Err(FinishError::Stopped(reason)) => {
+                    if conn.inner.send_stream(self.stream).reset(reason).is_ok() {
+                        conn.take_driver_waker()
+                    } else {
+                        None
+                    }
+                }
+                // Already finished or reset, which is fine.
+                Err(FinishError::ClosedStream) => None,
+            }
+        };
+        if let Some(waker) = driver {
+            waker.wake();
         }
     }
 }

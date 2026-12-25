@@ -58,7 +58,7 @@ const DEFAULT_UDP_V6_STUN_SERVERS: &[&str] = &["stun.cloudflare.com:3478"];
 fn strict_stun_hosts(hosts: Vec<String>) -> Vec<String> {
     hosts
         .into_iter()
-        .filter(|host| host.parse::<SocketAddr>().is_ok() || host.parse::<Ipv4Addr>().is_ok())
+        .filter(|host| host.parse::<SocketAddr>().is_ok() || host.parse::<IpAddr>().is_ok())
         .collect()
 }
 

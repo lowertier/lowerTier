@@ -1,5 +1,8 @@
 //! TCP proxy bodies use native CONNECT streams on an authenticated transport.
-use super::{http2, quic::H3ServerStream};
+use super::{
+    http2,
+    quic::{H3ServerStream, fast_h3},
+};
 use crate::common::global_ctx::{ArcGlobalCtx, ProcessMemoryPermit};
 use crate::common::stats_manager::{CounterHandle, MetricName};
 use bytes::{Buf, Bytes, BytesMut};
@@ -29,7 +32,7 @@ pub(crate) const LOCAL_DESTINATION_CAPABILITY: u64 = 1 << 1;
 const SOURCE_HEADER: &str = "lowertier-proxy-v1";
 const COPY_BYTES: usize = 32 * 1024;
 pub(super) const MAX_STREAMS: usize = 32;
-type H3Requests = h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>;
+type H3Requests = h3::client::SendRequest<fast_h3::OpenStreams, Bytes>;
 #[derive(Clone)]
 #[cfg(any(feature = "socks5", test))]
 enum Requests {
@@ -37,23 +40,11 @@ enum Requests {
     H2(h2::client::SendRequest<http2::H2Data>),
 }
 #[cfg(any(feature = "socks5", test))]
-type ClientSend = h3::client::RequestStream<
-    <h3_quinn::BidiStream<Bytes> as h3::quic::BidiStream<Bytes>>::SendStream,
-    Bytes,
->;
+type ClientSend = h3::client::RequestStream<fast_h3::SendStream<Bytes>, Bytes>;
 #[cfg(any(feature = "socks5", test))]
-type ClientRecv = h3::client::RequestStream<
-    <h3_quinn::BidiStream<Bytes> as h3::quic::BidiStream<Bytes>>::RecvStream,
-    Bytes,
->;
-type ServerSend = h3::server::RequestStream<
-    <h3_quinn::BidiStream<Bytes> as h3::quic::BidiStream<Bytes>>::SendStream,
-    Bytes,
->;
-type ServerRecv = h3::server::RequestStream<
-    <h3_quinn::BidiStream<Bytes> as h3::quic::BidiStream<Bytes>>::RecvStream,
-    Bytes,
->;
+type ClientRecv = h3::client::RequestStream<fast_h3::RecvStream, Bytes>;
+type ServerSend = h3::server::RequestStream<fast_h3::SendStream<Bytes>, Bytes>;
+type ServerRecv = h3::server::RequestStream<fast_h3::RecvStream, Bytes>;
 fn error(error: impl std::fmt::Display) -> io::Error {
     io::Error::other(error.to_string())
 }

@@ -13,30 +13,102 @@ const QUIC_V2: [u8; 4] = [0x6b, 0x33, 0x43, 0xcf];
 const HEADER_PROTECTION_SAMPLE: usize = 16;
 const MAX_CRYPTO: usize = 16 * 1024;
 
+pub(super) enum InitialSniStatus {
+    Found(String),
+    Missing,
+    Incomplete,
+}
+
+pub(super) enum InitialSniInspect {
+    Found(String),
+    Missing,
+    Incomplete {
+        dcid: Vec<u8>,
+        segments: Vec<(usize, Vec<u8>)>,
+    },
+}
+
+#[cfg(test)]
 pub fn quic_initial_sni_eq(packet: &[u8], server_name: &str) -> bool {
     quic_initial_sni(packet).is_some_and(|sni| sni.eq_ignore_ascii_case(server_name))
 }
 
+#[cfg(test)]
 pub fn quic_initial_sni(packet: &[u8]) -> Option<String> {
-    let crypto = decrypt_initial_crypto(packet)?;
-    tls_client_hello_sni(&crypto)
+    match inspect_initial_sni(packet)? {
+        InitialSniInspect::Found(sni) => Some(sni),
+        InitialSniInspect::Missing | InitialSniInspect::Incomplete { .. } => None,
+    }
+}
+
+pub(super) fn inspect_initial_sni(packet: &[u8]) -> Option<InitialSniInspect> {
+    let (dcid, segments) = decrypt_initial_crypto_segments(packet)?;
+    match inspect_assembled_sni(&segments) {
+        InitialSniStatus::Found(sni) => Some(InitialSniInspect::Found(sni)),
+        InitialSniStatus::Missing => Some(InitialSniInspect::Missing),
+        InitialSniStatus::Incomplete => Some(InitialSniInspect::Incomplete { dcid, segments }),
+    }
+}
+
+pub(super) fn inspect_assembled_sni(segments: &[(usize, Vec<u8>)]) -> InitialSniStatus {
+    if segments.is_empty() {
+        return InitialSniStatus::Incomplete;
+    }
+    let mut order: Vec<usize> = (0..segments.len()).collect();
+    order.sort_unstable_by_key(|&idx| segments[idx].0);
+
+    let mut contiguous_end = 0usize;
+    for &idx in &order {
+        let (off, ref data) = segments[idx];
+        if off <= contiguous_end {
+            contiguous_end = contiguous_end.max(off.saturating_add(data.len()).min(MAX_CRYPTO));
+        } else {
+            break;
+        }
+    }
+    if contiguous_end < 4 {
+        return InitialSniStatus::Incomplete;
+    }
+
+    let mut crypto = vec![0u8; contiguous_end];
+    for &idx in &order {
+        let (off, ref data) = segments[idx];
+        if off >= contiguous_end {
+            break;
+        }
+        let copy_len = data.len().min(contiguous_end - off);
+        crypto[off..off + copy_len].copy_from_slice(&data[..copy_len]);
+    }
+
+    if crypto[0] != 0x01 {
+        return InitialSniStatus::Missing;
+    }
+    let hello_len = u32::from_be_bytes([0, crypto[1], crypto[2], crypto[3]]) as usize;
+    if let Some(sni) = tls_client_hello_sni(&crypto) {
+        return InitialSniStatus::Found(sni);
+    }
+    if crypto.len() >= 4_usize.saturating_add(hello_len) {
+        InitialSniStatus::Missing
+    } else {
+        InitialSniStatus::Incomplete
+    }
 }
 
 fn initial_suite() -> Suite {
     static SUITE: OnceLock<Suite> = OnceLock::new();
     *SUITE.get_or_init(|| {
-        rustls::crypto::ring::default_provider()
+        crate::tunnel::stealth_tls::stealth_crypto_provider()
             .cipher_suites
             .iter()
             .find_map(|cs| match (cs.suite(), cs.tls13()) {
                 (rustls::CipherSuite::TLS13_AES_128_GCM_SHA256, Some(tls13)) => tls13.quic_suite(),
                 _ => None,
             })
-            .expect("ring TLS 1.3 AES-128-GCM provides QUIC initial keys")
+            .expect("stealth crypto provider TLS 1.3 AES-128-GCM provides QUIC initial keys")
     })
 }
 
-fn decrypt_initial_crypto(packet: &[u8]) -> Option<Vec<u8>> {
+fn decrypt_initial_crypto_segments(packet: &[u8]) -> Option<(Vec<u8>, Vec<(usize, Vec<u8>)>)> {
     if packet.len() < 7 || packet[0] & 0xc0 != 0xc0 {
         return None;
     }
@@ -95,7 +167,8 @@ fn decrypt_initial_crypto(packet: &[u8]) -> Option<Vec<u8>> {
         .packet
         .decrypt_in_place(packet_number, &header, &mut payload)
         .ok()?;
-    collect_crypto(plain)
+    let segments = collect_crypto_segments(plain)?;
+    Some((dcid.to_vec(), segments))
 }
 
 fn take_cid<'a>(packet: &'a [u8], offset: &mut usize) -> Option<&'a [u8]> {
@@ -129,9 +202,9 @@ fn packet_number(bytes: &[u8]) -> u64 {
         .fold(0, |value, byte| (value << 8) | u64::from(*byte))
 }
 
-fn collect_crypto(frames: &[u8]) -> Option<Vec<u8>> {
+fn collect_crypto_segments(frames: &[u8]) -> Option<Vec<(usize, Vec<u8>)>> {
     let mut offset = 0;
-    let mut crypto = Vec::new();
+    let mut segments = Vec::new();
     while offset < frames.len() {
         let ty = get_varint(frames, &mut offset)?;
         match ty {
@@ -150,15 +223,14 @@ fn collect_crypto(frames: &[u8]) -> Option<Vec<u8>> {
                 if needed > MAX_CRYPTO {
                     return None;
                 }
-                if crypto.len() < needed {
-                    crypto.resize(needed, 0);
+                if !data.is_empty() {
+                    segments.push((crypto_offset, data.to_vec()));
                 }
-                crypto[crypto_offset..needed].copy_from_slice(data);
             }
             _ => break,
         }
     }
-    (!crypto.is_empty()).then_some(crypto)
+    (!segments.is_empty()).then_some(segments)
 }
 
 fn tls_client_hello_sni(crypto: &[u8]) -> Option<String> {
@@ -166,7 +238,11 @@ fn tls_client_hello_sni(crypto: &[u8]) -> Option<String> {
         return None;
     }
     let hello_len = u32::from_be_bytes([0, crypto[1], crypto[2], crypto[3]]) as usize;
-    let hello = crypto.get(4..4 + hello_len)?;
+    // Hybrid post-quantum ClientHellos (e.g. X25519MLKEM768) exceed the 1200-byte
+    // QUIC Initial MTU and split across multiple Initial packets. Parse the
+    // available prefix so an SNI extension in the first Initial packet is still read.
+    let hello_end = 4_usize.checked_add(hello_len)?.min(crypto.len());
+    let hello = crypto.get(4..hello_end)?;
     if hello.len() < 38 {
         return None;
     }
@@ -183,7 +259,7 @@ fn tls_client_hello_sni(crypto: &[u8]) -> Option<String> {
         hello.get(offset..offset + 2)?.try_into().ok()?,
     ));
     offset += 2;
-    let extensions_end = offset.checked_add(extensions_len)?;
+    let extensions_end = offset.checked_add(extensions_len)?.min(hello.len());
     let extensions = hello.get(offset..extensions_end)?;
     let mut ext_off = 0;
     while ext_off + 4 <= extensions.len() {
@@ -314,5 +390,21 @@ mod tests {
         assert!(quic_initial_sni_eq(&packet, "CHALLENGES.CLOUDFLARE.COM"));
         assert!(!quic_initial_sni_eq(&packet, "other.example.com"));
         assert!(quic_initial_sni(&[0xc0, 0, 0, 0, 1, 0]).is_none());
+
+        // Split across two CRYPTO segments (as with hybrid post-quantum ClientHello).
+        let split = hello.len() / 2;
+        let first = vec![(0, hello[..split].to_vec())];
+        assert!(matches!(
+            inspect_assembled_sni(&first),
+            InitialSniStatus::Incomplete
+        ));
+        let both = vec![
+            (0, hello[..split].to_vec()),
+            (split, hello[split..].to_vec()),
+        ];
+        assert!(matches!(
+            inspect_assembled_sni(&both),
+            InitialSniStatus::Found(ref sni) if sni == "challenges.cloudflare.com"
+        ));
     }
 }

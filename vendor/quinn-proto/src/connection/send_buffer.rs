@@ -23,7 +23,14 @@ pub(super) struct SendBuffer {
     acks: RangeSet,
     /// Previously transmitted ranges deemed lost
     retransmits: RangeSet,
+    /// Cached segment index for O(1) monotonic reads in `get()`
+    cached_seg_idx: usize,
+    /// Stream offset of the start of `unacked_segments[cached_seg_idx]` when `cached_seg_idx > 0`
+    cached_seg_offset: u64,
 }
+
+/// Only shrink `unacked_segments` once fully drained and its capacity exceeds this floor.
+const SHRINK_CAPACITY_FLOOR: usize = 1024;
 
 impl SendBuffer {
     /// Construct an empty buffer at the initial offset
@@ -33,6 +40,9 @@ impl SendBuffer {
 
     /// Append application data to the end of the stream
     pub(super) fn write(&mut self, data: Bytes) {
+        if data.is_empty() {
+            return;
+        }
         self.unacked_len += data.len();
         self.offset += data.len() as u64;
         self.unacked_segments.push_back(data);
@@ -61,15 +71,18 @@ impl SendBuffer {
                 if front.len() <= to_advance {
                     to_advance -= front.len();
                     self.unacked_segments.pop_front();
-
-                    if self.unacked_segments.len() * 4 < self.unacked_segments.capacity() {
-                        self.unacked_segments.shrink_to_fit();
-                    }
+                    self.cached_seg_idx = self.cached_seg_idx.saturating_sub(1);
                 } else {
                     front.advance(to_advance);
                     to_advance = 0;
                 }
             }
+        }
+
+        if self.unacked_segments.is_empty()
+            && self.unacked_segments.capacity() > SHRINK_CAPACITY_FLOOR
+        {
+            self.unacked_segments.shrink_to_fit();
         }
     }
 
@@ -136,20 +149,32 @@ impl SendBuffer {
     /// in noncontiguous fashion in the send buffer. In this case callers
     /// should call the function again with an incremented start offset to
     /// retrieve more data.
-    pub(super) fn get(&self, offsets: Range<u64>) -> &[u8] {
+    pub(super) fn get(&mut self, offsets: Range<u64>) -> &[u8] {
         let base_offset = self.offset - self.unacked_len as u64;
+        if offsets.start >= offsets.end || offsets.start < base_offset || offsets.start >= self.offset
+        {
+            return &[];
+        }
 
-        let mut segment_offset = base_offset;
-        for segment in self.unacked_segments.iter() {
-            if offsets.start >= segment_offset
-                && offsets.start < segment_offset + segment.len() as u64
-            {
+        let (mut idx, mut segment_offset) =
+            if self.cached_seg_idx > 0 && offsets.start >= self.cached_seg_offset {
+                (self.cached_seg_idx, self.cached_seg_offset)
+            } else {
+                (0, base_offset)
+            };
+
+        while let Some(segment) = self.unacked_segments.get(idx) {
+            let seg_len = segment.len();
+            let seg_end = segment_offset + seg_len as u64;
+            if offsets.start < seg_end {
+                self.cached_seg_idx = idx;
+                self.cached_seg_offset = segment_offset;
                 let start = (offsets.start - segment_offset) as usize;
                 let end = (offsets.end - segment_offset) as usize;
-
-                return &segment[start..end.min(segment.len())];
+                return &self.unacked_segments[idx][start..end.min(seg_len)];
             }
-            segment_offset += segment.len() as u64;
+            segment_offset = seg_end;
+            idx += 1;
         }
 
         &[]
@@ -164,6 +189,7 @@ impl SendBuffer {
     pub(super) fn retransmit_all_for_0rtt(&mut self) {
         debug_assert_eq!(self.offset, self.unacked_len as u64);
         self.unsent = 0;
+        self.cached_seg_idx = 0;
     }
 
     /// First stream offset unwritten by the application, i.e. the offset that the next write will
@@ -390,5 +416,91 @@ mod tests {
             result.extend_from_slice(&segment[..]);
         }
         result
+    }
+
+    #[test]
+    fn sequential_cursor_retransmit_and_ack_invalidation() {
+        let mut buf = SendBuffer::new();
+        let seg_count = 2048usize;
+        let seg_size = 16usize;
+        for i in 0..seg_count {
+            let payload = vec![(i % 251) as u8; seg_size];
+            buf.write(Bytes::from(payload));
+        }
+
+        // Monotonic forward reads advance the cursor across all segments.
+        for i in 0..seg_count {
+            let start = (i * seg_size) as u64;
+            let first_half = buf.get(start..start + 7);
+            assert_eq!(first_half, vec![(i % 251) as u8; 7].as_slice());
+            assert_eq!(buf.cached_seg_idx, i);
+            let second_half = buf.get(start + 7..start + seg_size as u64);
+            assert_eq!(
+                second_half,
+                vec![(i % 251) as u8; seg_size - 7].as_slice()
+            );
+            assert_eq!(buf.cached_seg_idx, i);
+        }
+
+        // Out-of-order retransmission jumps backward accurately, then resumes forward.
+        let retx_idx = 13usize;
+        let retx_off = (retx_idx * seg_size) as u64;
+        assert_eq!(
+            buf.get(retx_off + 3..retx_off + seg_size as u64),
+            vec![(retx_idx % 251) as u8; seg_size - 3].as_slice()
+        );
+        assert_eq!(buf.cached_seg_idx, retx_idx);
+
+        // Advance cursor back near the tail, then ack prefix segments (both full and partial).
+        let tail_idx = 2000usize;
+        let tail_off = (tail_idx * seg_size) as u64;
+        assert_eq!(
+            buf.get(tail_off..tail_off + seg_size as u64),
+            vec![(tail_idx % 251) as u8; seg_size].as_slice()
+        );
+        assert_eq!(buf.cached_seg_idx, tail_idx);
+
+        // Ack 500.5 segments from the front: cursor index shifts by 500, offset stays exact.
+        let ack_bytes = (500 * seg_size + 8) as u64;
+        buf.ack(0..ack_bytes);
+        assert_eq!(buf.cached_seg_idx, tail_idx - 500);
+        assert_eq!(buf.cached_seg_offset, tail_off);
+        // Verify reads at both the partially-trimmed front and the cached tail.
+        assert_eq!(
+            buf.get(tail_off..tail_off + seg_size as u64),
+            vec![(tail_idx % 251) as u8; seg_size].as_slice()
+        );
+        assert_eq!(
+            buf.get(ack_bytes..ack_bytes + 8),
+            vec![(500 % 251) as u8; 8].as_slice()
+        );
+
+        // Ack past the cached cursor resets it cleanly.
+        let ack_past = (1800 * seg_size) as u64;
+        buf.ack(ack_bytes..ack_past);
+        assert_eq!(buf.cached_seg_idx, 0);
+        assert_eq!(
+            buf.get(ack_past..ack_past + seg_size as u64),
+            vec![(1800 % 251) as u8; seg_size].as_slice()
+        );
+
+        // Capacity is retained while non-empty and reclaimed once drained past the floor.
+        assert!(buf.unacked_segments.capacity() > SHRINK_CAPACITY_FLOOR);
+        buf.ack(ack_past..(seg_count * seg_size) as u64);
+        assert!(buf.unacked_segments.is_empty());
+        assert_eq!(buf.unacked_segments.capacity(), 0);
+    }
+
+    #[test]
+    fn ack_does_not_shrink_below_capacity_floor() {
+        let mut buf = SendBuffer::new();
+        for _ in 0..64 {
+            buf.write(Bytes::from_static(b"abcd"));
+        }
+        let initial_cap = buf.unacked_segments.capacity();
+        assert!(initial_cap >= 64 && initial_cap <= SHRINK_CAPACITY_FLOOR);
+        buf.ack(0..(64 * 4));
+        assert!(buf.unacked_segments.is_empty());
+        assert_eq!(buf.unacked_segments.capacity(), initial_cap);
     }
 }

@@ -559,6 +559,7 @@ impl ManualConnectorManager {
                 }
             };
             tracing::info!(?addrs, ?dead_url, "get ip from url done");
+            let enable_ipv6 = data.global_ctx.get_flags().enable_ipv6;
             let mut has_ipv4 = false;
             let mut has_ipv6 = false;
             for addr in addrs {
@@ -567,7 +568,7 @@ impl ManualConnectorManager {
                         ip_versions.insert(0, IpVersion::V4);
                     }
                     has_ipv4 = true;
-                } else if addr.is_ipv6() {
+                } else if addr.is_ipv6() && enable_ipv6 {
                     if !has_ipv6 {
                         ip_versions.push(IpVersion::V6);
                     }

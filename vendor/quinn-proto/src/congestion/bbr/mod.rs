@@ -57,6 +57,9 @@ pub struct Bbr {
     round_count: u64,
     bw_at_last_round: u64,
     round_wo_bw_gain: u64,
+    round_loss_events: u64,
+    round_lost_bytes: u64,
+    round_acked_bytes: u64,
     ack_aggregation: AckAggregationState,
     random_number_generator: Pcg32,
 }
@@ -99,6 +102,9 @@ impl Bbr {
             round_count: 0,
             bw_at_last_round: 0,
             round_wo_bw_gain: 0,
+            round_loss_events: 0,
+            round_lost_bytes: 0,
+            round_acked_bytes: 0,
             ack_aggregation: AckAggregationState::default(),
             random_number_generator: Pcg32::from_rng(&mut rand::rng()),
         }
@@ -214,10 +220,10 @@ impl Bbr {
 
     fn is_min_rtt_expired(&self, now: Instant, app_limited: bool) -> bool {
         !app_limited
+            && self.min_rtt < Duration::MAX
             && self
                 .probe_rtt_last_started_at
-                .map(|last| now.saturating_duration_since(last) > Duration::from_secs(10))
-                .unwrap_or(true)
+                .is_some_and(|last| now.saturating_duration_since(last) > Duration::from_secs(10))
     }
 
     fn maybe_enter_or_exit_probe_rtt(
@@ -255,6 +261,7 @@ impl Bbr {
                     }
                 }
                 Some(exit_time) if is_round_start && now >= exit_time => {
+                    self.probe_rtt_last_started_at = Some(now);
                     if !self.is_at_full_bandwidth {
                         self.enter_startup_mode();
                     } else {
@@ -270,9 +277,11 @@ impl Bbr {
 
     fn get_target_cwnd(&self, gain: f32) -> u64 {
         let bw = self.max_bandwidth.get_estimate();
-        let bdp = self.min_rtt.as_micros() as u64 * bw;
-        let bdpf = bdp as f64;
-        let cwnd = ((gain as f64 * bdpf) / 1_000_000f64) as u64;
+        if bw == 0 || self.min_rtt == Duration::MAX {
+            return self.init_cwnd;
+        }
+        let bdp = u128::from(bw).saturating_mul(self.min_rtt.as_nanos());
+        let cwnd = ((gain as f64 * bdp as f64) / 1_000_000_000f64) as u64;
         // BDP estimate will be zero if no bandwidth samples are available yet.
         if cwnd == 0 {
             return self.init_cwnd;
@@ -290,21 +299,30 @@ impl Bbr {
 
     fn calculate_pacing_rate(&mut self) {
         let bw = self.max_bandwidth.get_estimate();
-        if bw == 0 {
-            return;
-        }
         let target_rate = (bw as f64 * self.pacing_gain as f64) as u64;
         if self.is_at_full_bandwidth {
-            self.pacing_rate = target_rate;
+            if bw != 0 {
+                self.pacing_rate = target_rate;
+            }
             return;
         }
 
-        // Pace at the rate of initial_window / RTT as soon as RTT measurements are
-        // available.
-        if self.pacing_rate == 0 && self.min_rtt.as_nanos() != 0 {
-            self.pacing_rate =
-                BandwidthEstimation::bw_from_delta(self.init_cwnd, self.min_rtt).unwrap();
-            return;
+        // Pace at the rate of initial_window / RTT (scaled by high_gain in Startup)
+        // as soon as RTT measurements are available.
+        if self.pacing_rate == 0
+            && self.min_rtt > Duration::ZERO
+            && self.min_rtt < Duration::MAX
+        {
+            if let Some(base_rate) =
+                BandwidthEstimation::bw_from_delta(self.init_cwnd, self.min_rtt)
+            {
+                let gain = if self.mode == Mode::Startup {
+                    self.high_gain as f64
+                } else {
+                    1.0
+                };
+                self.pacing_rate = (base_rate as f64 * gain) as u64;
+            }
         }
 
         // Do not decrease the pacing rate during startup.
@@ -313,11 +331,21 @@ impl Bbr {
         }
     }
 
+    fn non_loss_min_cwnd(&self) -> u64 {
+        self.min_cwnd
+            .max(K_NON_LOSS_MIN_CWND_PACKETS * self.current_mtu)
+    }
+
     fn calculate_cwnd(&mut self, bytes_acked: u64, excess_acked: u64) {
         if self.mode == Mode::ProbeRtt {
             return;
         }
-        let mut target_window = self.get_target_cwnd(self.cwnd_gain);
+        let cwnd_floor = if !self.recovery_state.in_recovery() {
+            self.non_loss_min_cwnd()
+        } else {
+            self.min_cwnd
+        };
+        let mut target_window = self.get_target_cwnd(self.cwnd_gain).max(cwnd_floor);
         if self.is_at_full_bandwidth {
             // Add the max recently measured ack aggregation to CWND.
             target_window += self.ack_aggregation.max_ack_height.get();
@@ -342,8 +370,8 @@ impl Bbr {
         }
 
         // Enforce the limits on the congestion window.
-        if self.cwnd < self.min_cwnd {
-            self.cwnd = self.min_cwnd;
+        if self.cwnd < cwnd_floor {
+            self.cwnd = cwnd_floor;
         }
     }
 
@@ -380,7 +408,7 @@ impl Bbr {
     }
 
     /// <https://datatracker.ietf.org/doc/html/draft-cardwell-iccrg-bbr-congestion-control#section-4.3.2.2>
-    fn check_if_full_bw_reached(&mut self, app_limited: bool) {
+    fn check_if_full_bw_reached(&mut self, app_limited: bool, in_flight: u64) {
         if app_limited {
             return;
         }
@@ -389,10 +417,12 @@ impl Bbr {
             return;
         }
         if self.min_rtt > Duration::ZERO && self.min_rtt < Duration::MAX {
-            let bdp = ((self.min_rtt.as_micros() as u64)
-                .saturating_mul(self.max_bandwidth.get_estimate()))
-                / 1_000_000;
-            if bdp < self.init_cwnd {
+            let bdp = (self
+                .min_rtt
+                .as_nanos()
+                .saturating_mul(u128::from(self.max_bandwidth.get_estimate())))
+                / 1_000_000_000;
+            if bdp < u128::from(self.init_cwnd) {
                 return;
             }
         }
@@ -406,8 +436,16 @@ impl Bbr {
         }
 
         self.round_wo_bw_gain += 1;
+        let round_flight = self
+            .round_acked_bytes
+            .saturating_add(self.round_lost_bytes)
+            .max(in_flight.saturating_add(self.round_lost_bytes));
+        let sustained_startup_loss = self.round_loss_events >= K_STARTUP_FULL_LOSS_COUNT
+            || (self.round_lost_bytes > self.current_mtu
+                && u128::from(self.round_lost_bytes).saturating_mul(50)
+                    > u128::from(round_flight));
         if self.round_wo_bw_gain >= K_ROUND_TRIPS_WITHOUT_GROWTH_BEFORE_EXITING_STARTUP as u64
-            || (self.recovery_state.in_recovery())
+            || sustained_startup_loss
         {
             self.is_at_full_bandwidth = true;
         }
@@ -441,8 +479,13 @@ impl Controller for Bbr {
         self.max_bandwidth
             .on_ack(now, sent, bytes, self.round_count, app_limited);
         self.acked_bytes += bytes;
-        if self.is_min_rtt_expired(now, app_limited) || self.min_rtt > rtt.min() {
-            self.min_rtt = rtt.min();
+        let sample_rtt = rtt.latest();
+        let expired = self.is_min_rtt_expired(now, app_limited);
+        if expired || sample_rtt <= self.min_rtt {
+            self.min_rtt = sample_rtt;
+            if !expired {
+                self.probe_rtt_last_started_at = Some(now);
+            }
         }
     }
 
@@ -454,6 +497,7 @@ impl Controller for Bbr {
         largest_packet_num_acked: Option<u64>,
     ) {
         let bytes_acked = self.max_bandwidth.bytes_acked_this_window();
+        self.round_acked_bytes = self.round_acked_bytes.saturating_add(bytes_acked);
         let previous_mode = self.mode;
         let excess_acked = self.ack_aggregation.update_ack_aggregation_bytes(
             bytes_acked,
@@ -486,8 +530,13 @@ impl Controller for Bbr {
             self.update_gain_cycle_phase(now, in_flight);
         }
 
-        if is_round_start && !self.is_at_full_bandwidth {
-            self.check_if_full_bw_reached(app_limited);
+        if is_round_start {
+            if !self.is_at_full_bandwidth {
+                self.check_if_full_bw_reached(app_limited, in_flight);
+            }
+            self.round_loss_events = 0;
+            self.round_lost_bytes = 0;
+            self.round_acked_bytes = 0;
         }
 
         self.maybe_exit_startup_or_drain(now, in_flight);
@@ -518,6 +567,10 @@ impl Controller for Bbr {
         lost_bytes: u64,
     ) {
         self.loss_state.lost_bytes += lost_bytes;
+        if lost_bytes > 0 {
+            self.round_loss_events = self.round_loss_events.saturating_add(1);
+            self.round_lost_bytes = self.round_lost_bytes.saturating_add(lost_bytes);
+        }
         self.max_bandwidth.on_loss(lost_bytes);
     }
 
@@ -541,7 +594,7 @@ impl Controller for Bbr {
         ControllerMetrics {
             congestion_window: self.window(),
             ssthresh: None,
-            pacing_rate: Some(self.pacing_rate * 8),
+            pacing_rate: Some(self.pacing_rate.saturating_mul(8)),
         }
     }
 
@@ -605,11 +658,11 @@ impl AckAggregationState {
     ) -> u64 {
         // Compute how many bytes are expected to be delivered, assuming max
         // bandwidth is correct.
-        let expected_bytes_acked = max_bandwidth
-            * now
-                .saturating_duration_since(self.aggregation_epoch_start_time.unwrap_or(now))
-                .as_micros() as u64
-            / 1_000_000;
+        let expected_bytes_acked = (u128::from(max_bandwidth).saturating_mul(
+            now.saturating_duration_since(self.aggregation_epoch_start_time.unwrap_or(now))
+                .as_nanos(),
+        ) / 1_000_000_000)
+            .min(u128::from(u64::MAX)) as u64;
 
         // Reset the current aggregation epoch as soon as the ack arrival rate is
         // less than or equal to the max bandwidth.
@@ -689,9 +742,14 @@ const K_PACING_GAIN: [f32; 8] = [1.25, 0.75, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0];
 
 const K_STARTUP_GROWTH_TARGET: f32 = 1.25;
 const K_ROUND_TRIPS_WITHOUT_GROWTH_BEFORE_EXITING_STARTUP: u8 = 3;
+const K_STARTUP_FULL_LOSS_COUNT: u64 = 8;
 
 // Start with the recommended ten datagrams before measuring path capacity.
 const K_INITIAL_CONGESTION_WINDOW: u64 = 10;
+// Minimum congestion window (in packets) on a healthy, zero-loss path outside
+// ProbeRtt and loss recovery. Keeps cwnd strictly above delayed-ACK thresholds
+// (e.g. ack_eliciting_threshold = 8 -> 9 packets) on low-RTT paths where BDP is small.
+const K_NON_LOSS_MIN_CWND_PACKETS: u64 = 16;
 
 const PROBE_RTT_BASED_ON_BDP: bool = true;
 const DRAIN_TO_TARGET: bool = true;
@@ -833,5 +891,218 @@ mod tests {
         controller.max_bandwidth.on_ack(acked, sent, 1200, 1, false);
         controller.on_end_acks(acked, 0, false, Some(2));
         assert_eq!(controller.mode, Mode::ProbeRtt);
+    }
+
+    #[test]
+    fn sub_microsecond_min_rtt_does_not_truncate_bdp_to_zero() {
+        let mut controller = Bbr::new(Arc::new(BbrConfig::default()), 1452);
+        let rtt = Duration::from_nanos(500);
+        let now = Instant::now();
+        controller.min_rtt = rtt;
+        // 500_000 B delivered in 500 ns => 1 TB/s bandwidth; BDP = 500_000 B.
+        controller.on_sent(now, 500_000, 1);
+        controller.max_bandwidth.on_ack(now + rtt, now, 500_000, 0, false);
+        controller.on_end_acks(now + rtt, 0, false, Some(1));
+        assert!(controller.get_target_cwnd(2.0) >= 900_000);
+    }
+
+    #[test]
+    fn initial_pacing_rate_in_startup_includes_high_gain() {
+        let mut controller = Bbr::new(Arc::new(BbrConfig::default()), 1452);
+        let rtt_dur = Duration::from_millis(10);
+        let mut rtt = RttEstimator::new(Duration::from_millis(333));
+        rtt.update(Duration::ZERO, rtt_dur);
+        let now = Instant::now();
+        controller.on_sent(now, 1452, 1);
+        controller.on_ack(now + rtt_dur, now, 1452, false, &rtt);
+        controller.on_end_acks(now + rtt_dur, 0, false, Some(1));
+
+        let expected_base =
+            BandwidthEstimation::bw_from_delta(controller.init_cwnd, rtt_dur).unwrap();
+        let expected = (expected_base as f64 * K_DEFAULT_HIGH_GAIN as f64) as u64;
+        assert_eq!(controller.pacing_rate, expected);
+    }
+
+    #[test]
+    fn single_loss_does_not_exit_startup_but_sustained_loss_does() {
+        let mut controller = Bbr::new(Arc::new(BbrConfig::default()), 1200);
+        let rtt_dur = Duration::from_millis(10);
+        let mut rtt = RttEstimator::new(rtt_dur);
+        rtt.update(Duration::ZERO, rtt_dur);
+        let mut now = Instant::now();
+        controller.cwnd = 200_000;
+
+        // Round 1: establish baseline bandwidth above init_cwnd BDP (20 MB/s => 200 KB BDP).
+        controller.on_sent(now, 200_000, 1);
+        controller.on_ack(now + rtt_dur, now, 200_000, false, &rtt);
+        controller.on_end_acks(now + rtt_dur, 0, false, Some(1));
+        assert_eq!(controller.mode, Mode::Startup);
+
+        // Round 2: same bandwidth (no growth) + a SINGLE lost packet (1200 B = 0.6%) must NOT exit Startup.
+        now += rtt_dur;
+        controller.on_sent(now, 200_000, 2);
+        controller.on_congestion_event(now + rtt_dur, now, false, 1200);
+        controller.on_ack(now + rtt_dur, now, 198_800, false, &rtt);
+        controller.on_end_acks(now + rtt_dur, 0, false, Some(2));
+        assert_eq!(controller.mode, Mode::Startup);
+        assert!(!controller.is_at_full_bandwidth);
+
+        // Round 3: sustained loss (> 2% of flight, e.g. 6000 B out of 200_000 B = 3%) MUST exit Startup.
+        now += rtt_dur;
+        controller.on_sent(now, 200_000, 3);
+        controller.on_congestion_event(now + rtt_dur, now, false, 6_000);
+        controller.on_ack(now + rtt_dur, now, 194_000, false, &rtt);
+        controller.on_end_acks(now + rtt_dur, 100_000, false, Some(3));
+        assert!(controller.is_at_full_bandwidth);
+        assert_ne!(controller.mode, Mode::Startup);
+    }
+
+    #[test]
+    fn eight_loss_events_in_one_round_exits_startup() {
+        let mut controller = Bbr::new(Arc::new(BbrConfig::default()), 1200);
+        let rtt_dur = Duration::from_millis(10);
+        let mut rtt = RttEstimator::new(rtt_dur);
+        rtt.update(Duration::ZERO, rtt_dur);
+        let mut now = Instant::now();
+        controller.cwnd = 2_000_000;
+
+        // Round 1: establish large BDP so 8 * 1200 B (< 0.5%) only triggers via event count.
+        controller.on_sent(now, 2_000_000, 1);
+        controller.on_ack(now + rtt_dur, now, 2_000_000, false, &rtt);
+        controller.on_end_acks(now + rtt_dur, 0, false, Some(1));
+        assert_eq!(controller.mode, Mode::Startup);
+
+        // Round 2: 8 distinct single-packet loss events (< 0.5% of flight) in one round.
+        now += rtt_dur;
+        controller.on_sent(now, 2_000_000, 10);
+        for _ in 0..8 {
+            controller.on_congestion_event(now + rtt_dur, now, false, 1200);
+        }
+        controller.on_ack(now + rtt_dur, now, 1_990_400, false, &rtt);
+        controller.on_end_acks(now + rtt_dur, 1_000_000, false, Some(10));
+        assert!(controller.is_at_full_bandwidth);
+        assert_ne!(controller.mode, Mode::Startup);
+    }
+
+    #[test]
+    fn fresh_min_rtt_refreshes_probe_timestamp_and_expiry_tracks_latest_rtt() {
+        let mut controller = Bbr::new(Arc::new(BbrConfig::default()), 1200);
+        let mut rtt = RttEstimator::new(Duration::from_millis(333));
+        let start = Instant::now();
+
+        // Initial RTT = 5 ms.
+        rtt.update(Duration::ZERO, Duration::from_millis(5));
+        controller.on_sent(start, 20_000, 1);
+        controller.on_ack(start + Duration::from_millis(5), start, 20_000, false, &rtt);
+        controller.on_end_acks(start + Duration::from_millis(5), 0, false, Some(1));
+        assert_eq!(controller.min_rtt, Duration::from_millis(5));
+        assert_eq!(controller.mode, Mode::Startup);
+
+        // At t = 6s, fresh 5 ms RTT refreshes `probe_rtt_last_started_at`.
+        let t6 = start + Duration::from_secs(6);
+        rtt.update(Duration::ZERO, Duration::from_millis(5));
+        controller.on_sent(t6, 20_000, 2);
+        controller.on_ack(t6 + Duration::from_millis(5), t6, 20_000, false, &rtt);
+        controller.on_end_acks(t6 + Duration::from_millis(5), 0, false, Some(2));
+        assert_eq!(controller.probe_rtt_last_started_at, Some(t6 + Duration::from_millis(5)));
+
+        // At t = 11s (5s after refresh, 11s after start), must NOT enter ProbeRtt.
+        let t11 = start + Duration::from_secs(11);
+        rtt.update(Duration::ZERO, Duration::from_millis(6));
+        controller.on_sent(t11, 20_000, 3);
+        controller.on_ack(t11 + Duration::from_millis(6), t11, 20_000, false, &rtt);
+        controller.on_end_acks(t11 + Duration::from_millis(6), 0, false, Some(3));
+        assert_ne!(controller.mode, Mode::ProbeRtt);
+
+        // At t = 17s (> 10s after t = 6s refresh), route RTT increased to 25 ms.
+        // Expired min_rtt must update to rtt.latest() (25 ms), NOT rtt.min() (5 ms), and enter ProbeRtt.
+        let t17 = start + Duration::from_secs(17);
+        rtt.update(Duration::ZERO, Duration::from_millis(25));
+        assert_eq!(rtt.min(), Duration::from_millis(5));
+        assert_eq!(rtt.latest(), Duration::from_millis(25));
+        controller.on_sent(t17, 20_000, 4);
+        controller.on_ack(t17 + Duration::from_millis(25), t17, 20_000, false, &rtt);
+        controller.on_end_acks(t17 + Duration::from_millis(25), 0, false, Some(4));
+        assert_eq!(controller.min_rtt, Duration::from_millis(25));
+        assert_eq!(controller.mode, Mode::ProbeRtt);
+    }
+
+    #[test]
+    fn low_rtt_zero_loss_probe_bw_floors_cwnd_while_probe_rtt_and_recovery_drop_to_min() {
+        const MTU: u16 = 1452;
+        const MTU_U64: u64 = MTU as u64;
+        let mut controller = Bbr::new(Arc::new(BbrConfig::default()), MTU);
+        let rtt_dur = Duration::from_micros(50);
+        let mut rtt = RttEstimator::new(rtt_dur);
+        rtt.update(Duration::ZERO, rtt_dur);
+        let mut now = Instant::now();
+
+        // Establish 50 us min_rtt and 100 MB/s bandwidth => BDP = 5_000 B.
+        // Without the non-loss floor, 2 * BDP = 10_000 B (< 9 * 1452 = 13_068 B).
+        controller.on_sent(now, 5_000, 1);
+        controller.on_ack(now + rtt_dur, now, 5_000, false, &rtt);
+        controller.on_end_acks(now + rtt_dur, 0, false, Some(1));
+        assert_eq!(controller.min_rtt, rtt_dur);
+        assert_eq!(controller.get_target_cwnd(2.0), 10_000);
+
+        // Enter ProbeBw from a larger startup window and run zero-loss rounds.
+        controller.is_at_full_bandwidth = true;
+        controller.cwnd = 100_000;
+        controller.enter_probe_bandwidth_mode(now + rtt_dur);
+        let mut pn = 2u64;
+        for _ in 0..4 {
+            now += Duration::from_millis(1);
+            controller.on_sent(now, 5_000, pn);
+            controller.on_ack(now + rtt_dur, now, 5_000, false, &rtt);
+            controller.on_end_acks(now + rtt_dur, 0, false, Some(pn));
+            assert_eq!(controller.mode, Mode::ProbeBw);
+            assert!(!controller.recovery_state.in_recovery());
+            assert!(
+                controller.window() >= 16 * MTU_U64,
+                "expected ProbeBw window >= {}, got {}",
+                16 * MTU_U64,
+                controller.window()
+            );
+            pn += 1;
+        }
+
+        // Expire min_rtt (> 10s) to enter ProbeRtt; window must drop to min_cwnd (4 * MTU).
+        now += Duration::from_secs(11);
+        controller.on_sent(now, MTU_U64, pn);
+        controller.on_ack(now + rtt_dur, now, MTU_U64, false, &rtt);
+        controller.on_end_acks(now + rtt_dur, 0, false, Some(pn));
+        assert_eq!(controller.mode, Mode::ProbeRtt);
+        assert_eq!(controller.window(), 4 * MTU_U64);
+        pn += 1;
+
+        // Exit ProbeRtt after 200 ms; ProbeBw window must return to >= 16 * MTU.
+        now += Duration::from_millis(250);
+        controller.on_sent(now, MTU_U64, pn);
+        controller.on_ack(now + rtt_dur, now, MTU_U64, false, &rtt);
+        controller.on_end_acks(now + rtt_dur, 0, false, Some(pn));
+        assert_eq!(controller.mode, Mode::ProbeBw);
+        assert!(controller.window() >= 16 * MTU_U64);
+        pn += 1;
+
+        // Active loss recovery must still clamp window via recovery_window (down to min_cwnd).
+        now += Duration::from_millis(1);
+        let first_in_loss_flight = pn;
+        controller.on_sent(now, 4 * MTU_U64, first_in_loss_flight);
+        pn += 1;
+        controller.on_sent(now, 2 * MTU_U64, pn);
+        controller.on_congestion_event(now + rtt_dur, now, false, 2 * MTU_U64);
+        controller.on_ack(now + rtt_dur, now, MTU_U64, false, &rtt);
+        controller.on_end_acks(now + rtt_dur, 3 * MTU_U64, false, Some(first_in_loss_flight));
+        assert!(controller.recovery_state.in_recovery());
+        assert_eq!(controller.window(), 4 * MTU_U64);
+        pn += 1;
+
+        // Once loss recovery completes with zero losses, window restores to >= 16 * MTU.
+        now += Duration::from_millis(1);
+        controller.on_sent(now, MTU_U64, pn);
+        controller.on_ack(now + rtt_dur, now, MTU_U64, false, &rtt);
+        controller.on_end_acks(now + rtt_dur, 0, false, Some(pn));
+        assert!(!controller.recovery_state.in_recovery());
+        assert!(controller.window() >= 16 * MTU_U64);
     }
 }

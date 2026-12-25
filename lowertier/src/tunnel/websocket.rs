@@ -1,14 +1,12 @@
 use super::{
     FromUrl, IpVersion, TransportBinding, TransportBindingKind, Tunnel, TunnelConnector,
-    TunnelError, TunnelListener,
-    common::TunnelWrapper,
-    packet_def::{ZCPacket, ZCPacketType},
+    TunnelError, TunnelListener, common::TunnelWrapper,
 };
 use crate::tunnel::common::{bind, ensure_local_allowed, ensure_remote_allowed};
 use crate::{common::underlay_policy::UnderlayPolicy, proto::common::TunnelInfo};
 use anyhow::Context;
 use forwarded_header_value::ForwardedHeaderValue;
-use futures::{SinkExt, StreamExt, future::BoxFuture, stream::FuturesUnordered};
+use futures::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use pnet::ipnetwork::IpNetwork;
 use std::{
     collections::HashMap,
@@ -21,9 +19,10 @@ use tokio::{
     time::timeout,
 };
 use tokio_rustls::TlsAcceptor;
-use tokio_websockets::{ClientBuilder, Config as WebSocketConfig, Limits, Message, ServerBuilder};
+use tokio_websockets::{ClientBuilder, Config as WebSocketConfig, Limits, ServerBuilder};
 
 mod cdn;
+mod fast;
 
 const HTTP_1_1_ALPN: &[u8] = b"http/1.1";
 const MAX_PENDING_ACCEPTS: usize = 32;
@@ -130,6 +129,7 @@ fn browser_ws_client<'a>(
         .map_err(|_| TunnelError::InvalidAddr(format!("invalid websocket origin for {addr}")))?;
     let mut client =
         ClientBuilder::from_uri(http::Uri::try_from(ws_http_url(addr).to_string()).unwrap())
+            .config(WebSocketConfig::default().flush_threshold(64 * 1024))
             .limits(Limits::default().max_payload_len(Some(MAX_WS_MESSAGE_BYTES)));
     if let Some(admission) = super::stealth_tls::ConnectIpAdmission::from_flags(flags) {
         client = client.add_header(
@@ -144,12 +144,7 @@ fn browser_ws_client<'a>(
             http::HeaderValue::from_static(cdn::SUBPROTOCOL),
         )?;
     }
-    if super::tcp_lanes::requested(addr)? > 1 {
-        // Explicit batch flushes still send small/control messages immediately.
-        client = client
-            .config(WebSocketConfig::default().flush_threshold(64 * 1024))
-            .limits(Limits::default().max_payload_len(Some(super::tcp_lanes::MAX_PENDING_BYTES)));
-    }
+    let _ = super::tcp_lanes::requested(addr)?;
     client
         .max_headers(128)
         .add_header(http::header::ORIGIN, origin)?
@@ -166,41 +161,6 @@ fn browser_ws_client<'a>(
             http::HeaderValue::from_static("no-cache"),
         )
         .map_err(Into::into)
-}
-
-fn sink_from_zc_packet<E>(mut msg: ZCPacket) -> futures::future::Ready<Result<Message, E>> {
-    if let Some(feedback) = msg.queue_feedback.take() {
-        feedback.clear();
-    }
-    futures::future::ready(Ok(Message::binary(msg.tunnel_payload_into_bytes())))
-}
-
-async fn map_from_ws_message(
-    msg: Result<Message, tokio_websockets::Error>,
-) -> Option<Result<ZCPacket, TunnelError>> {
-    if let Err(e) = msg {
-        return Some(Err(TunnelError::WebSocketError(e)));
-    }
-
-    let msg = msg.unwrap();
-    if msg.is_close() {
-        tracing::debug!("received WebSocket close frame");
-        return None;
-    }
-    if msg.is_ping() || msg.is_pong() {
-        return None;
-    }
-
-    if !msg.is_binary() {
-        let msg = format!("{:?}", msg);
-        tracing::error!(?msg, "Invalid packet");
-        return Some(Err(TunnelError::InvalidPacket(msg)));
-    }
-
-    Some(Ok(ZCPacket::new_from_owned_bytes(
-        msg.into_payload().into(),
-        ZCPacketType::DummyTunnel,
-    )))
 }
 
 pub struct WsTunnelListener {
@@ -373,6 +333,7 @@ impl WsTunnelListener {
         let stream = super::decoy::ProbeIo::new(stream, guard.clone());
         let admission = super::stealth_tls::ConnectIpAdmission::from_flags(&self.flags);
         let mut server = ServerBuilder::new()
+            .config(WebSocketConfig::default().flush_threshold(64 * 1024))
             .limits(Limits::default().max_payload_len(Some(MAX_WS_MESSAGE_BYTES)));
         if ws_via_cdn(&self.addr) {
             server = server.add_header(
@@ -380,13 +341,7 @@ impl WsTunnelListener {
                 http::HeaderValue::from_static(cdn::SUBPROTOCOL),
             )?;
         }
-        if super::tcp_lanes::requested(&self.addr)? > 1 {
-            server = server
-                .config(WebSocketConfig::default().flush_threshold(64 * 1024))
-                .limits(
-                    Limits::default().max_payload_len(Some(super::tcp_lanes::MAX_PENDING_BYTES)),
-                );
-        }
+        let _ = super::tcp_lanes::requested(&self.addr)?;
         let (request, stream) = server
             .max_headers(128)
             .accept_if(stream, |request| {
@@ -452,16 +407,13 @@ impl WsTunnelListener {
         if ws_via_cdn(&self.addr) {
             return cdn::accept(stream, info, guard).await;
         }
-        let (write, read) = stream.split();
-
-        Ok(Box::new(
-            TunnelWrapper::new_with_transport_binding(
-                read.filter_map(map_from_ws_message),
-                write.with(sink_from_zc_packet),
-                Some(info),
-                transport_binding,
-            )
-            .with_probe_guard(guard),
+        let (io, leftover) = stream.into_parts();
+        Ok(fast::wrap_server(
+            io,
+            leftover,
+            info,
+            transport_binding,
+            guard,
         ))
     }
 }
@@ -484,6 +436,7 @@ impl TunnelListener for WsTunnelListener {
             .call()?;
 
         super::common::size_tcp_socket_buffers(&socket2::SockRef::from(&socket));
+        super::tcp_dial::enable_tcp_fastopen_listener(&socket);
         let listener = socket.listen(1024)?;
         self.addr
             .set_port(Some(listener.local_addr()?.port()))
@@ -699,13 +652,8 @@ impl WsTunnelConnector {
             }
             return timeout(Duration::from_secs(10), cdn::connect(client, info)).await?;
         }
-        let (write, read) = client.split();
-        Ok(Box::new(TunnelWrapper::new_with_transport_binding(
-            read.filter_map(map_from_ws_message),
-            write.with(sink_from_zc_packet),
-            Some(info),
-            binding,
-        )))
+        let (io, leftover) = client.into_parts();
+        Ok(fast::wrap_client(io, leftover, info, binding))
     }
 }
 
@@ -753,6 +701,8 @@ impl TunnelConnector for WsTunnelConnector {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use crate::tunnel::packet_def::ZCPacket;
+    use futures::SinkExt;
 
     #[tokio::test]
     async fn stalled_tls_client_does_not_block_wss_acceptance() {
@@ -938,7 +888,7 @@ pub mod tests {
         feedback.bind(&transport);
         let mut packet = ZCPacket::new_with_payload(b"wss");
         packet.queue_feedback = Some(feedback);
-        let _ = sink_from_zc_packet::<TunnelError>(packet);
+        let _ = fast::PendingFrame::encode(packet, fast::WsRole::Client, [1, 2, 3, 4]).unwrap();
         assert_eq!(Arc::weak_count(&transport), 0);
         for (path, expected) in [
             ("/", "/ws"),
@@ -1103,19 +1053,26 @@ pub mod tests {
     }
     #[tokio::test]
     async fn owned_websocket_receive_reuses_payload_and_preserves_control_handling() {
-        let bytes = bytes::Bytes::from(vec![0x42; 64]);
-        let pointer = bytes.as_ptr();
-        let packet = map_from_ws_message(Ok(Message::binary(bytes)))
-            .await
+        let mut frame = bytes::BytesMut::with_capacity(64 * 1024);
+        frame.extend_from_slice(&[0x82, 64]);
+        let payload_start = frame.as_ptr().wrapping_add(2);
+        frame.extend_from_slice(&[0x42; 64]);
+        let packet = fast::parse_single_frame_for_test(frame, fast::WsRole::Client)
             .unwrap()
             .unwrap();
-        assert_eq!(packet.tunnel_payload().as_ptr(), pointer);
+        assert_eq!(packet.tunnel_payload().as_ptr(), payload_start);
         assert_eq!(packet.tunnel_payload(), &[0x42; 64]);
+
+        let mut text_frame = bytes::BytesMut::from(&[0x81, 7][..]);
+        text_frame.extend_from_slice(b"invalid");
+        assert!(fast::parse_single_frame_for_test(text_frame, fast::WsRole::Client).is_err());
+
+        let mut ping_frame = bytes::BytesMut::from(&[0x89, 4][..]);
+        ping_frame.extend_from_slice(b"ping");
         assert!(
-            map_from_ws_message(Ok(Message::text("invalid")))
-                .await
+            fast::parse_single_frame_for_test(ping_frame, fast::WsRole::Client)
                 .unwrap()
-                .is_err()
+                .is_none()
         );
     }
 

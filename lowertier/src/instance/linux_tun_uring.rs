@@ -23,15 +23,21 @@ pub(crate) fn enabled() -> bool {
     })
 }
 
+type CompletionResult = (io::Result<(usize, usize)>, Vec<BytesMut>, Vec<usize>);
+
 struct Work {
     buffers: Vec<BytesMut>,
-    completion: oneshot::Sender<(io::Result<(usize, usize)>, Vec<BytesMut>)>,
+    indices: Vec<usize>,
+    use_indices: bool,
+    payload_offset: usize,
+    completion: oneshot::Sender<CompletionResult>,
 }
 
 #[derive(Clone)]
 pub(crate) struct IoUringTunWriter {
     sender: SyncSender<Work>,
     terminal_error: Arc<OnceLock<String>>,
+    default_payload_offset: usize,
 }
 
 impl IoUringTunWriter {
@@ -43,10 +49,11 @@ impl IoUringTunWriter {
         let worker_error = terminal_error.clone();
         thread::Builder::new()
             .name(format!("lowertier-tun-uring-{queue_index}"))
-            .spawn(move || run_worker(ring, fd, receiver, payload_offset, worker_error))?;
+            .spawn(move || run_worker(ring, fd, receiver, worker_error))?;
         Ok(Self {
             sender,
             terminal_error,
+            default_payload_offset: payload_offset,
         })
     }
 
@@ -54,17 +61,44 @@ impl IoUringTunWriter {
         &self,
         buffers: Vec<BytesMut>,
     ) -> (io::Result<(usize, usize)>, Vec<BytesMut>) {
+        let (result, buffers, _indices) = self
+            .submit_work(buffers, Vec::new(), false, self.default_payload_offset)
+            .await;
+        (result, buffers)
+    }
+
+    pub(crate) async fn submit_selected(
+        &self,
+        buffers: Vec<BytesMut>,
+        indices: Vec<usize>,
+        payload_offset: usize,
+    ) -> CompletionResult {
+        self.submit_work(buffers, indices, true, payload_offset)
+            .await
+    }
+
+    async fn submit_work(
+        &self,
+        buffers: Vec<BytesMut>,
+        indices: Vec<usize>,
+        use_indices: bool,
+        payload_offset: usize,
+    ) -> CompletionResult {
         if let Some(error) = self.terminal_error.get() {
             return (
                 Err(io::Error::other(format!(
                     "io_uring TUN writer stopped: {error}"
                 ))),
                 buffers,
+                indices,
             );
         }
         let (completion, result) = oneshot::channel();
         let work = Work {
             buffers,
+            indices,
+            use_indices,
+            payload_offset,
             completion,
         };
         match self.sender.try_send(work) {
@@ -76,6 +110,7 @@ impl IoUringTunWriter {
                         "io_uring TUN work queue is full",
                     )),
                     work.buffers,
+                    work.indices,
                 );
             }
             Err(TrySendError::Disconnected(work)) => {
@@ -85,6 +120,7 @@ impl IoUringTunWriter {
                         "io_uring TUN worker is closed",
                     )),
                     work.buffers,
+                    work.indices,
                 );
             }
         }
@@ -95,6 +131,7 @@ impl IoUringTunWriter {
                     io::ErrorKind::BrokenPipe,
                     "io_uring TUN worker dropped its completion",
                 )),
+                Vec::new(),
                 Vec::new(),
             ),
         }
@@ -115,17 +152,26 @@ fn run_worker(
     mut ring: IoUring,
     fd: OwnedFd,
     receiver: Receiver<Work>,
-    payload_offset: usize,
     terminal_error: Arc<OnceLock<String>>,
 ) {
     while let Ok(work) = receiver.recv() {
         let Work {
             mut buffers,
+            indices,
+            use_indices,
+            payload_offset,
             completion,
         } = work;
-        let result = submit_batch(&mut ring, fd.as_raw_fd(), &mut buffers, payload_offset);
+        let selected = use_indices.then_some(indices.as_slice());
+        let result = submit_batch(
+            &mut ring,
+            fd.as_raw_fd(),
+            &mut buffers,
+            selected,
+            payload_offset,
+        );
         let failed = result.as_ref().err().map(ToString::to_string);
-        let completion_closed = completion.send((result, buffers)).is_err();
+        let completion_closed = completion.send((result, buffers, indices)).is_err();
         if let Some(error) = failed {
             let _ = terminal_error.set(error);
             return;
@@ -136,45 +182,67 @@ fn run_worker(
     }
 }
 
+fn resolve_buffer_index(selected: Option<&[usize]>, slot: usize) -> usize {
+    match selected {
+        Some(indices) => indices[slot],
+        None => slot,
+    }
+}
+
 fn submit_batch(
     ring: &mut IoUring,
     fd: RawFd,
     buffers: &mut [BytesMut],
+    selected: Option<&[usize]>,
     payload_offset: usize,
 ) -> io::Result<(usize, usize)> {
-    if buffers.is_empty() {
+    let count = match selected {
+        Some(indices) => indices.len(),
+        None => buffers.len(),
+    };
+    if count == 0 {
         return Ok((0, 0));
     }
-    if buffers.len() > RING_ENTRIES as usize {
+    if count > RING_ENTRIES as usize {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "TUN batch exceeds io_uring depth",
         ));
     }
 
+    // Validate all indices and slices before pushing any SQEs into the ring.
+    for slot in 0..count {
+        let buf_index = resolve_buffer_index(selected, slot);
+        let buffer = buffers.get(buf_index).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "selected TUN packet index exceeds batch length",
+            )
+        })?;
+        let payload = buffer.get(payload_offset..).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "TUN packet is shorter than the io_uring payload offset",
+            )
+        })?;
+        u32::try_from(payload.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "TUN packet exceeds u32"))?;
+    }
+
     {
         let mut submission = ring.submission();
-        for (index, buffer) in buffers.iter().enumerate() {
-            let payload = buffer.get(payload_offset..).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "TUN packet is shorter than the io_uring payload offset",
-                )
-            })?;
-            let mut entry = opcode::Write::new(
-                types::Fd(fd),
-                payload.as_ptr(),
-                u32::try_from(payload.len()).map_err(|_| {
-                    io::Error::new(io::ErrorKind::InvalidInput, "TUN packet exceeds u32")
-                })?,
-            )
-            .offset(u64::MAX)
-            .build()
-            .user_data(index as u64);
-            // Keep packets in the scheduler-selected order. Each write remains
+        for slot in 0..count {
+            let buf_index = resolve_buffer_index(selected, slot);
+            let payload = &buffers[buf_index][payload_offset..];
+            let mut entry =
+                opcode::Write::new(types::Fd(fd), payload.as_ptr(), payload.len() as u32)
+                    .offset(u64::MAX)
+                    .build()
+                    .user_data(slot as u64);
+            // Keep packets in the scheduler/GRO-selected order. Each write remains
             // an independent packet operation while one submit amortizes the
             // ring transition for the complete ready batch.
-            if index + 1 != buffers.len() {
+            if slot + 1 != count {
                 entry = entry.flags(squeue::Flags::IO_HARDLINK);
             }
             // SAFETY: each buffer remains alive and immovable until all CQEs
@@ -187,9 +255,9 @@ fn submit_batch(
         }
     }
 
-    ring.submit_and_wait(buffers.len())?;
-    let mut completed = vec![false; buffers.len()];
-    let mut remaining = buffers.len();
+    ring.submit_and_wait(count)?;
+    let mut completed = [false; RING_ENTRIES as usize];
+    let mut remaining = count;
     let mut total_bytes = 0_usize;
     let mut first_error = None;
     while remaining != 0 {
@@ -198,16 +266,16 @@ fn submit_batch(
             let mut completion = ring.completion();
             for cqe in &mut completion {
                 made_progress = true;
-                let index = usize::try_from(cqe.user_data()).map_err(|_| {
+                let slot = usize::try_from(cqe.user_data()).map_err(|_| {
                     io::Error::new(io::ErrorKind::InvalidData, "invalid io_uring user data")
                 })?;
-                if index >= buffers.len() || completed[index] {
+                if slot >= count || completed[slot] {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
                         "duplicate or out-of-range io_uring completion",
                     ));
                 }
-                completed[index] = true;
+                completed[slot] = true;
                 remaining -= 1;
                 let result = cqe.result();
                 if result < 0 {
@@ -217,7 +285,8 @@ fn submit_batch(
                     continue;
                 }
                 let written = result as usize;
-                let expected = buffers[index].len().saturating_sub(payload_offset);
+                let buf_index = resolve_buffer_index(selected, slot);
+                let expected = buffers[buf_index].len().saturating_sub(payload_offset);
                 if written != expected {
                     if first_error.is_none() {
                         first_error = Some(io::Error::new(
@@ -237,6 +306,6 @@ fn submit_batch(
     if let Some(error) = first_error {
         Err(error)
     } else {
-        Ok((total_bytes, buffers.len()))
+        Ok((total_bytes, count))
     }
 }

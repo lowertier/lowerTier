@@ -907,6 +907,33 @@ impl FrameStruct for Datagram {
 }
 
 impl Datagram {
+    /// Minimum encoded header size for a length-prefixed DATAGRAM frame (type `0x31` + 1-byte varint)
+    pub(crate) const MIN_HEADER_SIZE: usize = 2;
+
+    /// Exact maximum payload length that fits inside `max_frame_size` bytes when encoded with a
+    /// length field (`0x31` frame type + varint length).
+    pub(crate) const fn max_payload_len(max_frame_size: u64) -> u64 {
+        // 1-byte type + 1-byte varint (payload <= 63 => total <= 65)
+        if max_frame_size <= 65 {
+            max_frame_size.saturating_sub(2)
+        } else if max_frame_size == 66 {
+            63
+        // 1-byte type + 2-byte varint (payload <= 16_383 => total <= 16_386)
+        } else if max_frame_size <= 16_386 {
+            max_frame_size - 3
+        } else if max_frame_size <= 16_388 {
+            16_383
+        // 1-byte type + 4-byte varint (payload <= 2^30 - 1 => total <= 2^30 + 4)
+        } else if max_frame_size <= 1_073_741_828 {
+            max_frame_size - 5
+        } else if max_frame_size <= 1_073_741_832 {
+            1_073_741_823
+        // 1-byte type + 8-byte varint
+        } else {
+            max_frame_size - 9
+        }
+    }
+
     pub(crate) fn encode(&self, length: bool, out: &mut Vec<u8>) {
         out.write(FrameType(*DATAGRAM_TYS.start() | u64::from(length))); // 1 byte
         if length {
@@ -1008,5 +1035,47 @@ mod test {
         let frames = frames(buf);
         assert_eq!(frames.len(), 1);
         assert_matches!(&frames[0], Frame::ImmediateAck);
+    }
+
+    #[test]
+    fn datagram_max_payload_len_exact_boundaries() {
+        let encoded_len = |payload: u64| 1 + VarInt::from_u64(payload).unwrap().size() as u64 + payload;
+        for frame_budget in [
+            0u64,
+            1,
+            2,
+            3,
+            64,
+            65,
+            66,
+            67,
+            100,
+            1423,
+            16_385,
+            16_386,
+            16_387,
+            16_388,
+            16_389,
+            1_073_741_828,
+            1_073_741_829,
+            1_073_741_832,
+            1_073_741_833,
+            1_073_741_834,
+        ] {
+            let max_payload = Datagram::max_payload_len(frame_budget);
+            if frame_budget >= 2 {
+                assert!(
+                    encoded_len(max_payload) <= frame_budget,
+                    "budget={frame_budget}, payload={max_payload}"
+                );
+                assert!(
+                    encoded_len(max_payload + 1) > frame_budget,
+                    "budget={frame_budget}, payload={max_payload} is not maximal"
+                );
+            } else {
+                assert_eq!(max_payload, 0);
+            }
+        }
+        assert_eq!(Datagram::max_payload_len(1423), 1420);
     }
 }

@@ -1216,3 +1216,753 @@ unsafe fn wake_by_ref_waker(data: *const ()) {
 unsafe fn drop_waker(data: *const ()) {
     drop(Arc::<WakeCounter>::from_raw(data as *const WakeCounter));
 }
+
+#[derive(Debug)]
+struct ControlledUdpSocket {
+    inner: Arc<dyn crate::AsyncUdpSocket>,
+    blocked: std::sync::atomic::AtomicBool,
+    send_budget: AtomicUsize,
+    try_send_calls: AtomicUsize,
+    poll_writable_calls: AtomicUsize,
+    single_segment: bool,
+    poller_waker: std::sync::Mutex<Option<Waker>>,
+}
+
+impl ControlledUdpSocket {
+    fn new(inner: Arc<dyn crate::AsyncUdpSocket>, single_segment: bool) -> Arc<Self> {
+        Arc::new(Self {
+            inner,
+            blocked: std::sync::atomic::AtomicBool::new(false),
+            send_budget: AtomicUsize::new(usize::MAX),
+            try_send_calls: AtomicUsize::new(0),
+            poll_writable_calls: AtomicUsize::new(0),
+            single_segment,
+            poller_waker: std::sync::Mutex::new(None),
+        })
+    }
+
+    fn set_blocked(&self, blocked: bool) {
+        self.blocked.store(blocked, Ordering::SeqCst);
+        if !blocked {
+            if let Some(waker) = self.poller_waker.lock().unwrap().take() {
+                waker.wake();
+            }
+        }
+    }
+
+    fn allow_sends(&self, budget: usize) {
+        self.send_budget.store(budget, Ordering::SeqCst);
+        self.blocked.store(false, Ordering::SeqCst);
+        if let Some(waker) = self.poller_waker.lock().unwrap().take() {
+            waker.wake();
+        }
+    }
+
+    fn consume_send_budget(&self) -> bool {
+        let mut current = self.send_budget.load(Ordering::SeqCst);
+        loop {
+            if current == 0 {
+                return false;
+            }
+            if current == usize::MAX {
+                return true;
+            }
+            match self.send_budget.compare_exchange_weak(
+                current,
+                current - 1,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            ) {
+                Ok(_) => return true,
+                Err(next) => current = next,
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
+struct ControlledUdpPoller {
+    socket: Arc<ControlledUdpSocket>,
+    inner: std::pin::Pin<Box<dyn crate::UdpPoller>>,
+}
+
+impl crate::UdpPoller for ControlledUdpPoller {
+    fn poll_writable(mut self: std::pin::Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
+        self.socket
+            .poll_writable_calls
+            .fetch_add(1, Ordering::SeqCst);
+        if self.socket.blocked.load(Ordering::SeqCst)
+            || self.socket.send_budget.load(Ordering::SeqCst) == 0
+        {
+            *self.socket.poller_waker.lock().unwrap() = Some(cx.waker().clone());
+            // Re-check after storing waker to avoid lost wakeups.
+            if self.socket.blocked.load(Ordering::SeqCst)
+                || self.socket.send_budget.load(Ordering::SeqCst) == 0
+            {
+                return Poll::Pending;
+            }
+        }
+        self.inner.as_mut().poll_writable(cx)
+    }
+}
+
+impl crate::AsyncUdpSocket for ControlledUdpSocket {
+    fn create_io_poller(self: Arc<Self>) -> std::pin::Pin<Box<dyn crate::UdpPoller>> {
+        let inner = self.inner.clone().create_io_poller();
+        Box::pin(ControlledUdpPoller {
+            socket: self,
+            inner,
+        })
+    }
+
+    fn try_send(&self, transmit: &udp::Transmit) -> io::Result<()> {
+        self.try_send_calls.fetch_add(1, Ordering::SeqCst);
+        if self.blocked.load(Ordering::SeqCst) || !self.consume_send_budget() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        self.inner.try_send(transmit)
+    }
+
+    fn try_send_partial(&self, transmit: &udp::Transmit) -> io::Result<usize> {
+        self.try_send_calls.fetch_add(1, Ordering::SeqCst);
+        if self.blocked.load(Ordering::SeqCst) || !self.consume_send_budget() {
+            return Err(io::ErrorKind::WouldBlock.into());
+        }
+        self.inner.try_send_partial(transmit)
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut Context,
+        bufs: &mut [io::IoSliceMut<'_>],
+        meta: &mut [udp::RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        self.inner.poll_recv(cx, bufs, meta)
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        if self.single_segment {
+            1
+        } else {
+            self.inner.max_transmit_segments()
+        }
+    }
+
+    fn max_batch_segments(&self) -> usize {
+        if self.single_segment {
+            1
+        } else {
+            self.inner.max_batch_segments()
+        }
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        self.inner.max_receive_segments()
+    }
+
+    fn may_fragment(&self) -> bool {
+        self.inner.may_fragment()
+    }
+}
+
+fn controlled_endpoint_pair(
+    transport_config: TransportConfig,
+    single_segment: bool,
+) -> (Endpoint, Endpoint, Arc<ControlledUdpSocket>) {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let key = PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into());
+    let transport_config = Arc::new(transport_config);
+    let mut server_config =
+        crate::ServerConfig::with_single_cert(vec![cert.cert.der().clone()], key).unwrap();
+    server_config.transport_config(transport_config.clone());
+
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert.cert.der().clone()).unwrap();
+    let mut client_config = ClientConfig::with_root_certificates(Arc::new(roots)).unwrap();
+    client_config.transport_config(transport_config);
+
+    let runtime: Arc<dyn crate::Runtime> = Arc::new(TokioRuntime);
+    let server = Endpoint::new(
+        EndpointConfig::default(),
+        Some(server_config),
+        UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap(),
+        runtime.clone(),
+    )
+    .unwrap();
+
+    let raw_client_sock =
+        UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
+    let wrapped = runtime.wrap_udp_socket(raw_client_sock).unwrap();
+    let controlled = ControlledUdpSocket::new(wrapped, single_segment);
+    let mut client = Endpoint::new_with_abstract_socket(
+        EndpointConfig::default(),
+        None,
+        controlled.clone(),
+        runtime,
+    )
+    .unwrap();
+    client.set_default_client_config(client_config);
+
+    (client, server, controlled)
+}
+
+#[tokio::test]
+async fn optimistic_transmit_only_polls_writable_after_would_block() {
+    let _guard = subscribe();
+    let mut cfg = TransportConfig::default();
+    cfg.datagram_receive_buffer_size(Some(1024 * 1024));
+    cfg.datagram_send_buffer_size(1024 * 1024);
+    let (client_ep, server_ep, controlled) = controlled_endpoint_pair(cfg, true);
+
+    let (client, server) = tokio::join!(
+        client_ep
+            .connect(server_ep.local_addr().unwrap(), "localhost")
+            .unwrap(),
+        async { server_ep.accept().await.unwrap().await }
+    );
+    let client = client.unwrap();
+    let server = server.unwrap();
+
+    // Warm up one datagram so any initial Tokio socket readiness has already settled.
+    client.send_datagram(Bytes::from_static(b"warmup")).unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(2), server.read_datagram())
+            .await
+            .unwrap()
+            .unwrap(),
+        Bytes::from_static(b"warmup")
+    );
+
+    // Phase 1: writable socket must NOT invoke io_poller.poll_writable.
+    // Use MTU-sized datagrams so each datagram produces its own UDP transmit.
+    controlled.poll_writable_calls.store(0, Ordering::SeqCst);
+    controlled.try_send_calls.store(0, Ordering::SeqCst);
+    let payload_len = client.max_datagram_size().unwrap().min(1000);
+    for i in 0_u8..16 {
+        client
+            .send_datagram(Bytes::from(vec![i; payload_len]))
+            .unwrap();
+    }
+    for _ in 0..16 {
+        timeout(Duration::from_secs(2), server.read_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    assert!(controlled.try_send_calls.load(Ordering::SeqCst) >= 16);
+    assert_eq!(
+        controlled.poll_writable_calls.load(Ordering::SeqCst),
+        0,
+        "writable socket should send optimistically without polling io_poller"
+    );
+
+    // Phase 2: WouldBlock arms io_poller; subsequent driver wakeups while still blocked
+    // must check poll_writable instead of issuing wasted try_send_partial calls.
+    controlled.set_blocked(true);
+    controlled.poll_writable_calls.store(0, Ordering::SeqCst);
+    controlled.try_send_calls.store(0, Ordering::SeqCst);
+    client
+        .send_datagram(Bytes::from_static(b"blocked-1"))
+        .unwrap();
+    timeout(Duration::from_secs(1), async {
+        while controlled.poll_writable_calls.load(Ordering::SeqCst) == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("WouldBlock must register io_poller");
+    let sends_after_first_block = controlled.try_send_calls.load(Ordering::SeqCst);
+    assert_eq!(sends_after_first_block, 1);
+
+    // Wake driver while still write-blocked; it should poll io_poller without re-trying send.
+    client
+        .send_datagram(Bytes::from_static(b"blocked-2"))
+        .unwrap();
+    sleep(Duration::from_millis(20)).await;
+    assert_eq!(
+        controlled.try_send_calls.load(Ordering::SeqCst),
+        sends_after_first_block,
+        "write_blocked connection should not retry try_send_partial before poll_writable is ready"
+    );
+
+    // Phase 3: unblocking resets write_blocked and delivers both buffered/queued datagrams.
+    controlled.set_blocked(false);
+    let mut got = Vec::new();
+    for _ in 0..2 {
+        got.push(
+            timeout(Duration::from_secs(2), server.read_datagram())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+    }
+    assert_eq!(
+        got,
+        vec![
+            Bytes::from_static(b"blocked-1"),
+            Bytes::from_static(b"blocked-2"),
+        ]
+    );
+
+    // After unblocking, subsequent sends must again avoid poll_writable.
+    let polls_after_unblock = controlled.poll_writable_calls.load(Ordering::SeqCst);
+    for i in 0_u8..8 {
+        client
+            .send_datagram(Bytes::from(vec![0x80 + i; 64]))
+            .unwrap();
+    }
+    for _ in 0..8 {
+        timeout(Duration::from_secs(2), server.read_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+    }
+    assert_eq!(
+        controlled.poll_writable_calls.load(Ordering::SeqCst),
+        polls_after_unblock,
+        "write_blocked flag must reset after poll_writable returns Ready"
+    );
+
+    client.close(0u32.into(), b"done");
+}
+
+#[tokio::test]
+async fn datagrams_drained_only_wakes_once_send_queue_empties() {
+    let _guard = subscribe();
+    let mut cfg = TransportConfig::default();
+    cfg.datagram_receive_buffer_size(Some(1024 * 1024));
+    cfg.datagram_send_buffer_size(1024 * 1024);
+    cfg.datagram_send_queue_time(Some(Duration::from_secs(1)));
+    let (client_ep, server_ep, controlled) = controlled_endpoint_pair(cfg, true);
+
+    let (client, server) = tokio::join!(
+        client_ep
+            .connect(server_ep.local_addr().unwrap(), "localhost")
+            .unwrap(),
+        async { server_ep.accept().await.unwrap().await }
+    );
+    let client = client.unwrap();
+    let server = server.unwrap();
+
+    // Ensure handshake packets are done before gating transmits.
+    client.send_datagram(Bytes::from_static(b"ready")).unwrap();
+    assert_eq!(
+        timeout(Duration::from_secs(2), server.read_datagram())
+            .await
+            .unwrap()
+            .unwrap(),
+        Bytes::from_static(b"ready")
+    );
+    sleep(Duration::from_millis(20)).await;
+
+    // Block all transmits, queue 4 MTU-sized datagrams (4 separate packets).
+    // Note: when the socket blocks, drive_transmit may hold 1 packet in buffered_transmit,
+    // so after 2 sends the 4th datagram still sits in quinn-proto's outgoing FIFO.
+    controlled.send_budget.store(0, Ordering::SeqCst);
+    controlled.set_blocked(true);
+    let payload_len = client.max_datagram_size().unwrap().min(1000);
+    for tag in [1_u8, 2_u8, 3_u8, 4_u8] {
+        client
+            .queue_datagram(Bytes::from(vec![tag; payload_len]))
+            .unwrap();
+    }
+
+    let (waker, counter) = new_count_waker();
+    let mut cx = Context::from_waker(&waker);
+    assert!(matches!(
+        client.poll_datagrams_drained(&mut cx),
+        Poll::Pending
+    ));
+    assert_eq!(counter.wakes(), 0);
+
+    // Release 1st packet: DatagramsUnblocked fires, but unsent datagrams remain -> no wakeup.
+    controlled.allow_sends(1);
+    let first = timeout(Duration::from_secs(2), server.read_datagram())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(first[0], 1);
+    sleep(Duration::from_millis(20)).await;
+    assert_eq!(
+        counter.wakes(),
+        0,
+        "datagrams_drained must not spuriously wake while unsent datagrams remain"
+    );
+
+    // Release 2nd packet: 3rd may sit in buffered_transmit, 4th still in FIFO -> still no wakeup.
+    controlled.allow_sends(1);
+    let second = timeout(Duration::from_secs(2), server.read_datagram())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(second[0], 2);
+    sleep(Duration::from_millis(20)).await;
+    assert_eq!(
+        counter.wakes(),
+        0,
+        "datagrams_drained must stay quiet until the final datagram leaves the queue"
+    );
+
+    // Release remaining packets: send queue empties -> single wakeup and poll returns Ready(Ok).
+    controlled.allow_sends(usize::MAX);
+    let third = timeout(Duration::from_secs(2), server.read_datagram())
+        .await
+        .unwrap()
+        .unwrap();
+    let fourth = timeout(Duration::from_secs(2), server.read_datagram())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(third[0], 3);
+    assert_eq!(fourth[0], 4);
+    timeout(Duration::from_secs(1), async {
+        while counter.wakes() == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("datagrams_drained must wake once send queue drains");
+    assert_eq!(counter.wakes(), 1);
+    assert!(matches!(
+        client.poll_datagrams_drained(&mut cx),
+        Poll::Ready(Ok(()))
+    ));
+
+    client.close(0u32.into(), b"done");
+}
+
+#[derive(Debug)]
+struct CountingTimer {
+    inner: std::pin::Pin<Box<dyn crate::AsyncTimer>>,
+    resets: Arc<AtomicUsize>,
+    polls: Arc<AtomicUsize>,
+}
+
+impl crate::AsyncTimer for CountingTimer {
+    fn reset(mut self: std::pin::Pin<&mut Self>, i: Instant) {
+        self.resets.fetch_add(1, Ordering::SeqCst);
+        self.inner.as_mut().reset(i);
+    }
+
+    fn poll(mut self: std::pin::Pin<&mut Self>, cx: &mut Context) -> Poll<()> {
+        self.polls.fetch_add(1, Ordering::SeqCst);
+        self.inner.as_mut().poll(cx)
+    }
+}
+
+#[derive(Debug)]
+struct CountingTimerRuntime {
+    resets: Arc<AtomicUsize>,
+    polls: Arc<AtomicUsize>,
+}
+
+impl crate::Runtime for CountingTimerRuntime {
+    fn new_timer(&self, i: Instant) -> std::pin::Pin<Box<dyn crate::AsyncTimer>> {
+        Box::pin(CountingTimer {
+            inner: TokioRuntime.new_timer(i),
+            resets: self.resets.clone(),
+            polls: self.polls.clone(),
+        })
+    }
+
+    fn spawn(&self, future: std::pin::Pin<Box<dyn Future<Output = ()> + Send>>) {
+        TokioRuntime.spawn(future);
+    }
+
+    fn wrap_udp_socket(
+        &self,
+        t: std::net::UdpSocket,
+    ) -> io::Result<Arc<dyn crate::AsyncUdpSocket>> {
+        TokioRuntime.wrap_udp_socket(t)
+    }
+
+    fn now(&self) -> Instant {
+        TokioRuntime.now()
+    }
+}
+
+#[tokio::test]
+async fn drive_timer_skips_timer_polls_while_keep_going() {
+    let _guard = subscribe();
+    let resets = Arc::new(AtomicUsize::new(0));
+    let polls = Arc::new(AtomicUsize::new(0));
+    let runtime: Arc<dyn crate::Runtime> = Arc::new(CountingTimerRuntime {
+        resets: resets.clone(),
+        polls: polls.clone(),
+    });
+
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let key = PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into());
+    let mut cfg = TransportConfig::default();
+    cfg.datagram_receive_buffer_size(Some(4 * 1024 * 1024));
+    cfg.datagram_send_buffer_size(4 * 1024 * 1024);
+    let transport_config = Arc::new(cfg);
+
+    let mut server_config =
+        crate::ServerConfig::with_single_cert(vec![cert.cert.der().clone()], key).unwrap();
+    server_config.transport_config(transport_config.clone());
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert.cert.der().clone()).unwrap();
+    let mut client_config = ClientConfig::with_root_certificates(Arc::new(roots)).unwrap();
+    client_config.transport_config(transport_config);
+
+    let server_ep = Endpoint::new(
+        EndpointConfig::default(),
+        Some(server_config),
+        UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap(),
+        Arc::new(TokioRuntime),
+    )
+    .unwrap();
+    let mut client_ep = Endpoint::new(
+        EndpointConfig::default(),
+        None,
+        UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap(),
+        runtime,
+    )
+    .unwrap();
+    client_ep.set_default_client_config(client_config);
+
+    let (client, server) = tokio::join!(
+        client_ep
+            .connect(server_ep.local_addr().unwrap(), "localhost")
+            .unwrap(),
+        async { server_ep.accept().await.unwrap().await }
+    );
+    let client = client.unwrap();
+    let server = server.unwrap();
+
+    // Queue a burst exceeding MAX_TRANSMIT_DATAGRAMS (256) so ConnectionDriver loops
+    // with keep_going == true across multiple polls before parking.
+    let reader = tokio::spawn(async move {
+        let mut received = 0usize;
+        while received < 600 {
+            if server.read_datagram().await.is_err() {
+                break;
+            }
+            received += 1;
+        }
+        received
+    });
+
+    resets.store(0, Ordering::SeqCst);
+    polls.store(0, Ordering::SeqCst);
+    for i in 0..600_u16 {
+        client
+            .queue_datagram(Bytes::from(i.to_le_bytes().to_vec()))
+            .unwrap();
+    }
+    client.send_datagram(Bytes::from_static(b"kick")).unwrap();
+
+    let count = timeout(Duration::from_secs(3), reader)
+        .await
+        .expect("datagram burst must drain without stalling timers")
+        .unwrap();
+    assert_eq!(count, 600);
+    // Verify the driver parked and armed timers cleanly without polling on every keep_going turn.
+    assert!(
+        polls.load(Ordering::SeqCst) < 50,
+        "unexpectedly high timer poll count: {}",
+        polls.load(Ordering::SeqCst)
+    );
+
+    client.close(0u32.into(), b"done");
+}
+
+#[derive(Debug)]
+struct LockCheckUdpSocket {
+    inner: Arc<dyn crate::AsyncUdpSocket>,
+    conn: std::sync::Mutex<Option<crate::Connection>>,
+    lock_free_sends: AtomicUsize,
+}
+
+impl crate::AsyncUdpSocket for LockCheckUdpSocket {
+    fn create_io_poller(self: Arc<Self>) -> std::pin::Pin<Box<dyn crate::UdpPoller>> {
+        self.inner.clone().create_io_poller()
+    }
+
+    fn try_send(&self, transmit: &udp::Transmit) -> io::Result<()> {
+        self.inner.try_send(transmit)
+    }
+
+    fn try_send_partial(&self, transmit: &udp::Transmit) -> io::Result<usize> {
+        if let Some(conn) = self.conn.lock().unwrap().clone() {
+            // If `ConnectionDriver::poll` still held `State`'s mutex across
+            // `try_send_partial`, acquiring `State` via `stats()` / `rtt()` on this
+            // same thread would immediately deadlock.
+            let _ = conn.rtt();
+            let _ = conn.stats();
+            let _ = conn.max_datagram_size();
+            self.lock_free_sends.fetch_add(1, Ordering::SeqCst);
+        }
+        self.inner.try_send_partial(transmit)
+    }
+
+    fn poll_recv(
+        &self,
+        cx: &mut Context,
+        bufs: &mut [io::IoSliceMut<'_>],
+        meta: &mut [udp::RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        self.inner.poll_recv(cx, bufs, meta)
+    }
+
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        self.inner.local_addr()
+    }
+
+    fn max_transmit_segments(&self) -> usize {
+        self.inner.max_transmit_segments()
+    }
+
+    fn max_batch_segments(&self) -> usize {
+        self.inner.max_batch_segments()
+    }
+
+    fn max_receive_segments(&self) -> usize {
+        self.inner.max_receive_segments()
+    }
+
+    fn may_fragment(&self) -> bool {
+        self.inner.may_fragment()
+    }
+}
+
+#[tokio::test]
+async fn connection_driver_releases_state_lock_during_try_send_partial_and_caches_max_datagram_size(
+) {
+    let _guard = subscribe();
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let key = PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into());
+    let mut cfg = TransportConfig::default();
+    cfg.datagram_receive_buffer_size(Some(1024 * 1024));
+    cfg.datagram_send_buffer_size(1024 * 1024);
+    let transport_config = Arc::new(cfg);
+
+    let mut server_config =
+        crate::ServerConfig::with_single_cert(vec![cert.cert.der().clone()], key).unwrap();
+    server_config.transport_config(transport_config.clone());
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert.cert.der().clone()).unwrap();
+    let mut client_config = ClientConfig::with_root_certificates(Arc::new(roots)).unwrap();
+    client_config.transport_config(transport_config);
+
+    let runtime: Arc<dyn crate::Runtime> = Arc::new(TokioRuntime);
+    let server_ep = Endpoint::new(
+        EndpointConfig::default(),
+        Some(server_config),
+        UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap(),
+        runtime.clone(),
+    )
+    .unwrap();
+
+    let raw_client_sock =
+        UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap();
+    let wrapped = runtime.wrap_udp_socket(raw_client_sock).unwrap();
+    let lock_check = Arc::new(LockCheckUdpSocket {
+        inner: wrapped,
+        conn: std::sync::Mutex::new(None),
+        lock_free_sends: AtomicUsize::new(0),
+    });
+    let mut client_ep = Endpoint::new_with_abstract_socket(
+        EndpointConfig::default(),
+        None,
+        lock_check.clone(),
+        runtime,
+    )
+    .unwrap();
+    client_ep.set_default_client_config(client_config);
+
+    let (client, server) = tokio::join!(
+        client_ep
+            .connect(server_ep.local_addr().unwrap(), "localhost")
+            .unwrap(),
+        async { server_ep.accept().await.unwrap().await }
+    );
+    let client = client.unwrap();
+    let server = server.unwrap();
+
+    // Lock-free `max_datagram_size()` must accurately reflect the negotiated MTU right
+    // after handshake: `max` bytes succeeds while `max + 1` bytes fails with `TooLarge`.
+    let max_size = client
+        .max_datagram_size()
+        .expect("datagrams enabled by both peers");
+    assert!(max_size > 1000);
+    assert_eq!(
+        client.send_datagram(Bytes::from(vec![0u8; max_size + 1])),
+        Err(crate::SendDatagramError::TooLarge)
+    );
+
+    *lock_check.conn.lock().unwrap() = Some(client.clone());
+    for i in 0_u8..8 {
+        client
+            .send_datagram(Bytes::from(vec![i; max_size]))
+            .unwrap();
+    }
+    for i in 0_u8..8 {
+        let received = timeout(Duration::from_secs(2), server.read_datagram())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(received.len(), max_size);
+        assert_eq!(received[0], i);
+    }
+    assert!(
+        lock_check.lock_free_sends.load(Ordering::SeqCst) > 0,
+        "expected lock-free try_send_partial checks to execute"
+    );
+
+    // Clear reference held by the test socket before closing so the connection drops cleanly.
+    *lock_check.conn.lock().unwrap() = None;
+    client.close(0u32.into(), b"done");
+}
+
+#[tokio::test]
+async fn max_datagram_size_is_none_when_peer_disables_datagrams() {
+    let _guard = subscribe();
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let key = PrivateKeyDer::Pkcs8(cert.signing_key.serialize_der().into());
+    let mut cfg = TransportConfig::default();
+    cfg.datagram_receive_buffer_size(None);
+    let transport_config = Arc::new(cfg);
+
+    let mut server_config =
+        crate::ServerConfig::with_single_cert(vec![cert.cert.der().clone()], key).unwrap();
+    server_config.transport_config(transport_config.clone());
+    let mut roots = rustls::RootCertStore::empty();
+    roots.add(cert.cert.der().clone()).unwrap();
+    let mut client_config = ClientConfig::with_root_certificates(Arc::new(roots)).unwrap();
+    client_config.transport_config(transport_config);
+
+    let runtime: Arc<dyn crate::Runtime> = Arc::new(TokioRuntime);
+    let server_ep = Endpoint::new(
+        EndpointConfig::default(),
+        Some(server_config),
+        UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap(),
+        runtime.clone(),
+    )
+    .unwrap();
+    let mut client_ep = Endpoint::new(
+        EndpointConfig::default(),
+        None,
+        UdpSocket::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0)).unwrap(),
+        runtime,
+    )
+    .unwrap();
+    client_ep.set_default_client_config(client_config);
+
+    let (client, server) = tokio::join!(
+        client_ep
+            .connect(server_ep.local_addr().unwrap(), "localhost")
+            .unwrap(),
+        async { server_ep.accept().await.unwrap().await }
+    );
+    let client = client.unwrap();
+    let server = server.unwrap();
+    assert_eq!(client.max_datagram_size(), None);
+    assert_eq!(server.max_datagram_size(), None);
+    client.close(0u32.into(), b"done");
+}

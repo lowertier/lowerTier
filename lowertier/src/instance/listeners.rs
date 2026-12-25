@@ -97,9 +97,76 @@ fn expand_strict_listener_urls(
     Ok(urls)
 }
 
+fn effective_listener_port(url: &url::Url) -> Option<u16> {
+    url.port()
+        .or_else(|| IpScheme::try_from(url).ok().map(IpScheme::default_port))
+}
+
+fn companion_ipv6_listener_url(
+    listener: &url::Url,
+    configured: &[url::Url],
+    enable_ipv6: bool,
+) -> Option<url::Url> {
+    if !enable_ipv6 {
+        return None;
+    }
+    let host = listener
+        .host_str()
+        .and_then(|host| IpAddr::from_str(host).ok())?;
+    if !matches!(host, IpAddr::V4(v4) if v4.is_unspecified()) {
+        return None;
+    }
+    let port = effective_listener_port(listener);
+    let already_has_v6 = configured.iter().any(|existing| {
+        existing.scheme() == listener.scheme()
+            && effective_listener_port(existing) == port
+            && matches!(existing.host(), Some(url::Host::Ipv6(_)))
+    });
+    if already_has_v6 {
+        return None;
+    }
+    let mut v6 = listener.clone();
+    v6.set_ip_host(IpAddr::V6(Ipv6Addr::UNSPECIFIED)).ok()?;
+    Some(v6)
+}
+
+fn is_optional_ipv6_unavailable(error: &tunnel::TunnelError) -> bool {
+    let tunnel::TunnelError::IOError(io_err) = error else {
+        return false;
+    };
+    if matches!(
+        io_err.kind(),
+        std::io::ErrorKind::AddrNotAvailable
+            | std::io::ErrorKind::AddrInUse
+            | std::io::ErrorKind::PermissionDenied
+            | std::io::ErrorKind::Unsupported
+    ) {
+        return true;
+    }
+    #[cfg(unix)]
+    if let Some(code) = io_err.raw_os_error() {
+        return matches!(
+            code,
+            nix::libc::EAFNOSUPPORT
+                | nix::libc::EPROTONOSUPPORT
+                | nix::libc::EADDRNOTAVAIL
+                | nix::libc::EADDRINUSE
+        );
+    }
+    false
+}
+
 pub fn create_listener_by_url(
     l: &url::Url,
     global_ctx: ArcGlobalCtx,
+) -> Result<Box<dyn TunnelListener>, Error> {
+    create_listener_by_url_with_v6_only(l, global_ctx, false)
+}
+
+fn create_listener_by_url_with_v6_only(
+    l: &url::Url,
+    global_ctx: ArcGlobalCtx,
+    only_v6: bool,
 ) -> Result<Box<dyn TunnelListener>, Error> {
     use crate::common::config::ConfigLoader;
     crate::common::config::ensure_transport_protocol_enabled(&global_ctx.flags_arc(), l.scheme())?;
@@ -115,7 +182,9 @@ pub fn create_listener_by_url(
         }
         IpScheme::Quic => {
             // QUIC reads socket_mark from global_ctx in QuicEndpointManager
-            tunnel::quic::QuicTunnelListener::new(l.clone(), global_ctx.clone()).boxed()
+            let mut l = tunnel::quic::QuicTunnelListener::new(l.clone(), global_ctx.clone());
+            l.set_only_v6(only_v6);
+            l.boxed()
         }
         IpScheme::Wss => {
             let mut l = tunnel::websocket::WsTunnelListener::new(l.clone());
@@ -269,7 +338,8 @@ impl<H: TunnelHandlerForListener + Send + Sync + 'static + Debug> ListenerManage
             (Vec::new(), Vec::new())
         };
 
-        for l in self.global_ctx.config.get_listener_uris().iter() {
+        let configured_listeners = self.global_ctx.config.get_listener_uris();
+        for l in configured_listeners.iter() {
             let l = l.clone();
 
             if policy.is_active() {
@@ -306,6 +376,25 @@ impl<H: TunnelHandlerForListener + Send + Sync + 'static + Debug> ListenerManage
                 true,
             )
             .await?;
+
+            // Listening on 0.0.0.0 also binds a best-effort IPV6_V6ONLY companion
+            // on [::] so IPv6 underlay transport works out of the box on dual-stack
+            // hosts while remaining harmless on IPv4-only hosts.
+            if let Some(v6_listener) =
+                companion_ipv6_listener_url(&l, &configured_listeners, flags.enable_ipv6)
+                && create_listener_by_url_with_v6_only(&v6_listener, self.global_ctx.clone(), true)
+                    .is_ok()
+            {
+                let ctx = self.global_ctx.clone();
+                self.add_listener(
+                    move || {
+                        create_listener_by_url_with_v6_only(&v6_listener, ctx.clone(), true)
+                            .unwrap()
+                    },
+                    false,
+                )
+                .await?;
+            }
         }
 
         Ok(())
@@ -326,6 +415,7 @@ impl<H: TunnelHandlerForListener + Send + Sync + 'static + Debug> ListenerManage
     #[tracing::instrument(skip(creator))]
     async fn run_listener(
         creator: Arc<ListenerCreator>,
+        must_succ: bool,
         peer_manager: Weak<H>,
         global_ctx: ArcGlobalCtx,
         handshake_admission: Arc<HandshakeAdmission>,
@@ -342,6 +432,14 @@ impl<H: TunnelHandlerForListener + Send + Sync + 'static + Debug> ListenerManage
                     global_ctx.issue_event(GlobalCtxEvent::ListenerAdded(l.local_url()));
                 }
                 Err(e) => {
+                    if !must_succ && err_count == 0 && is_optional_ipv6_unavailable(&e) {
+                        tracing::info!(
+                            ?e,
+                            url = %l.local_url(),
+                            "optional IPv6 companion listener unavailable; continuing without it"
+                        );
+                        return;
+                    }
                     tracing::error!(?e, ?l, "listener listen error");
                     global_ctx.issue_event(GlobalCtxEvent::ListenerAddFailed(
                         l.local_url(),
@@ -434,6 +532,7 @@ impl<H: TunnelHandlerForListener + Send + Sync + 'static + Debug> ListenerManage
 
             self.tasks.spawn(Self::run_listener(
                 listener.creator_fn.clone(),
+                listener.must_succ,
                 self.peer_manager.clone(),
                 self.global_ctx.clone(),
                 self.handshake_admission.clone(),
@@ -441,5 +540,146 @@ impl<H: TunnelHandlerForListener + Send + Sync + 'static + Debug> ListenerManage
         }
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::common::config::ConfigLoader as _;
+
+    #[test]
+    fn companion_ipv6_expands_unspecified_v4_and_avoids_duplicates() {
+        let configured: Vec<url::Url> = vec![
+            "quic://0.0.0.0:11012".parse().unwrap(),
+            "h2://0.0.0.0:11010".parse().unwrap(),
+            "wss://0.0.0.0:11011".parse().unwrap(),
+            "wss://[::]:11011".parse().unwrap(),
+            "quic://127.0.0.1:11013".parse().unwrap(),
+        ];
+        assert_eq!(
+            companion_ipv6_listener_url(&configured[0], &configured, true),
+            Some("quic://[::]:11012".parse().unwrap())
+        );
+        assert_eq!(
+            companion_ipv6_listener_url(&configured[1], &configured, true),
+            Some("h2://[::]:11010".parse().unwrap())
+        );
+        assert_eq!(
+            companion_ipv6_listener_url(&configured[2], &configured, true),
+            None,
+            "explicit IPv6 listener on the same scheme+port must not be duplicated"
+        );
+        assert_eq!(
+            companion_ipv6_listener_url(&configured[4], &configured, true),
+            None,
+            "specific IPv4 addresses must not synthesize [::]"
+        );
+        assert_eq!(
+            companion_ipv6_listener_url(&configured[0], &configured, false),
+            None,
+            "disabling IPv6 must suppress companion listeners"
+        );
+    }
+
+    #[tokio::test]
+    async fn ipv4_and_ipv6_listeners_share_same_port_and_accept_ipv6_transports() {
+        let server_peer = crate::peers::tests::create_mock_peer_manager_secure(
+            "ipv6-underlay-net".into(),
+            "ipv6-underlay-secret".into(),
+        )
+        .await;
+        let client_peer = crate::peers::tests::create_mock_peer_manager_secure(
+            "ipv6-underlay-net".into(),
+            "ipv6-underlay-secret".into(),
+        )
+        .await;
+
+        let tcp_probe = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+        let h2_port = tcp_probe.local_addr().unwrap().port();
+        drop(tcp_probe);
+        let wss_probe = std::net::TcpListener::bind("0.0.0.0:0").unwrap();
+        let wss_port = wss_probe.local_addr().unwrap().port();
+        drop(wss_probe);
+        let quic_probe = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        let quic_port = quic_probe.local_addr().unwrap().port();
+        drop(quic_probe);
+
+        server_peer.get_global_ctx().config.set_listeners(vec![
+            format!("h2://0.0.0.0:{h2_port}").parse().unwrap(),
+            format!("wss://0.0.0.0:{wss_port}").parse().unwrap(),
+            format!("quic://0.0.0.0:{quic_port}").parse().unwrap(),
+        ]);
+
+        let mut manager = ListenerManager::new(server_peer.get_global_ctx(), server_peer.clone());
+        manager.prepare_listeners().await.unwrap();
+        assert_eq!(
+            manager.listeners.len(),
+            6,
+            "each 0.0.0.0 listener must register an IPv6 companion"
+        );
+        manager.run().await.unwrap();
+
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let running = server_peer.get_global_ctx().get_running_listeners();
+                let has_all_v6 = [
+                    format!("h2://[::]:{h2_port}"),
+                    format!("wss://[::]:{wss_port}/ws"),
+                    format!("quic://[::]:{quic_port}"),
+                ]
+                .iter()
+                .all(|expected| running.iter().any(|url| url.as_str() == expected));
+                let has_all_v4 = [
+                    format!("h2://0.0.0.0:{h2_port}"),
+                    format!("wss://0.0.0.0:{wss_port}/ws"),
+                    format!("quic://0.0.0.0:{quic_port}"),
+                ]
+                .iter()
+                .all(|expected| running.iter().any(|url| url.as_str() == expected));
+                if has_all_v4 && has_all_v6 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "all IPv4 and IPv6 companion listeners should start on shared ports; got {:?}",
+                server_peer.get_global_ctx().get_running_listeners()
+            )
+        });
+
+        // Verify live client->server connections over IPv6 ([::1]) across all 3 transports.
+        for (scheme, port) in [("h2", h2_port), ("wss", wss_port), ("quic", quic_port)] {
+            let url = format!("{scheme}://[::1]:{port}");
+            let connector = crate::connector::create_connector_by_url(
+                &url,
+                &client_peer.get_global_ctx(),
+                tunnel::IpVersion::V6,
+            )
+            .await
+            .unwrap();
+            let tunnel = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                client_peer.connect_tunnel(connector),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            let (peer_id, _conn_id) = tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                client_peer.add_client_tunnel(tunnel, true),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(peer_id, server_peer.my_peer_id(), "IPv6 {scheme} handshake");
+            assert!(
+                client_peer.has_live_peer_connection_for_protocol(server_peer.my_peer_id(), scheme),
+                "client should hold live IPv6 {scheme} connection"
+            );
+        }
     }
 }

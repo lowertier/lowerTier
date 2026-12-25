@@ -301,7 +301,7 @@ pub struct RttEstimator {
 }
 
 impl RttEstimator {
-    fn new(initial_rtt: Duration) -> Self {
+    pub(crate) fn new(initial_rtt: Duration) -> Self {
         Self {
             latest: initial_rtt,
             smoothed: None,
@@ -326,6 +326,11 @@ impl RttEstimator {
     /// Minimum RTT registered so far for this estimator.
     pub fn min(&self) -> Duration {
         self.min
+    }
+
+    /// Most recent RTT measurement registered for this estimator.
+    pub fn latest(&self) -> Duration {
+        self.latest
     }
 
     // PTO computed as described in RFC9002#6.2.1

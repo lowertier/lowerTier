@@ -164,6 +164,7 @@ impl TunnelListener for TcpTunnelListener {
             .call()?;
 
         super::common::size_tcp_socket_buffers(&socket2::SockRef::from(&socket));
+        super::tcp_dial::enable_tcp_fastopen_listener(&socket);
         let listener = socket.listen(1024)?;
         self.addr
             .set_port(Some(listener.local_addr()?.port()))

@@ -143,6 +143,7 @@ public_key = "<base64 X25519 public key>"   # optional pin
 ```
 
 An empty `transport.listen` makes an outbound-only node.
+Listeners bound to `0.0.0.0` automatically add a best-effort IPv6 companion on `[::]` on the same port whenever IPv6 (`tun.ipv6`) is enabled, unless an IPv6 listener for that protocol and port is already listed.
 Port `0` lets the system pick, which suits a node behind NAT: `quic://0.0.0.0:0`.
 A node that others bootstrap from needs a stable, reachable port.
 `transport.advertise` announces a public URL when a port mapping sits in front of the node.

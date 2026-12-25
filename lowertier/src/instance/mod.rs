@@ -12,6 +12,9 @@ pub(crate) mod l2_tun;
 #[cfg(all(feature = "tun", any(target_os = "macos", target_os = "ios")))]
 mod darwin_tun;
 
+#[cfg(feature = "tun")]
+mod windows_tun;
+
 #[cfg(all(target_os = "linux", feature = "tun"))]
 mod linux_tun;
 #[cfg(all(target_os = "linux", feature = "tun"))]

@@ -65,7 +65,11 @@ impl Connecting {
             runtime.clone(),
         );
 
-        let driver = ConnectionDriver(conn.clone());
+        let driver = ConnectionDriver {
+            conn: conn.clone(),
+            tx_buf: Vec::new(),
+            pending_transmit: None,
+        };
         runtime.spawn(Box::pin(
             async {
                 if let Err(e) = driver.await {
@@ -240,43 +244,179 @@ impl Future for ZeroRttAccepted {
 /// packets still in flight from the peer are handled gracefully.
 #[must_use = "connection drivers must be spawned for their connections to function"]
 #[derive(Debug)]
-struct ConnectionDriver(ConnectionRef);
+struct ConnectionDriver {
+    conn: ConnectionRef,
+    /// Reusable payload buffer for lock-free UDP transmits outside `State`'s mutex.
+    tx_buf: Vec<u8>,
+    /// Overflow slot if a concurrent `drive_transmit_now` already populated
+    /// `State::buffered_transmit` while `ConnectionDriver` was sending lock-free.
+    pending_transmit: Option<proto::Transmit>,
+}
 
 impl Future for ConnectionDriver {
     type Output = Result<(), io::Error>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context) -> Poll<Self::Output> {
-        let conn = &mut *self.0.state.lock("poll");
+        let this = self.get_mut();
+        let mut wakeups = AppWakeups::default();
+        let mut conn = this.conn.state.lock("poll");
+        conn.driver = None;
 
         let span = debug_span!("drive", id = conn.handle.0);
         let _guard = span.enter();
 
-        let mut keep_going = match conn.process_conn_events(&self.0.shared, cx) {
+        let mut keep_going = match conn.process_conn_events(&this.conn.shared, cx, &mut wakeups) {
             Ok(keep_going) => keep_going,
             Err(e) => {
-                conn.terminate(e, &self.0.shared);
+                conn.terminate(e, &this.conn.shared, &mut wakeups);
+                conn.sync_max_datagram_size(&this.conn.shared);
+                drop(conn);
+                wakeups.wake(&this.conn.shared);
                 return Poll::Ready(Ok(()));
             }
         };
-        keep_going |= conn.drive_transmit(cx)?;
-        // If a timer expires, there might be more to transmit. When we transmit something, we
-        // might need to reset a timer. Hence, we must loop until neither happens.
-        keep_going |= conn.drive_timer(cx);
+        // Process already-expired timers before transmitting so loss retransmissions,
+        // PTO probes, max-ACK delays, and pacing expiries are sent in this poll and
+        // cannot starve when `keep_going` stays true under sustained load.
+        conn.handle_expired_timeout();
         conn.forward_endpoint_events();
-        conn.forward_app_events(&self.0.shared);
+        let _ = conn.forward_app_events(&this.conn.shared, &mut wakeups);
+        conn.sync_max_datagram_size(&this.conn.shared);
+
+        // Lock-free transmit loop: prepare one full GSO/`sendmsg_x` `Transmit` under
+        // `state.lock()`, drop the mutex before `socket.try_send_partial()`, then
+        // re-acquire `state.lock()` for the next burst or cleanup.
+        let mut transmits = 0usize;
+        loop {
+            if conn.write_blocked {
+                match conn.io_poller.as_mut().poll_writable(cx) {
+                    Poll::Pending => break,
+                    Poll::Ready(Ok(())) => conn.write_blocked = false,
+                    Poll::Ready(Err(e)) => {
+                        conn.sync_max_datagram_size(&this.conn.shared);
+                        drop(conn);
+                        wakeups.wake(&this.conn.shared);
+                        return Poll::Ready(Err(e));
+                    }
+                }
+            }
+
+            let max_datagrams = transmit_segment_capacity(
+                conn.socket
+                    .max_transmit_segments()
+                    .max(conn.socket.max_batch_segments()),
+            );
+
+            let mut t = if let Some(t) = this.pending_transmit.take() {
+                t
+            } else if let Some(t) = conn.buffered_transmit.take() {
+                std::mem::swap(&mut this.tx_buf, &mut conn.send_buffer);
+                t
+            } else {
+                this.tx_buf.clear();
+                this.tx_buf.reserve(conn.inner.current_mtu() as usize);
+                let now = conn.runtime.now();
+                match conn
+                    .inner
+                    .poll_transmit(now, max_datagrams, &mut this.tx_buf)
+                {
+                    Some(t) => {
+                        transmits += match t.segment_size {
+                            None => 1,
+                            Some(s) => t.size.div_ceil(s), // round up
+                        };
+                        t
+                    }
+                    None => break,
+                }
+            };
+
+            let socket = conn.socket.clone();
+            conn.sync_max_datagram_size(&this.conn.shared);
+            conn.forward_endpoint_events();
+            keep_going |= conn.forward_app_events(&this.conn.shared, &mut wakeups);
+
+            // Release `State` mutex before kernel UDP I/O so application threads never
+            // stall behind `sendmsg_x` / `UDP_SEGMENT`, and fire data-plane wakeups so
+            // app tasks can make progress concurrently with the syscall.
+            drop(conn);
+            wakeups.wake_data(&this.conn.shared);
+
+            let send_result = send_transmit_lock_free(&*socket, &mut t, &mut this.tx_buf);
+
+            conn = this.conn.state.lock("poll");
+
+            match send_result {
+                Ok(SendStatus::Complete) => {}
+                Ok(SendStatus::WouldBlock) => {
+                    if conn.buffered_transmit.is_none() {
+                        std::mem::swap(&mut this.tx_buf, &mut conn.send_buffer);
+                        conn.buffered_transmit = Some(t);
+                    } else {
+                        this.pending_transmit = Some(t);
+                    }
+                    conn.write_blocked = true;
+                    match conn.io_poller.as_mut().poll_writable(cx) {
+                        Poll::Pending => break,
+                        Poll::Ready(Ok(())) => {
+                            conn.write_blocked = false;
+                            keep_going = true;
+                            break;
+                        }
+                        Poll::Ready(Err(e)) => {
+                            conn.sync_max_datagram_size(&this.conn.shared);
+                            drop(conn);
+                            wakeups.wake(&this.conn.shared);
+                            return Poll::Ready(Err(e));
+                        }
+                    }
+                }
+                Err(e) => {
+                    conn.sync_max_datagram_size(&this.conn.shared);
+                    drop(conn);
+                    wakeups.wake(&this.conn.shared);
+                    return Poll::Ready(Err(e));
+                }
+            }
+
+            if transmits >= MAX_TRANSMIT_DATAGRAMS {
+                // TODO: What isn't ideal here yet is that if we don't poll all
+                // datagrams that could be sent we don't go into the `app_limited`
+                // state and CWND continues to grow until we get here the next time.
+                // See https://github.com/quinn-rs/quinn/issues/1126
+                keep_going = true;
+                break;
+            }
+        }
+
+        // Only arm/poll the async runtime timer when we are actually going to park.
+        // When `keep_going` is already true we will self-wake immediately, so touching
+        // the kernel/runtime timer here would only waste syscalls and timer-wheel work.
+        if !keep_going {
+            keep_going |= conn.drive_timer(cx);
+        }
+        conn.forward_endpoint_events();
+        keep_going |= conn.forward_app_events(&this.conn.shared, &mut wakeups);
+        conn.sync_max_datagram_size(&this.conn.shared);
 
         if !conn.inner.is_drained() {
+            if !keep_going {
+                conn.driver = Some(cx.waker().clone());
+            }
+            drop(conn);
+            wakeups.wake(&this.conn.shared);
             if keep_going {
                 // If the connection hasn't processed all tasks, schedule it again
+                // outside the lock to minimize contention on a multithreaded runtime.
                 cx.waker().wake_by_ref();
-            } else {
-                conn.driver = Some(cx.waker().clone());
             }
             return Poll::Pending;
         }
         if conn.error.is_none() {
             unreachable!("drained connections always have an error");
         }
+        drop(conn);
+        wakeups.wake(&this.conn.shared);
         Poll::Ready(Ok(()))
     }
 }
@@ -441,8 +581,20 @@ impl Connection {
     /// [`Endpoint::wait_idle()`]: crate::Endpoint::wait_idle
     /// [`close()`]: Connection::close
     pub fn close(&self, error_code: VarInt, reason: &[u8]) {
-        let conn = &mut *self.0.state.lock("close");
-        conn.close(error_code, Bytes::copy_from_slice(reason), &self.0.shared);
+        let mut wakeups = AppWakeups::default();
+        let driver = {
+            let conn = &mut *self.0.state.lock("close");
+            conn.close(
+                error_code,
+                Bytes::copy_from_slice(reason),
+                &self.0.shared,
+                &mut wakeups,
+            )
+        };
+        wakeups.wake(&self.0.shared);
+        if let Some(waker) = driver {
+            waker.wake();
+        }
     }
 
     /// Transmit `data` as an unreliable, unordered application datagram
@@ -454,23 +606,28 @@ impl Connection {
     /// Previously queued datagrams which are still unsent may be discarded to make space for this
     /// datagram, in order of oldest to newest.
     pub fn send_datagram(&self, data: Bytes) -> Result<(), SendDatagramError> {
-        let conn = &mut *self.0.state.lock("send_datagram");
-        if let Some(ref x) = conn.error {
-            return Err(SendDatagramError::ConnectionLost(x.clone()));
-        }
-        use proto::SendDatagramError::*;
-        match conn.inner.datagrams().send(data, true) {
-            Ok(()) => {
-                conn.wake();
-                Ok(())
+        let driver = {
+            let conn = &mut *self.0.state.lock("send_datagram");
+            if let Some(ref x) = conn.error {
+                return Err(SendDatagramError::ConnectionLost(x.clone()));
             }
-            Err(e) => Err(match e {
-                Blocked(..) => unreachable!(),
-                UnsupportedByPeer => SendDatagramError::UnsupportedByPeer,
-                Disabled => SendDatagramError::Disabled,
-                TooLarge => SendDatagramError::TooLarge,
-            }),
+            use proto::SendDatagramError::*;
+            match conn.inner.datagrams().send(data, true) {
+                Ok(()) => conn.take_driver_waker(),
+                Err(e) => {
+                    return Err(match e {
+                        Blocked(..) => unreachable!(),
+                        UnsupportedByPeer => SendDatagramError::UnsupportedByPeer,
+                        Disabled => SendDatagramError::Disabled,
+                        TooLarge => SendDatagramError::TooLarge,
+                    });
+                }
+            }
+        };
+        if let Some(waker) = driver {
+            waker.wake();
         }
+        Ok(())
     }
 
     /// Queue `data` as an unreliable datagram without waking the connection driver.
@@ -500,9 +657,15 @@ impl Connection {
     /// bounded number of packets have been sent. The connection driver still
     /// handles receive, ACK, and timers.
     pub fn drive_transmit_now(&self) -> io::Result<usize> {
-        let conn = &mut *self.0.state.lock("drive_transmit_now");
-        let transmitted = conn.drive_transmit_eager()?;
-        conn.wake();
+        let (transmitted, driver) = {
+            let conn = &mut *self.0.state.lock("drive_transmit_now");
+            let transmitted = conn.drive_transmit_eager()?;
+            conn.sync_max_datagram_size(&self.0.shared);
+            (transmitted, conn.take_driver_waker())
+        };
+        if let Some(waker) = driver {
+            waker.wake();
+        }
         Ok(transmitted)
     }
 
@@ -512,17 +675,25 @@ impl Connection {
     /// dataplane can send the returned UDP payloads with `sendmmsg` / GSO.
     /// Payloads that cannot be sealed yet remain in `payloads`.
     pub fn seal_application_datagrams(&self, payloads: &mut VecDeque<Bytes>) -> Vec<Bytes> {
-        let conn = &mut *self.0.state.lock("seal_application_datagrams");
-        if conn.error.is_some() {
-            return Vec::new();
-        }
-        let now = conn.runtime.now();
-        let mut packets = Vec::new();
-        let blocked = conn
-            .inner
-            .seal_application_datagrams(now, payloads, &mut packets);
-        if blocked || !packets.is_empty() {
-            conn.wake();
+        let (packets, driver) = {
+            let conn = &mut *self.0.state.lock("seal_application_datagrams");
+            if conn.error.is_some() {
+                return Vec::new();
+            }
+            let now = conn.runtime.now();
+            let mut packets = Vec::new();
+            let blocked = conn
+                .inner
+                .seal_application_datagrams(now, payloads, &mut packets);
+            let driver = if blocked || !packets.is_empty() {
+                conn.take_driver_waker()
+            } else {
+                None
+            };
+            (packets, driver)
+        };
+        if let Some(waker) = driver {
+            waker.wake();
         }
         packets
     }
@@ -533,27 +704,31 @@ impl Connection {
         cx: &mut Context<'_>,
         payloads: &mut VecDeque<Bytes>,
     ) -> Poll<Vec<Bytes>> {
-        let conn = &mut *self.0.state.lock("poll_seal_application_datagrams");
-        if conn.error.is_some() {
-            return Poll::Ready(Vec::new());
+        let (result, driver) = {
+            let conn = &mut *self.0.state.lock("poll_seal_application_datagrams");
+            if conn.error.is_some() {
+                return Poll::Ready(Vec::new());
+            }
+            let now = conn.runtime.now();
+            let mut packets = Vec::new();
+            let blocked = conn
+                .inner
+                .seal_application_datagrams(now, payloads, &mut packets);
+            if !packets.is_empty() {
+                (Poll::Ready(packets), conn.take_driver_waker())
+            } else if !blocked {
+                return Poll::Ready(packets);
+            } else {
+                *self.0.shared.fast_datagrams_unblocked.lock().unwrap() = Some(cx.waker().clone());
+                // A new pacing deadline must reach the driver's runtime timer even if
+                // no packet was produced by this poll.
+                (Poll::Pending, conn.take_driver_waker())
+            }
+        };
+        if let Some(waker) = driver {
+            waker.wake();
         }
-        let now = conn.runtime.now();
-        let mut packets = Vec::new();
-        let blocked = conn
-            .inner
-            .seal_application_datagrams(now, payloads, &mut packets);
-        if !packets.is_empty() {
-            conn.wake();
-            return Poll::Ready(packets);
-        }
-        if !blocked {
-            return Poll::Ready(packets);
-        }
-        *self.0.shared.fast_datagrams_unblocked.lock().unwrap() = Some(cx.waker().clone());
-        // A new pacing deadline must reach the driver's runtime timer even if
-        // no packet was produced by this poll.
-        conn.wake();
-        Poll::Pending
+        result
     }
 
     /// Count UDP datagrams sent outside the connection driver.
@@ -620,15 +795,20 @@ impl Connection {
         &self,
         cx: &mut Context<'_>,
     ) -> Poll<Result<(), SendDatagramError>> {
-        let mut state = self.0.state.lock("poll_datagrams_drained");
-        if let Some(error) = &state.error {
-            return Poll::Ready(Err(SendDatagramError::ConnectionLost(error.clone())));
+        let driver = {
+            let mut state = self.0.state.lock("poll_datagrams_drained");
+            if let Some(error) = &state.error {
+                return Poll::Ready(Err(SendDatagramError::ConnectionLost(error.clone())));
+            }
+            if state.inner.datagrams().send_queue_drained() {
+                return Poll::Ready(Ok(()));
+            }
+            *self.0.shared.datagrams_drained.lock().unwrap() = Some(cx.waker().clone());
+            state.take_driver_waker()
+        };
+        if let Some(waker) = driver {
+            waker.wake();
         }
-        if state.inner.datagrams().send_queue_drained() {
-            return Poll::Ready(Ok(()));
-        }
-        *self.0.shared.datagrams_drained.lock().unwrap() = Some(cx.waker().clone());
-        state.wake();
         Poll::Pending
     }
 
@@ -645,11 +825,10 @@ impl Connection {
     /// [`send_datagram()`]: Connection::send_datagram
     pub fn max_datagram_size(&self) -> Option<usize> {
         self.0
-            .state
-            .lock("max_datagram_size")
-            .inner
-            .datagrams()
-            .max_size()
+            .shared
+            .max_datagram_size
+            .load(Ordering::Relaxed)
+            .checked_sub(1)
     }
 
     /// Bytes available in the outgoing datagram buffer
@@ -816,24 +995,39 @@ impl Connection {
     /// No streams may be opened by the peer unless fewer than `count` are already open. Large
     /// `count`s increase both minimum and worst-case memory consumption.
     pub fn set_max_concurrent_uni_streams(&self, count: VarInt) {
-        let mut conn = self.0.state.lock("set_max_concurrent_uni_streams");
-        conn.inner.set_max_concurrent_streams(Dir::Uni, count);
-        // May need to send MAX_STREAMS to make progress
-        conn.wake();
+        let driver = {
+            let mut conn = self.0.state.lock("set_max_concurrent_uni_streams");
+            conn.inner.set_max_concurrent_streams(Dir::Uni, count);
+            // May need to send MAX_STREAMS to make progress
+            conn.take_driver_waker()
+        };
+        if let Some(waker) = driver {
+            waker.wake();
+        }
     }
 
     /// See [`proto::TransportConfig::send_window()`]
     pub fn set_send_window(&self, send_window: u64) {
-        let mut conn = self.0.state.lock("set_send_window");
-        conn.inner.set_send_window(send_window);
-        conn.wake();
+        let driver = {
+            let mut conn = self.0.state.lock("set_send_window");
+            conn.inner.set_send_window(send_window);
+            conn.take_driver_waker()
+        };
+        if let Some(waker) = driver {
+            waker.wake();
+        }
     }
 
     /// See [`proto::TransportConfig::receive_window()`]
     pub fn set_receive_window(&self, receive_window: VarInt) {
-        let mut conn = self.0.state.lock("set_receive_window");
-        conn.inner.set_receive_window(receive_window);
-        conn.wake();
+        let driver = {
+            let mut conn = self.0.state.lock("set_receive_window");
+            conn.inner.set_receive_window(receive_window);
+            conn.take_driver_waker()
+        };
+        if let Some(waker) = driver {
+            waker.wake();
+        }
     }
 
     /// Modify the number of remotely initiated bidirectional streams that may be concurrently open
@@ -841,10 +1035,15 @@ impl Connection {
     /// No streams may be opened by the peer unless fewer than `count` are already open. Large
     /// `count`s increase both minimum and worst-case memory consumption.
     pub fn set_max_concurrent_bi_streams(&self, count: VarInt) {
-        let mut conn = self.0.state.lock("set_max_concurrent_bi_streams");
-        conn.inner.set_max_concurrent_streams(Dir::Bi, count);
-        // May need to send MAX_STREAMS to make progress
-        conn.wake();
+        let driver = {
+            let mut conn = self.0.state.lock("set_max_concurrent_bi_streams");
+            conn.inner.set_max_concurrent_streams(Dir::Bi, count);
+            // May need to send MAX_STREAMS to make progress
+            conn.take_driver_waker()
+        };
+        if let Some(waker) = driver {
+            waker.wake();
+        }
     }
 }
 
@@ -966,8 +1165,11 @@ fn poll_accept<'a>(
     // which are necessarily finite, can be drained from a closed connection.
     if let Some(id) = state.inner.streams().accept(dir) {
         let is_0rtt = state.inner.is_handshaking();
-        state.wake(); // To send additional stream ID credit
-        drop(state); // Release the lock so clone can take it
+        let driver = state.take_driver_waker(); // To send additional stream ID credit
+        drop(state); // Release the lock so clone can take it and driver doesn't contend on it
+        if let Some(waker) = driver {
+            waker.wake();
+        }
         return Poll::Ready(Ok((conn.clone(), id, is_0rtt)));
     } else if let Some(ref e) = state.error {
         return Poll::Ready(Err(e.clone()));
@@ -1159,8 +1361,14 @@ impl Future for SendDatagrams<'_> {
                         break 'packets;
                     }
                     Err(error) => {
-                        if queued {
-                            state.wake();
+                        let driver = if queued {
+                            state.take_driver_waker()
+                        } else {
+                            None
+                        };
+                        drop(state);
+                        if let Some(waker) = driver {
+                            waker.wake();
                         }
                         let error = match error {
                             UnsupportedByPeer => SendDatagramError::UnsupportedByPeer,
@@ -1178,25 +1386,41 @@ impl Future for SendDatagrams<'_> {
             // waiter; otherwise draining this queue produces no wakeup.
         }
 
-        if queued {
-            state.wake();
-        }
+        let driver = if queued {
+            state.take_driver_waker()
+        } else {
+            None
+        };
         if this.data.is_empty() {
+            drop(state);
+            if let Some(waker) = driver {
+                waker.wake();
+            }
             return Poll::Ready((Ok(()), std::mem::take(this.data)));
         }
+        let mut wake_self = false;
         if let Some(deadline) = deadline.filter(|_| !this.data.is_empty()) {
             let timer = this
                 .expiry
                 .get_or_insert_with(|| state.runtime.new_timer(deadline));
             if timer.as_mut().poll(ctx).is_ready() {
-                ctx.waker().wake_by_ref();
+                wake_self = true;
             }
         }
         // Keep the connection locked until the waiter is registered. Otherwise the
         // driver can drain the queue here, and we consume its only wakeup as stale.
         loop {
             match this.notify.as_mut().poll(ctx) {
-                Poll::Pending => return Poll::Pending,
+                Poll::Pending => {
+                    drop(state);
+                    if let Some(waker) = driver {
+                        waker.wake();
+                    }
+                    if wake_self {
+                        ctx.waker().wake_by_ref();
+                    }
+                    return Poll::Pending;
+                }
                 Poll::Ready(()) => this
                     .notify
                     .set(this.conn.shared.datagrams_unblocked.notified()),
@@ -1220,7 +1444,11 @@ impl Future for SendDatagram<'_> {
             .send(this.data.take().unwrap(), false)
         {
             Ok(()) => {
-                state.wake();
+                let driver = state.take_driver_waker();
+                drop(state);
+                if let Some(waker) = driver {
+                    waker.wake();
+                }
                 Poll::Ready(Ok(()))
             }
             Err(e) => Poll::Ready(Err(match e {
@@ -1251,7 +1479,7 @@ impl ConnectionRef {
     #[allow(clippy::too_many_arguments)]
     fn new(
         handle: ConnectionHandle,
-        conn: proto::Connection,
+        mut conn: proto::Connection,
         endpoint_events: mpsc::UnboundedSender<(ConnectionHandle, EndpointEvent)>,
         conn_events: mpsc::UnboundedReceiver<ConnectionEvent>,
         on_handshake_data: oneshot::Sender<()>,
@@ -1259,6 +1487,7 @@ impl ConnectionRef {
         socket: Arc<dyn AsyncUdpSocket>,
         runtime: Arc<dyn Runtime>,
     ) -> Self {
+        let max_datagram_size = encode_max_datagram_size(conn.datagrams().max_size());
         Self(Arc::new(ConnectionInner {
             state: Mutex::new(State {
                 inner: conn,
@@ -1276,13 +1505,17 @@ impl ConnectionRef {
                 stopped: FxHashMap::default(),
                 error: None,
                 io_poller: socket.clone().create_io_poller(),
+                write_blocked: false,
                 socket,
                 previous_socket: None,
                 runtime,
                 send_buffer: Vec::new(),
                 buffered_transmit: None,
             }),
-            shared: Shared::default(),
+            shared: Shared {
+                max_datagram_size: AtomicUsize::new(max_datagram_size),
+                ..Shared::default()
+            },
         }))
     }
 
@@ -1304,14 +1537,23 @@ impl Drop for ConnectionRef {
             return;
         }
 
-        let conn = &mut *self.state.lock("drop");
+        let mut wakeups = AppWakeups::default();
+        let driver = {
+            let conn = &mut *self.state.lock("drop");
 
-        if !conn.inner.is_closed() {
-            // If the driver is alive, it's just it and us, so we'd better shut it down. If it's
-            // not, we can't do any harm. If there were any streams being opened, then either
-            // the connection will be closed for an unrelated reason or a fresh reference will
-            // be constructed for the newly opened stream.
-            conn.implicit_close(&self.shared);
+            if !conn.inner.is_closed() {
+                // If the driver is alive, it's just it and us, so we'd better shut it down. If it's
+                // not, we can't do any harm. If there were any streams being opened, then either
+                // the connection will be closed for an unrelated reason or a fresh reference will
+                // be constructed for the newly opened stream.
+                conn.implicit_close(&self.shared, &mut wakeups)
+            } else {
+                None
+            }
+        };
+        wakeups.wake(&self.shared);
+        if let Some(waker) = driver {
+            waker.wake();
         }
     }
 }
@@ -1329,6 +1571,11 @@ pub(crate) struct ConnectionInner {
     pub(crate) shared: Shared,
 }
 
+#[inline]
+fn encode_max_datagram_size(size: Option<usize>) -> usize {
+    size.map_or(0, |size| size.saturating_add(1))
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Shared {
     /// Notified when new streams may be locally initiated due to an increase in stream ID flow
@@ -1341,6 +1588,8 @@ pub(crate) struct Shared {
     fast_datagrams_unblocked: std::sync::Mutex<Option<Waker>>,
     datagrams_drained: std::sync::Mutex<Option<Waker>>,
     closed: Notify,
+    /// Cached `inner.datagrams().max_size()`: `0` = `None`, `size + 1` = `Some(size)`.
+    max_datagram_size: AtomicUsize,
     /// Number of live handles that can used to initiate or handle I/O; excludes the driver
     ref_count: AtomicUsize,
 }
@@ -1364,10 +1613,141 @@ pub(crate) struct State {
     socket: Arc<dyn AsyncUdpSocket>,
     previous_socket: Option<(u64, Arc<dyn AsyncUdpSocket>)>,
     io_poller: Pin<Box<dyn UdpPoller>>,
+    write_blocked: bool,
     runtime: Arc<dyn Runtime>,
     send_buffer: Vec<u8>,
     /// We buffer a transmit when the underlying I/O would block
     buffered_transmit: Option<proto::Transmit>,
+}
+
+/// Deferred application wakeups collected while holding `State` mutex and fired after release.
+#[derive(Default)]
+struct AppWakeups {
+    stream_incoming: [bool; 2],
+    stream_budget_available: [bool; 2],
+    datagram_received: bool,
+    datagrams_unblocked: bool,
+    closed: bool,
+    on_handshake_data: Option<oneshot::Sender<()>>,
+    on_connected: Option<(oneshot::Sender<bool>, bool)>,
+    inline_wakers: [Option<Waker>; 4],
+    inline_wakers_len: usize,
+    overflow_wakers: Vec<Waker>,
+    notifies: Vec<Arc<Notify>>,
+}
+
+impl AppWakeups {
+    fn push_waker(&mut self, waker: Waker) {
+        if self.inline_wakers_len < self.inline_wakers.len() {
+            self.inline_wakers[self.inline_wakers_len] = Some(waker);
+            self.inline_wakers_len += 1;
+        } else {
+            self.overflow_wakers.push(waker);
+        }
+    }
+
+    fn push_notify(&mut self, notify: Arc<Notify>) {
+        self.notifies.push(notify);
+    }
+
+    /// Fire and clear data-plane wakeups while deferring connection lifecycle signals
+    /// (`on_handshake_data`, `on_connected`, `closed`) until the poll completes.
+    fn wake_data(&mut self, shared: &Shared) {
+        if std::mem::take(&mut self.stream_budget_available[Dir::Uni as usize]) {
+            shared.stream_budget_available[Dir::Uni as usize].notify_waiters();
+        }
+        if std::mem::take(&mut self.stream_budget_available[Dir::Bi as usize]) {
+            shared.stream_budget_available[Dir::Bi as usize].notify_waiters();
+        }
+        if std::mem::take(&mut self.stream_incoming[Dir::Uni as usize]) {
+            shared.stream_incoming[Dir::Uni as usize].notify_waiters();
+        }
+        if std::mem::take(&mut self.stream_incoming[Dir::Bi as usize]) {
+            shared.stream_incoming[Dir::Bi as usize].notify_waiters();
+        }
+        if std::mem::take(&mut self.datagram_received) {
+            shared.datagram_received.notify_waiters();
+        }
+        if std::mem::take(&mut self.datagrams_unblocked) {
+            shared.datagrams_unblocked.notify_waiters();
+        }
+        for waker in self.inline_wakers[..self.inline_wakers_len].iter_mut() {
+            if let Some(waker) = waker.take() {
+                waker.wake();
+            }
+        }
+        self.inline_wakers_len = 0;
+        for waker in self.overflow_wakers.drain(..) {
+            waker.wake();
+        }
+        for notify in self.notifies.drain(..) {
+            notify.notify_waiters();
+        }
+    }
+
+    fn wake(mut self, shared: &Shared) {
+        self.wake_data(shared);
+        if let Some(x) = self.on_handshake_data.take() {
+            let _ = x.send(());
+        }
+        if let Some((x, accepted_0rtt)) = self.on_connected.take() {
+            let _ = x.send(accepted_0rtt);
+        }
+        if self.closed {
+            shared.closed.notify_waiters();
+        }
+    }
+}
+
+enum SendStatus {
+    Complete,
+    WouldBlock,
+}
+
+fn send_transmit_lock_free(
+    socket: &dyn AsyncUdpSocket,
+    transmit: &mut proto::Transmit,
+    buffer: &mut Vec<u8>,
+) -> io::Result<SendStatus> {
+    let mut offset = 0usize;
+    let total = transmit.size;
+    while offset < total {
+        let slice = &buffer[offset..total];
+        let remaining = proto::Transmit {
+            size: slice.len(),
+            ..*transmit
+        };
+        match socket.try_send_partial(&udp_transmit(&remaining, slice)) {
+            Ok(sent) => {
+                if sent == slice.len() {
+                    return Ok(SendStatus::Complete);
+                }
+                if sent == 0
+                    || sent > slice.len()
+                    || !transmit
+                        .segment_size
+                        .is_some_and(|segment| segment != 0 && sent % segment == 0)
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "UDP send split a datagram",
+                    ));
+                }
+                offset += sent;
+            }
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if offset > 0 {
+                    buffer.copy_within(offset..total, 0);
+                    transmit.size = total - offset;
+                    buffer.truncate(transmit.size);
+                }
+                return Ok(SendStatus::WouldBlock);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(SendStatus::Complete)
 }
 
 fn retain_unsent(
@@ -1396,74 +1776,12 @@ fn retain_unsent(
 }
 
 impl State {
-    fn drive_transmit(&mut self, cx: &mut Context) -> io::Result<bool> {
-        let now = self.runtime.now();
-        let mut transmits = 0;
-
-        let max_datagrams = transmit_segment_capacity(
-            self.socket
-                .max_transmit_segments()
-                .max(self.socket.max_batch_segments()),
-        );
-
-        loop {
-            // Retry the last transmit, or get a new one.
-            let mut t = match self.buffered_transmit.take() {
-                Some(t) => t,
-                None => {
-                    self.send_buffer.clear();
-                    self.send_buffer.reserve(self.inner.current_mtu() as usize);
-                    match self
-                        .inner
-                        .poll_transmit(now, max_datagrams, &mut self.send_buffer)
-                    {
-                        Some(t) => {
-                            transmits += match t.segment_size {
-                                None => 1,
-                                Some(s) => t.size.div_ceil(s), // round up
-                            };
-                            t
-                        }
-                        None => break,
-                    }
-                }
-            };
-
-            if self.io_poller.as_mut().poll_writable(cx)?.is_pending() {
-                // Retry after a future wakeup
-                self.buffered_transmit = Some(t);
-                return Ok(false);
-            }
-
-            let len = t.size;
-            let retry = match self
-                .socket
-                .try_send_partial(&udp_transmit(&t, &self.send_buffer[..len]))
-            {
-                Ok(sent) => retain_unsent(&mut t, &mut self.send_buffer, sent)?,
-                Err(ref e) if e.kind() == io::ErrorKind::Interrupted => true,
-                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => true,
-                Err(e) => return Err(e),
-            };
-            if retry {
-                // We thought the socket was writable, but it wasn't. Retry so that either another
-                // `poll_writable` call determines that the socket is indeed not writable and
-                // registers us for a wakeup, or the send succeeds if this really was just a
-                // transient failure.
-                self.buffered_transmit = Some(t);
-                continue;
-            }
-
-            if transmits >= MAX_TRANSMIT_DATAGRAMS {
-                // TODO: What isn't ideal here yet is that if we don't poll all
-                // datagrams that could be sent we don't go into the `app_limited`
-                // state and CWND continues to grow until we get here the next time.
-                // See https://github.com/quinn-rs/quinn/issues/1126
-                return Ok(true);
-            }
+    #[inline]
+    fn sync_max_datagram_size(&mut self, shared: &Shared) {
+        let encoded = encode_max_datagram_size(self.inner.datagrams().max_size());
+        if shared.max_datagram_size.load(Ordering::Relaxed) != encoded {
+            shared.max_datagram_size.store(encoded, Ordering::Release);
         }
-
-        Ok(false)
     }
 
     /// Send queued packets without waiting for the driver or socket writability.
@@ -1505,6 +1823,7 @@ impl State {
                 .try_send_partial(&udp_transmit(&t, &self.send_buffer[..len]))
             {
                 Ok(sent) => {
+                    self.write_blocked = false;
                     let partial = retain_unsent(&mut t, &mut self.send_buffer, sent)?;
                     transmitted = transmitted.saturating_add(if partial {
                         sent / t.segment_size.expect("partial segmented transmit")
@@ -1519,6 +1838,7 @@ impl State {
                     }
                 }
                 Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    self.write_blocked = true;
                     self.buffered_transmit = Some(t);
                     break;
                 }
@@ -1545,11 +1865,12 @@ impl State {
         &mut self,
         shared: &Shared,
         cx: &mut Context,
+        wakeups: &mut AppWakeups,
     ) -> Result<bool, ConnectionError> {
         for _ in 0..MAX_CONNECTION_EVENT_BATCHES_PER_POLL {
             match self.conn_events.poll_recv(cx) {
                 Poll::Ready(Some(ConnectionEvent::Rebind(socket))) => {
-                    self.forward_app_events(shared);
+                    self.forward_app_events(shared, wakeups);
                     if self.inner.local_address_changed(self.runtime.now()) {
                         let previous = std::mem::replace(&mut self.socket, socket);
                         self.previous_socket = self
@@ -1557,6 +1878,7 @@ impl State {
                             .local_path_validation_token()
                             .map(|token| (token, previous));
                         self.io_poller = self.socket.clone().create_io_poller();
+                        self.write_blocked = false;
                     }
                 }
                 Poll::Ready(Some(ConnectionEvent::Proto(event))) => {
@@ -1577,7 +1899,7 @@ impl State {
                     }
                 }
                 Poll::Ready(Some(ConnectionEvent::Close { reason, error_code })) => {
-                    self.close(error_code, reason, shared);
+                    let _ = self.close(error_code, reason, shared, wakeups);
                 }
                 Poll::Ready(None) => {
                     return Err(ConnectionError::TransportError(proto::TransportError {
@@ -1594,31 +1916,34 @@ impl State {
         Ok(true)
     }
 
-    fn forward_app_events(&mut self, shared: &Shared) {
+    fn forward_app_events(&mut self, shared: &Shared, wakeups: &mut AppWakeups) -> bool {
+        let mut needs_retransmit = false;
         while let Some(event) = self.inner.poll() {
             use proto::Event::*;
             match event {
                 HandshakeDataReady => {
+                    self.sync_max_datagram_size(shared);
                     if let Some(x) = self.on_handshake_data.take() {
-                        let _ = x.send(());
+                        wakeups.on_handshake_data = Some(x);
                     }
                 }
                 Connected => {
+                    self.sync_max_datagram_size(shared);
                     self.connected = true;
                     if let Some(x) = self.on_connected.take() {
                         // We don't care if the on-connected future was dropped
-                        let _ = x.send(self.inner.accepted_0rtt());
+                        wakeups.on_connected = Some((x, self.inner.accepted_0rtt()));
                     }
                     if self.inner.side().is_client() && !self.inner.accepted_0rtt() {
                         // Wake up rejected 0-RTT streams so they can fail immediately with
                         // `ZeroRttRejected` errors.
-                        wake_all(&mut self.blocked_writers);
-                        wake_all(&mut self.blocked_readers);
-                        wake_all_notify(&mut self.stopped);
+                        collect_all(&mut self.blocked_writers, wakeups);
+                        collect_all(&mut self.blocked_readers, wakeups);
+                        collect_all_notify(&mut self.stopped, wakeups);
                     }
                 }
                 ConnectionLost { reason } => {
-                    self.terminate(reason, shared);
+                    self.terminate(reason, shared, wakeups);
                 }
                 LocalPathValidationFinished { token, validated } => {
                     if self
@@ -1630,42 +1955,67 @@ impl State {
                         if !validated {
                             self.socket = previous;
                             self.io_poller = self.socket.clone().create_io_poller();
+                            self.write_blocked = false;
                             self.inner.ping();
-                            self.wake();
+                            needs_retransmit = true;
                         }
                     }
                 }
-                Stream(StreamEvent::Writable { id }) => wake_stream(id, &mut self.blocked_writers),
+                Stream(StreamEvent::Writable { id }) => {
+                    collect_stream(id, &mut self.blocked_writers, wakeups)
+                }
                 Stream(StreamEvent::Opened { dir: Dir::Uni }) => {
-                    shared.stream_incoming[Dir::Uni as usize].notify_waiters();
+                    wakeups.stream_incoming[Dir::Uni as usize] = true;
                 }
                 Stream(StreamEvent::Opened { dir: Dir::Bi }) => {
-                    shared.stream_incoming[Dir::Bi as usize].notify_waiters();
+                    wakeups.stream_incoming[Dir::Bi as usize] = true;
                 }
                 DatagramReceived => {
-                    shared.datagram_received.notify_waiters();
+                    wakeups.datagram_received = true;
                 }
                 DatagramsUnblocked => {
-                    shared.datagrams_unblocked.notify_waiters();
-                    if let Some(waker) = shared.datagrams_drained.lock().unwrap().take() {
-                        waker.wake();
+                    wakeups.datagrams_unblocked = true;
+                    {
+                        let mut drained = shared.datagrams_drained.lock().unwrap();
+                        if drained.is_some() && self.inner.datagrams().send_queue_drained() {
+                            if let Some(waker) = drained.take() {
+                                wakeups.push_waker(waker);
+                            }
+                        }
                     }
-                    let waker = shared.fast_datagrams_unblocked.lock().unwrap().take();
-                    if let Some(waker) = waker {
-                        waker.wake();
+                    if let Some(waker) = shared.fast_datagrams_unblocked.lock().unwrap().take() {
+                        wakeups.push_waker(waker);
                     }
                 }
-                Stream(StreamEvent::Readable { id }) => wake_stream(id, &mut self.blocked_readers),
+                Stream(StreamEvent::Readable { id }) => {
+                    collect_stream(id, &mut self.blocked_readers, wakeups)
+                }
                 Stream(StreamEvent::Available { dir }) => {
                     // Might mean any number of streams are ready, so we wake up everyone
-                    shared.stream_budget_available[dir as usize].notify_waiters();
+                    wakeups.stream_budget_available[dir as usize] = true;
                 }
-                Stream(StreamEvent::Finished { id }) => wake_stream_notify(id, &mut self.stopped),
+                Stream(StreamEvent::Finished { id }) => {
+                    collect_stream_notify(id, &mut self.stopped, wakeups)
+                }
                 Stream(StreamEvent::Stopped { id, .. }) => {
-                    wake_stream_notify(id, &mut self.stopped);
-                    wake_stream(id, &mut self.blocked_writers);
+                    collect_stream_notify(id, &mut self.stopped, wakeups);
+                    collect_stream(id, &mut self.blocked_writers, wakeups);
                 }
             }
+        }
+        needs_retransmit
+    }
+
+    fn handle_expired_timeout(&mut self) {
+        let Some(deadline) = self.inner.poll_timeout() else {
+            self.timer_deadline = None;
+            return;
+        };
+
+        let now = self.runtime.now();
+        if now >= deadline {
+            self.inner.handle_timeout(now);
+            self.timer_deadline = None;
         }
     }
 
@@ -1712,50 +2062,53 @@ impl State {
         true
     }
 
-    /// Wake up a blocked `Driver` task to process I/O
-    pub(crate) fn wake(&mut self) {
-        if let Some(x) = self.driver.take() {
-            x.wake();
-        }
+    /// Take the blocked `Driver` task waker so callers can wake it after dropping the state lock
+    pub(crate) fn take_driver_waker(&mut self) -> Option<Waker> {
+        self.driver.take()
     }
 
     /// Used to wake up all blocked futures when the connection becomes closed for any reason
-    fn terminate(&mut self, reason: ConnectionError, shared: &Shared) {
+    fn terminate(&mut self, reason: ConnectionError, shared: &Shared, wakeups: &mut AppWakeups) {
         self.error = Some(reason.clone());
         if let Some(x) = self.on_handshake_data.take() {
-            let _ = x.send(());
+            wakeups.on_handshake_data = Some(x);
         }
-        wake_all(&mut self.blocked_writers);
-        wake_all(&mut self.blocked_readers);
-        shared.stream_budget_available[Dir::Uni as usize].notify_waiters();
-        shared.stream_budget_available[Dir::Bi as usize].notify_waiters();
-        shared.stream_incoming[Dir::Uni as usize].notify_waiters();
-        shared.stream_incoming[Dir::Bi as usize].notify_waiters();
-        shared.datagram_received.notify_waiters();
-        shared.datagrams_unblocked.notify_waiters();
+        collect_all(&mut self.blocked_writers, wakeups);
+        collect_all(&mut self.blocked_readers, wakeups);
+        wakeups.stream_budget_available[Dir::Uni as usize] = true;
+        wakeups.stream_budget_available[Dir::Bi as usize] = true;
+        wakeups.stream_incoming[Dir::Uni as usize] = true;
+        wakeups.stream_incoming[Dir::Bi as usize] = true;
+        wakeups.datagram_received = true;
+        wakeups.datagrams_unblocked = true;
         if let Some(waker) = shared.datagrams_drained.lock().unwrap().take() {
-            waker.wake();
+            wakeups.push_waker(waker);
         }
-        let waker = shared.fast_datagrams_unblocked.lock().unwrap().take();
-        if let Some(waker) = waker {
-            waker.wake();
+        if let Some(waker) = shared.fast_datagrams_unblocked.lock().unwrap().take() {
+            wakeups.push_waker(waker);
         }
         if let Some(x) = self.on_connected.take() {
-            let _ = x.send(false);
+            wakeups.on_connected = Some((x, false));
         }
-        wake_all_notify(&mut self.stopped);
-        shared.closed.notify_waiters();
+        collect_all_notify(&mut self.stopped, wakeups);
+        wakeups.closed = true;
     }
 
-    fn close(&mut self, error_code: VarInt, reason: Bytes, shared: &Shared) {
+    fn close(
+        &mut self,
+        error_code: VarInt,
+        reason: Bytes,
+        shared: &Shared,
+        wakeups: &mut AppWakeups,
+    ) -> Option<Waker> {
         self.inner.close(self.runtime.now(), error_code, reason);
-        self.terminate(ConnectionError::LocallyClosed, shared);
-        self.wake();
+        self.terminate(ConnectionError::LocallyClosed, shared, wakeups);
+        self.take_driver_waker()
     }
 
     /// Close for a reason other than the application's explicit request
-    pub(crate) fn implicit_close(&mut self, shared: &Shared) {
-        self.close(0u32.into(), Bytes::new(), shared);
+    fn implicit_close(&mut self, shared: &Shared, wakeups: &mut AppWakeups) -> Option<Waker> {
+        self.close(0u32.into(), Bytes::new(), shared, wakeups)
     }
 
     pub(crate) fn check_0rtt(&self) -> Result<(), ()> {
@@ -1787,26 +2140,36 @@ impl fmt::Debug for State {
     }
 }
 
-fn wake_stream(stream_id: StreamId, wakers: &mut FxHashMap<StreamId, Waker>) {
+fn collect_stream(
+    stream_id: StreamId,
+    wakers: &mut FxHashMap<StreamId, Waker>,
+    wakeups: &mut AppWakeups,
+) {
     if let Some(waker) = wakers.remove(&stream_id) {
-        waker.wake();
+        wakeups.push_waker(waker);
     }
 }
 
-fn wake_all(wakers: &mut FxHashMap<StreamId, Waker>) {
-    wakers.drain().for_each(|(_, waker)| waker.wake())
+fn collect_all(wakers: &mut FxHashMap<StreamId, Waker>, wakeups: &mut AppWakeups) {
+    for (_, waker) in wakers.drain() {
+        wakeups.push_waker(waker);
+    }
 }
 
-fn wake_stream_notify(stream_id: StreamId, wakers: &mut FxHashMap<StreamId, Arc<Notify>>) {
+fn collect_stream_notify(
+    stream_id: StreamId,
+    wakers: &mut FxHashMap<StreamId, Arc<Notify>>,
+    wakeups: &mut AppWakeups,
+) {
     if let Some(notify) = wakers.remove(&stream_id) {
-        notify.notify_waiters()
+        wakeups.push_notify(notify);
     }
 }
 
-fn wake_all_notify(wakers: &mut FxHashMap<StreamId, Arc<Notify>>) {
-    wakers
-        .drain()
-        .for_each(|(_, notify)| notify.notify_waiters())
+fn collect_all_notify(wakers: &mut FxHashMap<StreamId, Arc<Notify>>, wakeups: &mut AppWakeups) {
+    for (_, notify) in wakers.drain() {
+        wakeups.push_notify(notify);
+    }
 }
 
 /// Errors that can arise when sending a datagram
@@ -1839,11 +2202,9 @@ const MAX_TRANSMIT_DATAGRAMS: usize = 256;
 ///
 /// One endpoint batch fits inside the default application datagram buffer.
 const MAX_CONNECTION_EVENT_BATCHES_PER_POLL: usize = 8;
-/// Bound one GSO burst below the platform maximum.
-///
-/// Some software bridges advertise 64 segments but drop that full burst before
-/// the receiving QUIC task can drain it.
-const MAX_TRANSMIT_SEGMENTS: usize = 20;
+/// Bound one GSO/batched UDP transmit burst; still clamped by `platform_capacity`
+/// (giving Linux up to 64-segment GSO and macOS up to 32-segment `sendmsg_x`).
+const MAX_TRANSMIT_SEGMENTS: usize = 64;
 /// Cap a TAP-thread send so ACK processing is not starved forever.
 const MAX_EAGER_TRANSMIT_DATAGRAMS: usize = 4096;
 
@@ -1858,7 +2219,10 @@ mod transmit_segment_tests {
 
     #[test]
     fn respects_transmit_segment_limit() {
+        assert_eq!(MAX_TRANSMIT_SEGMENTS, 64);
+        assert_eq!(transmit_segment_capacity(32), 32);
         assert_eq!(transmit_segment_capacity(64), MAX_TRANSMIT_SEGMENTS);
+        assert_eq!(transmit_segment_capacity(128), MAX_TRANSMIT_SEGMENTS);
     }
 
     #[test]

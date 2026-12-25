@@ -1,4 +1,4 @@
-use std::{cmp::Ordering, io, ops::Range, str};
+use std::{cmp::Ordering, io, ops::{Deref, Range}, str};
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use thiserror::Error;
@@ -171,8 +171,19 @@ impl PartialDecode {
             let header_len = buf.position() as usize;
             let mut bytes = buf.into_inner();
 
-            let header_data = bytes.split_to(header_len).freeze();
-            let token = header_data.slice(token_pos.start..token_pos.end);
+            let header_data = PacketHeaderBytes::split_from(&mut bytes, header_len);
+            let token = if token_pos.is_empty() {
+                Bytes::new()
+            } else {
+                match &header_data {
+                    PacketHeaderBytes::Inline { buf, .. } => {
+                        Bytes::copy_from_slice(&buf[token_pos.start..token_pos.end])
+                    }
+                    PacketHeaderBytes::Heap(header_bytes) => {
+                        header_bytes.slice(token_pos.start..token_pos.end)
+                    }
+                }
+            };
             return Ok(Packet {
                 header: Header::Initial(InitialHeader {
                     dst_cid,
@@ -236,7 +247,7 @@ impl PartialDecode {
         let mut bytes = buf.into_inner();
         Ok(Packet {
             header,
-            header_data: bytes.split_to(header_len).freeze(),
+            header_data: PacketHeaderBytes::split_from(&mut bytes, header_len),
             payload: bytes,
             retained_bytes,
         })
@@ -261,9 +272,51 @@ impl PartialDecode {
     }
 }
 
+/// Inline storage for QUIC packet headers up to 32 bytes (covering all 1-RTT short headers,
+/// which are at most 1 + 20 + 4 = 25 bytes) so splitting the header avoids promoting the payload
+/// `BytesMut` to heap-allocated reference-counted storage (`KIND_ARC`).
+#[derive(Debug, Clone)]
+pub(crate) enum PacketHeaderBytes {
+    Inline { buf: [u8; 32], len: u8 },
+    Heap(Bytes),
+}
+
+impl PacketHeaderBytes {
+    pub(crate) fn split_from(bytes: &mut BytesMut, header_len: usize) -> Self {
+        if header_len <= 32 {
+            let mut buf = [0u8; 32];
+            buf[..header_len].copy_from_slice(&bytes[..header_len]);
+            bytes.advance(header_len);
+            Self::Inline {
+                buf,
+                len: header_len as u8,
+            }
+        } else {
+            Self::Heap(bytes.split_to(header_len).freeze())
+        }
+    }
+}
+
+impl Deref for PacketHeaderBytes {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::Inline { buf, len } => &buf[..usize::from(*len)],
+            Self::Heap(bytes) => bytes,
+        }
+    }
+}
+
+impl AsRef<[u8]> for PacketHeaderBytes {
+    fn as_ref(&self) -> &[u8] {
+        self
+    }
+}
+
 pub(crate) struct Packet {
     pub(crate) header: Header,
-    pub(crate) header_data: Bytes,
+    pub(crate) header_data: PacketHeaderBytes,
     pub(crate) payload: BytesMut,
     pub(crate) retained_bytes: usize,
 }
@@ -280,7 +333,7 @@ impl Packet {
 
 pub(crate) struct InitialPacket {
     pub(crate) header: InitialHeader,
-    pub(crate) header_data: Bytes,
+    pub(crate) header_data: PacketHeaderBytes,
     pub(crate) payload: BytesMut,
     pub(crate) retained_bytes: usize,
 }
@@ -1071,5 +1124,24 @@ mod tests {
                 panic!("unexpected header {:?}", packet.header);
             }
         }
+    }
+
+    #[test]
+    fn packet_header_bytes_inline_keeps_payload_uniquely_owned() {
+        let raw: Vec<u8> = (0u8..128).collect();
+        let mut bytes = BytesMut::from(Bytes::from(raw));
+        let header = PacketHeaderBytes::split_from(&mut bytes, 13);
+        assert!(matches!(header, PacketHeaderBytes::Inline { len: 13, .. }));
+        assert_eq!(&header[..], &(0u8..13).collect::<Vec<_>>()[..]);
+        assert_eq!(&bytes[..], &(13u8..128).collect::<Vec<_>>()[..]);
+        // While `header` is still alive, `bytes` must remain uniquely owned (no KIND_ARC promotion).
+        assert!(bytes.freeze().try_into_mut().is_ok());
+
+        let raw_long: Vec<u8> = (0u8..128).collect();
+        let mut long_bytes = BytesMut::from(Bytes::from(raw_long));
+        let long_header = PacketHeaderBytes::split_from(&mut long_bytes, 48);
+        assert!(matches!(long_header, PacketHeaderBytes::Heap(_)));
+        assert_eq!(&long_header[..], &(0u8..48).collect::<Vec<_>>()[..]);
+        assert_eq!(&long_bytes[..], &(48u8..128).collect::<Vec<_>>()[..]);
     }
 }

@@ -359,6 +359,7 @@ type SendFuture = Pin<
                     io::Result<(usize, usize)>,
                     Vec<BytesMut>,
                     GROTable,
+                    Vec<usize>,
                     usize,
                     Option<std::time::Instant>,
                     bool,
@@ -372,6 +373,7 @@ struct QueueSink {
     max_batch_bytes: usize,
     spare: Option<Vec<BytesMut>>,
     gro_spare: Option<GROTable>,
+    selected_spare: Option<Vec<usize>>,
     write_active: bool,
     in_flight_packets: usize,
     in_flight_bytes: usize,
@@ -456,6 +458,7 @@ impl QueueSink {
             max_batch_bytes,
             spare: Some(Vec::with_capacity(MAX_PACKET_BATCH_SIZE)),
             gro_spare: Some(GROTable::default()),
+            selected_spare: Some(Vec::with_capacity(MAX_PACKET_BATCH_SIZE)),
             write_active: false,
             in_flight_packets: 0,
             in_flight_bytes: 0,
@@ -468,7 +471,7 @@ impl QueueSink {
             .can_accept(MAX_PACKET_BATCH_SIZE, self.max_batch_bytes)
     }
 
-    fn take_flush_resources(&mut self) -> (Vec<BytesMut>, GROTable, DrainStats) {
+    fn take_flush_resources(&mut self) -> (Vec<BytesMut>, GROTable, Vec<usize>, DrainStats) {
         let mut buffers = self
             .spare
             .take()
@@ -477,20 +480,31 @@ impl QueueSink {
             .gro_spare
             .take()
             .expect("an idle TUN queue owns one GRO table");
+        let selected = self
+            .selected_spare
+            .take()
+            .expect("an idle TUN queue owns one selected-index vector");
         let stats = self.pending.drain_into(&mut buffers, tun_batch_limit());
         debug_assert!(stats.packets != 0);
         self.write_active = true;
         self.in_flight_packets = stats.packets;
         self.in_flight_bytes = stats.bytes;
-        (buffers, gro_table, stats)
+        (buffers, gro_table, selected, stats)
     }
 
-    fn restore_flush_resources(&mut self, mut buffers: Vec<BytesMut>, gro_table: GROTable) {
+    fn restore_flush_resources(
+        &mut self,
+        mut buffers: Vec<BytesMut>,
+        gro_table: GROTable,
+        mut selected: Vec<usize>,
+    ) {
         buffers.clear();
+        selected.clear();
         debug_assert!(self.write_active);
         debug_assert!(self.spare.is_none());
         self.spare = Some(buffers);
         self.gro_spare = Some(gro_table);
+        self.selected_spare = Some(selected);
         self.write_active = false;
         self.in_flight_packets = 0;
         self.in_flight_bytes = 0;
@@ -507,6 +521,53 @@ impl QueueSink {
             .queued_bytes()
             .saturating_add(self.in_flight_bytes)
     }
+}
+
+async fn send_batch_async(
+    device: &AsyncDevice,
+    gro_table: &mut GROTable,
+    buffers: &mut [BytesMut],
+) -> io::Result<(usize, usize)> {
+    if buffers.is_empty() {
+        return Ok((0, 0));
+    }
+    let write_offset = device.coalesce_gro_batch(gro_table, buffers, VIRTIO_NET_HDR_LEN)?;
+    let indices = gro_table.write_indices();
+    let mut total = 0;
+    let mut writes = 0;
+    let mut error = None;
+    let mut next = 0;
+    while next < indices.len() {
+        device.writable().await?;
+        while next < indices.len() {
+            let buf_idx = indices[next];
+            let Some(buf) = buffers[buf_idx].get(write_offset..) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid offset",
+                ));
+            };
+            writes += 1;
+            match device.try_send(buf) {
+                Ok(n) => {
+                    total += n;
+                    next += 1;
+                }
+                Err(current) if current.kind() == io::ErrorKind::WouldBlock => break,
+                Err(current) => {
+                    if current.raw_os_error() == Some(nix::libc::EBADFD) {
+                        return Err(current);
+                    }
+                    error = Some(current);
+                    next += 1;
+                }
+            }
+        }
+    }
+    if let Some(error) = error {
+        return Err(error);
+    }
+    Ok((total, writes))
 }
 
 struct LinuxTunSink {
@@ -526,7 +587,7 @@ impl LinuxTunSink {
     ) -> Self {
         let queues = devices.iter().map(|_| QueueSink::new(mtu)).collect();
         let mut io_uring_writers = vec![None; devices.len()];
-        if !offload && linux_tun_uring::enabled() {
+        if !devices.is_empty() && linux_tun_uring::enabled() {
             let mut writers = Vec::with_capacity(devices.len());
             for (index, device) in devices.iter().enumerate() {
                 match IoUringTunWriter::new(device.as_raw_fd(), index, VIRTIO_NET_HDR_LEN) {
@@ -545,6 +606,7 @@ impl LinuxTunSink {
             if writers.len() == devices.len() {
                 tracing::info!(
                     queue_count = writers.len(),
+                    offload,
                     "portable Linux TUN uses one io_uring writer per queue"
                 );
                 io_uring_writers = writers;
@@ -596,7 +658,8 @@ impl LinuxTunSink {
                 continue;
             }
             let schedule_started = DataplaneTelemetry::sample_start();
-            let (mut buffers, mut gro_table, stats) = queue.take_flush_resources();
+            let (mut buffers, mut gro_table, mut selected_indices, stats) =
+                queue.take_flush_resources();
             self.telemetry.record_stage_sample(
                 DataplaneStage::TunSchedule,
                 schedule_started,
@@ -606,29 +669,67 @@ impl LinuxTunSink {
             self.record_queue_occupancy(index);
             let write_started = DataplaneTelemetry::sample_start();
             if let Some(writer) = self.io_uring_writers[index].clone() {
+                let device = self.devices[index].clone();
                 self.in_flight.push(Box::pin(async move {
-                    let (result, buffers) = writer.submit(buffers).await;
-                    (
-                        index,
-                        result,
-                        buffers,
-                        gro_table,
-                        stats.packets,
-                        write_started,
-                        true,
-                    )
+                    if device.tcp_gso() {
+                        let write_offset = match device.coalesce_gro_batch(
+                            &mut gro_table,
+                            &mut buffers,
+                            VIRTIO_NET_HDR_LEN,
+                        ) {
+                            Ok(offset) => offset,
+                            Err(error) => {
+                                return (
+                                    index,
+                                    Err(error),
+                                    buffers,
+                                    gro_table,
+                                    selected_indices,
+                                    stats.packets,
+                                    write_started,
+                                    true,
+                                );
+                            }
+                        };
+                        selected_indices.clear();
+                        selected_indices.extend_from_slice(gro_table.write_indices());
+                        let (result, buffers, selected_indices) = writer
+                            .submit_selected(buffers, selected_indices, write_offset)
+                            .await;
+                        (
+                            index,
+                            result,
+                            buffers,
+                            gro_table,
+                            selected_indices,
+                            stats.packets,
+                            write_started,
+                            true,
+                        )
+                    } else {
+                        let (result, buffers) = writer.submit(buffers).await;
+                        (
+                            index,
+                            result,
+                            buffers,
+                            gro_table,
+                            selected_indices,
+                            stats.packets,
+                            write_started,
+                            true,
+                        )
+                    }
                 }));
             } else {
                 let device = self.devices[index].clone();
                 self.in_flight.push(Box::pin(async move {
-                    let result = device
-                        .send_multiple_with_stats(&mut gro_table, &mut buffers, VIRTIO_NET_HDR_LEN)
-                        .await;
+                    let result = send_batch_async(&device, &mut gro_table, &mut buffers).await;
                     (
                         index,
                         result,
                         buffers,
                         gro_table,
+                        selected_indices,
                         stats.packets,
                         write_started,
                         false,
@@ -647,6 +748,7 @@ impl LinuxTunSink {
                     result,
                     buffers,
                     gro_table,
+                    selected_indices,
                     packets,
                     started,
                     used_io_uring,
@@ -664,7 +766,11 @@ impl LinuxTunSink {
                         packets,
                         bytes,
                     );
-                    self.queues[index].restore_flush_resources(buffers, gro_table);
+                    self.queues[index].restore_flush_resources(
+                        buffers,
+                        gro_table,
+                        selected_indices,
+                    );
                     self.record_queue_occupancy(index);
                     completed = true;
                 }
@@ -851,6 +957,24 @@ pub(crate) fn wrap_devices(
 ) -> Box<dyn Tunnel> {
     assert!(!devices.is_empty(), "Linux virtual NIC needs one queue");
     let devices = devices.into_iter().map(Arc::new).collect::<Vec<_>>();
+    if offload {
+        let first = &devices[0];
+        if let Err(error) = first.enable_checksum_offload() {
+            tracing::debug!(
+                ?error,
+                "best-effort Linux TUN checksum offload configuration failed"
+            );
+        }
+        if let Err(error) = first.probe_tcp_gro() {
+            tracing::warn!(
+                ?error,
+                "Linux TUN TCP GRO probe failed; disabling GRO coalescing while keeping virtio framing"
+            );
+            for device in &devices {
+                device.disable_gro();
+            }
+        }
+    }
     let (payload_offset, segment_capacity) = tun_segment_capacity(mtu);
     let reusable_pool = ReusableBufferPool::new(
         segment_capacity,
@@ -979,6 +1103,7 @@ mod tests {
         for queue in &mut queues {
             queue.spare = None;
             queue.gro_spare = None;
+            queue.selected_spare = None;
             queue.write_active = true;
             queue.in_flight_packets = 1;
             queue.in_flight_bytes = 32;
@@ -1000,6 +1125,7 @@ mod tests {
                 Ok((32, 1)),
                 Vec::new(),
                 GROTable::default(),
+                Vec::new(),
                 1,
                 None,
                 false,
@@ -1135,19 +1261,24 @@ mod tests {
         let packet_bytes = packet.len();
         queue.pending.push(packet, packet_bytes).unwrap();
 
-        let (buffers, gro_table, stats) = queue.take_flush_resources();
+        let (buffers, gro_table, selected, stats) = queue.take_flush_resources();
         assert_eq!(stats.packets, 1);
         assert!(queue.pending.is_empty());
         assert!(queue.write_active);
         assert!(queue.spare.is_none());
         assert!(queue.gro_spare.is_none());
+        assert!(queue.selected_spare.is_none());
 
-        queue.restore_flush_resources(buffers, gro_table);
+        queue.restore_flush_resources(buffers, gro_table, selected);
         assert_eq!(
             queue.spare.as_ref().unwrap().capacity(),
             super::MAX_PACKET_BATCH_SIZE
         );
         assert!(queue.gro_spare.is_some());
+        assert_eq!(
+            queue.selected_spare.as_ref().unwrap().capacity(),
+            super::MAX_PACKET_BATCH_SIZE
+        );
         assert!(!queue.write_active);
     }
 
@@ -1159,7 +1290,7 @@ mod tests {
             queue.pending.push(packet, 64).unwrap();
         }
 
-        let (buffers, gro_table, stats) = queue.take_flush_resources();
+        let (buffers, gro_table, selected, stats) = queue.take_flush_resources();
         let configured = super::tun_batch_limit();
 
         assert_eq!(stats.packets, configured);
@@ -1173,7 +1304,7 @@ mod tests {
                 .map(|sequence| sequence as u8)
                 .collect::<Vec<_>>()
         );
-        queue.restore_flush_resources(buffers, gro_table);
+        queue.restore_flush_resources(buffers, gro_table, selected);
     }
 
     #[test]
@@ -1184,7 +1315,7 @@ mod tests {
             queue.pending.push(packet, 1).unwrap();
         }
 
-        let (buffers, _gro_table, _stats) = queue.take_flush_resources();
+        let (buffers, _gro_table, _selected, _stats) = queue.take_flush_resources();
 
         assert_eq!(
             buffers.iter().map(|buffer| buffer[0]).collect::<Vec<_>>(),

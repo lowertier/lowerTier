@@ -187,14 +187,14 @@ impl PacketBuilder {
         conn: &mut Connection,
         sent: Option<SentFrames>,
         buffer: &mut Vec<u8>,
-    ) {
+    ) -> u16 {
         let ack_eliciting = self.ack_eliciting;
         let exact_number = self.exact_number;
         let space_id = self.space;
         let (size, padded) = self.finish(conn, now, buffer);
         let sent = match sent {
             Some(sent) => sent,
-            None => return,
+            None => return 0,
         };
 
         let size = match padded || ack_eliciting {
@@ -227,6 +227,7 @@ impl PacketBuilder {
             conn.set_loss_detection_timer(now);
             conn.path.pacing.on_transmit(size);
         }
+        size
     }
 
     /// Encrypt packet, returning the length of the packet and whether padding was added
