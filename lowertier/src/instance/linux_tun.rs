@@ -1137,7 +1137,10 @@ mod tests {
         let mut context = Context::from_waker(&waker);
 
         assert!(Pin::new(&mut sink).poll_flush(&mut context).is_pending());
-        assert_eq!(wake_counter.0.load(Ordering::Acquire), 1);
+        // FuturesUnordered 0.3.31 may also self-wake when polling its final
+        // pending future alongside our completion wake, so at least one repoll
+        // wake is guaranteed.
+        assert!(wake_counter.0.load(Ordering::Acquire) >= 1);
         assert!(!sink.queues[0].write_active);
         assert!(!sink.queues[0].pending.is_empty());
     }

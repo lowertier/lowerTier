@@ -2583,7 +2583,7 @@ struct QuicHybridWriter {
     reliable_reserve: Option<ReliableReserve>,
     reliable_error: Arc<OnceLock<TunnelError>>,
     reliable_task: Option<JoinHandle<Result<(), TunnelError>>>,
-    datagrams_drained_on_close: bool,
+    datagrams_pending_drain: bool,
     graceful_close: bool,
     connect_stream_id: u64,
 }
@@ -3057,7 +3057,7 @@ impl QuicHybridWriter {
             reliable_reserve: None,
             reliable_error,
             reliable_task: Some(reliable_task),
-            datagrams_drained_on_close: false,
+            datagrams_pending_drain: false,
             graceful_close: false,
             connect_stream_id,
         }
@@ -3123,6 +3123,7 @@ impl QuicHybridWriter {
         }
         let packet_count = datagrams.len();
         let byte_count = datagrams.iter().map(Bytes::len).sum::<usize>();
+        self.datagrams_pending_drain = true;
         let started = DataplaneTelemetry::sample_start();
         // One driver owns UDP submission for data and control packets. A
         // blocked socket must not let newer control packets overtake sealed data.
@@ -3254,8 +3255,22 @@ impl QuicHybridWriter {
                     if staged || self.pending_datagram_send.is_some() {
                         continue;
                     }
-                    // Keep pipelining active during flush; full FIFO drain waits in poll_close.
-                    return Poll::Ready(self.check_reliable_error());
+                    if let Err(error) = self.check_reliable_error() {
+                        return Poll::Ready(Err(error));
+                    }
+                    if !self.datagrams_pending_drain {
+                        return Poll::Ready(Ok(()));
+                    }
+                    return match self.connection.conn.poll_datagrams_drained(cx) {
+                        Poll::Pending => Poll::Pending,
+                        Poll::Ready(Ok(())) => {
+                            self.datagrams_pending_drain = false;
+                            Poll::Ready(Ok(()))
+                        }
+                        Poll::Ready(Err(error)) => Poll::Ready(Err(TunnelError::Anyhow(
+                            anyhow::Error::new(error).context("drain QUIC DATAGRAM queue failed"),
+                        ))),
+                    };
                 }
             }
         }
@@ -3406,19 +3421,6 @@ impl Sink<PacketBatch> for QuicHybridWriter {
 
         let writer = self.as_mut().get_mut();
         writer.reliable_tx.take();
-        if !writer.datagrams_drained_on_close {
-            match writer.connection.conn.poll_datagrams_drained(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(error)) => {
-                    return Poll::Ready(Err(TunnelError::Anyhow(
-                        anyhow::Error::new(error).context("drain QUIC DATAGRAM queue failed"),
-                    )));
-                }
-                Poll::Ready(Ok(())) => {
-                    writer.datagrams_drained_on_close = true;
-                }
-            }
-        }
         let Some(task) = writer.reliable_task.as_mut() else {
             writer.graceful_close = true;
             return Poll::Ready(Ok(()));

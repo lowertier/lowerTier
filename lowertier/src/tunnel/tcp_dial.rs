@@ -215,35 +215,13 @@ fn bind_linux_tcp_socket_no_port(
     Ok(socket)
 }
 
-fn apply_tcp_fastopen_connect(#[allow(unused_variables)] socket: &socket2::Socket) {
-    if !tfo_enabled() {
-        return;
-    }
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::fd::AsRawFd as _;
-
-        const TCP_FASTOPEN_CONNECT: nix::libc::c_int = 30;
-        let enable: nix::libc::c_int = 1;
-        // SAFETY: `socket` is an open fd and `enable` points to a valid `c_int`.
-        let result = unsafe {
-            nix::libc::setsockopt(
-                socket.as_raw_fd(),
-                nix::libc::IPPROTO_TCP,
-                TCP_FASTOPEN_CONNECT,
-                (&enable as *const nix::libc::c_int).cast(),
-                std::mem::size_of_val(&enable) as nix::libc::socklen_t,
-            )
-        };
-        if result != 0 {
-            let error = std::io::Error::last_os_error();
-            tracing::debug!(?error, "TCP_FASTOPEN_CONNECT is unavailable on TCP socket");
-        }
-    }
-}
-
 /// Best-effort server-side TCP Fast Open (`TCP_FASTOPEN`) on listening sockets
 /// so incoming TLS ClientHello packets can ride in the TCP SYN when supported.
+///
+/// Client-side `TCP_FASTOPEN_CONNECT` is intentionally not enabled on Tokio
+/// `TcpStream` because Linux returns `EINPROGRESS` (not `EAGAIN`) from the
+/// first non-blocking `write(2)` across real/bridged links, which Tokio's
+/// `poll_write` treats as a fatal I/O error.
 pub(super) fn enable_tcp_fastopen_listener(#[allow(unused_variables)] socket: &TcpSocket) {
     if !tfo_enabled() {
         return;
@@ -491,7 +469,6 @@ impl TcpDialer {
         };
         let sock_ref = socket2::SockRef::from(&socket);
         size_tcp_socket_buffers(&sock_ref);
-        apply_tcp_fastopen_connect(&sock_ref);
         let stream = socket.connect(remote).await?;
         ensure_local_allowed(&self.underlay_policy, stream.local_addr()?)?;
         ensure_remote_allowed(&self.underlay_policy, stream.peer_addr()?)?;
