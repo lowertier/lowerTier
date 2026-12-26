@@ -67,6 +67,13 @@ const HTTP2_COALESCE_BYTES: usize = 16 * 1024;
 const TCP_MTU_BYTES: usize = 2000;
 
 fn window_sizes() -> (u32, u32) {
+    let budget = crate::common::global_ctx::global_process_memory_governor().limit();
+    if budget <= 64 * 1024 * 1024 {
+        return (256 * 1024, 512 * 1024);
+    }
+    if budget <= 192 * 1024 * 1024 {
+        return (1024 * 1024, 2 * 1024 * 1024);
+    }
     // WINDOW_UPDATE is batched; leave credit for data sent during its round trip.
     let scale = if cfg!(target_os = "linux")
         && std::env::var_os("LOWTIER_ENABLE_TCP_LARGE_BUFFERS").is_some()

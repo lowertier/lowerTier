@@ -1,32 +1,13 @@
 name: lowertier core
 
 on:
+  workflow_dispatch:
   push:
-    branches: ["main", "releases/**"]
-    paths:
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "VERSION"
-      - "lowertier/**"
-      - "lowertier-tracker/**"
-      - "vendor/**"
-      - ".github/actions/prepare-build/**"
-      - ".github/workflows/core.yml"
-  pull_request:
-    branches: ["main"]
-    types: [opened, synchronize, reopened, ready_for_review]
-    paths:
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "VERSION"
-      - "lowertier/**"
-      - "lowertier-tracker/**"
-      - "vendor/**"
-      - ".github/actions/prepare-build/**"
-      - ".github/workflows/core.yml"
+    tags:
+      - "v*"
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:

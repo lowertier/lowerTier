@@ -236,12 +236,17 @@ impl LowTierLauncher {
         self.instance_join = Some(InstanceJoin::Thread(std::thread::spawn(move || {
             let rt = if cfg.get_flags().threads > 1 {
                 let worker_threads = cfg.get_flags().threads as usize;
+                let blocking_threads = worker_threads.saturating_mul(2).clamp(4, 16);
                 tokio::runtime::Builder::new_multi_thread()
                     .worker_threads(worker_threads)
+                    .max_blocking_threads(blocking_threads)
+                    .thread_keep_alive(std::time::Duration::from_secs(5))
                     .enable_all()
                     .build()
             } else {
                 tokio::runtime::Builder::new_current_thread()
+                    .max_blocking_threads(4)
+                    .thread_keep_alive(std::time::Duration::from_secs(5))
                     .enable_all()
                     .build()
             }

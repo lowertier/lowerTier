@@ -3745,8 +3745,8 @@ mod protocol_memory_tests {
         use crate::common::global_ctx::process_memory_limit;
         let mib = 1024_u64 * 1024;
         for (physical, expected) in [
-            (0, 64),
-            (512 * mib, 64),
+            (0, 16),
+            (512 * mib, 32),
             (8192 * mib, 512),
             (32768 * mib, 1024),
         ] {

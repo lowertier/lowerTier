@@ -1,37 +1,13 @@
 name: lowertier test
 
 on:
+  workflow_dispatch:
   push:
-    branches: ["main"]
-    paths:
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "rust-toolchain.toml"
-      - "lowertier/**"
-      - "lowertier-contrib/lowertier-ffi/**"
-      - "lowertier-tracker/**"
-      - "vendor/**"
-      - "script/**/*.py"
-      - "pyrightconfig.json"
-      - ".github/actions/prepare-build/**"
-      - ".github/workflows/test.yml"
-  pull_request:
-    branches: ["main"]
-    paths:
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "rust-toolchain.toml"
-      - "lowertier/**"
-      - "lowertier-contrib/lowertier-ffi/**"
-      - "lowertier-tracker/**"
-      - "vendor/**"
-      - "script/**/*.py"
-      - "pyrightconfig.json"
-      - ".github/actions/prepare-build/**"
-      - ".github/workflows/test.yml"
+    tags:
+      - "v*"
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
 env:

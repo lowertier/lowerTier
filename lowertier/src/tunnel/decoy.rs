@@ -36,6 +36,9 @@ pub(super) const MAX_PROBE_BYTES: usize = 64 * 1024;
 pub(super) const WEBSITE_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) const WEBSITE_FLOW_LIFETIME: Duration = Duration::from_secs(300);
 pub(super) const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+/// Default unauthenticated decoy/probe rate cap: 128 kbps (16,000 bytes/s).
+const DEFAULT_DECOY_BYTES_PER_SECOND: u64 = 16_000;
+const DEFAULT_DECOY_BURST_BYTES: u64 = 16_000;
 
 #[derive(Clone, Copy)]
 struct Limits {
@@ -48,10 +51,10 @@ struct Limits {
 impl Default for Limits {
     fn default() -> Self {
         Self {
-            bytes_per_second: 1024 * 1024,
-            burst: 256 * 1024,
-            ip_bytes_per_second: 128 * 1024,
-            ip_burst: 64 * 1024,
+            bytes_per_second: DEFAULT_DECOY_BYTES_PER_SECOND,
+            burst: DEFAULT_DECOY_BURST_BYTES,
+            ip_bytes_per_second: DEFAULT_DECOY_BYTES_PER_SECOND,
+            ip_burst: DEFAULT_DECOY_BURST_BYTES,
         }
     }
 }
@@ -587,7 +590,7 @@ where
     W: tokio::io::AsyncWrite + Unpin,
 {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-    let mut buffer = [0; 16 * 1024];
+    let mut buffer = [0; 4 * 1024];
     loop {
         let length = reader.read(&mut buffer).await?;
         if length == 0 {
@@ -1102,14 +1105,27 @@ mod tests {
             source_ip("2001:db8:1:3::1".parse().unwrap())
         );
         let limiter = DecoyLimiter::new(Limits::default());
+        assert_eq!(limiter.limits.bytes_per_second, 16_000);
+        assert_eq!(limiter.limits.ip_bytes_per_second, 16_000);
+        let now = Instant::now();
         let permit = limiter.admit(ip(1)).unwrap();
-        assert!(
-            permit
-                .delay_at(MAX_PROBE_BYTES, false, Instant::now())
-                .is_zero()
-        );
+        // Default 128 kbps (16,000 B/s) allows the initial 16 KB burst and paces further bytes.
+        assert!(permit.delay_at(16_000, false, now).is_zero());
+        assert_eq!(permit.delay_at(16_000, false, now), Duration::from_secs(1));
+        // Consume the rest of MAX_PROBE_BYTES (65,536 B) across paced 16 KB windows.
+        let mut t = now;
+        let mut remaining = MAX_PROBE_BYTES - 16_000;
+        while remaining > 0 {
+            t += Duration::from_secs(1);
+            let step = remaining.min(16_000);
+            assert!(permit.delay_at(step, false, t).is_zero());
+            remaining -= step;
+        }
         assert!(!permit.can_forward(1));
-        assert_eq!(permit.delay_at(1, false, Instant::now()), Duration::MAX);
+        assert_eq!(
+            permit.delay_at(1, false, t + Duration::from_secs(5)),
+            Duration::MAX
+        );
     }
 
     #[tokio::test]

@@ -849,7 +849,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         Same,
         Process,
         "",
-        "Process memory budget. Default: RAM/16, 64MiB to 1GiB.",
+        "Process memory budget. Default: RAM/16, 16MiB to 1GiB.",
     ),
     opt(
         "limits.receive_bps",

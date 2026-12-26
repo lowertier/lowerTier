@@ -823,6 +823,144 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn direct_parallel_transfer_stripes_across_quic_h2_and_wss_in_order() {
+        let previous = TESTING.swap(true, Ordering::Relaxed);
+        struct RestoreTesting(bool);
+        impl Drop for RestoreTesting {
+            fn drop(&mut self) {
+                TESTING.store(self.0, Ordering::Relaxed);
+            }
+        }
+        let _restore = RestoreTesting(previous);
+        timeout(Duration::from_secs(30), async {
+            use crate::peers::PeerPacketFilter;
+            use crate::tunnel::packet_def::{PacketType, ZCPacket};
+            use tokio::sync::mpsc;
+
+            let a = create_mock_peer_manager_secure("direct-mp".into(), "secret".into()).await;
+            let b = create_mock_peer_manager_secure("direct-mp".into(), "secret".into()).await;
+
+            struct SeqCapture(mpsc::UnboundedSender<u32>);
+            #[async_trait::async_trait]
+            impl PeerPacketFilter for SeqCapture {
+                async fn try_process_packet_from_peer(&self, packet: ZCPacket) -> Option<ZCPacket> {
+                    if packet
+                        .peer_manager_header()
+                        .is_some_and(|h| h.packet_type == PacketType::Data as u8)
+                        && packet.payload().len() >= 32
+                    {
+                        let seq = u32::from_le_bytes(packet.payload()[28..32].try_into().unwrap());
+                        let _ = self.0.send(seq);
+                    }
+                    Some(packet)
+                }
+            }
+            let (rx_tx, mut rx_rx) = mpsc::unbounded_channel();
+            b.add_packet_process_pipeline(Box::new(SeqCapture(rx_tx)))
+                .await;
+
+            let mut servers = JoinSet::new();
+            let mut listeners = Vec::new();
+            for protocol in crate::common::config::TRANSPORT_PROTOCOLS {
+                let url = format!("{protocol}://127.0.0.1:0").parse().unwrap();
+                let mut listener: Box<dyn TunnelListener> = match protocol {
+                    "quic" => Box::new(QuicTunnelListener::new(url, b.get_global_ctx())),
+                    "h2" => {
+                        let mut listener = TcpTunnelListener::new(url);
+                        listener.set_global_ctx(&b.get_global_ctx());
+                        Box::new(listener)
+                    }
+                    "wss" => {
+                        let mut listener = WsTunnelListener::new(url);
+                        listener.set_global_ctx(&b.get_global_ctx());
+                        Box::new(listener)
+                    }
+                    _ => unreachable!(),
+                };
+                listener.listen().await.unwrap();
+                listeners.push(listener.local_url().into());
+                let b = b.clone();
+                servers.spawn(async move {
+                    while let Ok(tunnel) = listener.accept().await {
+                        b.add_tunnel_as_server(tunnel, true).await.unwrap();
+                    }
+                });
+            }
+            let data = Arc::new(DirectConnectorManagerData::new(
+                a.get_global_ctx(),
+                a.clone(),
+            ));
+            let ip_list = GetIpListResponse {
+                listeners,
+                ..Default::default()
+            };
+            data.do_try_direct_connect_internal(b.my_peer_id(), ip_list)
+                .await
+                .unwrap();
+
+            let peer = a.get_peer_map().get_peer_by_id(b.my_peer_id()).unwrap();
+            assert_eq!(peer.list_peer_conns().await.len(), 3);
+
+            let before_tx: std::collections::HashMap<String, u64> = peer
+                .list_peer_conns()
+                .await
+                .into_iter()
+                .map(|info| {
+                    let proto = info.tunnel.map(|t| t.tunnel_type).unwrap_or_default();
+                    let tx = info.stats.map_or(0, |s| s.tx_packets);
+                    (proto, tx)
+                })
+                .collect();
+
+            // Send 192 single-flow IPv4+UDP packets (constant 5-tuple, seq in UDP payload) in batches of 32.
+            const TOTAL: u32 = 192;
+            let mut batch = crate::tunnel::batch::PacketBatch::with_capacity(32);
+            for seq in 0..TOTAL {
+                let mut payload = vec![0_u8; 64];
+                payload[0] = 0x45; // IPv4 header
+                payload[9] = 17; // UDP
+                payload[12..16].copy_from_slice(&[10, 0, 0, 1]);
+                payload[16..20].copy_from_slice(&[10, 0, 0, 2]);
+                payload[20..24].copy_from_slice(&[0x12, 0x34, 0x56, 0x78]); // fixed UDP src/dst ports
+                payload[28..32].copy_from_slice(&seq.to_le_bytes());
+                let mut pkt = ZCPacket::new_with_payload(&payload);
+                pkt.fill_peer_manager_hdr(a.my_peer_id(), b.my_peer_id(), PacketType::Data as u8);
+                batch.try_push(pkt).unwrap();
+                if batch.len() == 32 {
+                    peer.send_msg_batch(std::mem::replace(
+                        &mut batch,
+                        crate::tunnel::batch::PacketBatch::with_capacity(32),
+                    ))
+                    .await
+                    .unwrap();
+                }
+            }
+
+            let mut received = Vec::with_capacity(TOTAL as usize);
+            while received.len() < TOTAL as usize {
+                let seq = rx_rx.recv().await.expect("all striped packets delivered");
+                received.push(seq);
+            }
+            assert_eq!(received, (0..TOTAL).collect::<Vec<_>>());
+
+            let after = peer.list_peer_conns().await;
+            for info in after {
+                let proto = info.tunnel.map(|t| t.tunnel_type).unwrap_or_default();
+                let delta = info
+                    .stats
+                    .map_or(0, |s| s.tx_packets)
+                    .saturating_sub(before_tx.get(&proto).copied().unwrap_or(0));
+                assert!(
+                    delta > 0,
+                    "expected protocol {proto} to carry parallel direct traffic, got delta={delta}"
+                );
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
     async fn failed_direct_listener_stays_cold() {
         let peer = create_mock_peer_manager_secure("direct-cold".into(), "secret".into()).await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

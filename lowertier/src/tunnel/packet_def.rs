@@ -65,6 +65,8 @@ pub enum PacketType {
     PathProbe = 45,
     // End-to-end RTT probe echo along the reverse path.
     PathProbeAck = 46,
+    // Direct multi-connection parallel packet carrying a 9-byte sequence trailer.
+    DirectMultipath = 47,
 }
 
 bitflags::bitflags! {
@@ -97,6 +99,7 @@ pub struct PeerManagerHeader {
 pub(crate) const MAX_RELAY_LAYERS: usize = 8;
 const SOURCE_ROUTE_TAIL: usize = 9;
 const SOURCE_ROUTE_VERSION: u8 = 2;
+pub(crate) const DIRECT_MULTIPATH_TRAILER_LEN: usize = 9;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SourceRouteStep {
@@ -1262,6 +1265,60 @@ impl ZCPacket {
         }
         self.inner.truncate(self.inner.len() - suffix_len);
         self.parsed_metadata = None;
+        Ok(())
+    }
+
+    pub(crate) fn encode_direct_multipath(
+        &mut self,
+        flow_tag: u32,
+        seq: u32,
+    ) -> Result<(), &'static str> {
+        let header = self.peer_manager_header().ok_or("packet without header")?;
+        let original_type = header.packet_type;
+        if header.is_encrypted()
+            || (original_type != PacketType::Data as u8
+                && original_type != PacketType::Ethernet as u8)
+        {
+            return Err("direct multipath only wraps unencrypted data or ethernet packets");
+        }
+        let mut trailer = [0_u8; DIRECT_MULTIPATH_TRAILER_LEN];
+        trailer[0] = original_type;
+        trailer[1..5].copy_from_slice(&flow_tag.to_le_bytes());
+        trailer[5..9].copy_from_slice(&seq.to_le_bytes());
+        self.append_payload_preserving_flow_hash(&trailer)?;
+        let new_len = u32::try_from(self.payload_len()).map_err(|_| "payload length overflow")?;
+        let header = self
+            .mut_peer_manager_header()
+            .ok_or("packet without header")?;
+        header.packet_type = PacketType::DirectMultipath as u8;
+        header.len.set(new_len);
+        Ok(())
+    }
+
+    pub(crate) fn decode_direct_multipath(&mut self) -> Result<(), &'static str> {
+        let header = self.peer_manager_header().ok_or("packet without header")?;
+        if header.packet_type != PacketType::DirectMultipath as u8 || header.is_encrypted() {
+            return Err("packet is not a decrypted direct multipath packet");
+        }
+        let payload = self.payload();
+        if payload.len() < DIRECT_MULTIPATH_TRAILER_LEN {
+            return Err("direct multipath trailer truncated");
+        }
+        let start = payload.len() - DIRECT_MULTIPATH_TRAILER_LEN;
+        let original_type = payload[start];
+        if original_type != PacketType::Data as u8 && original_type != PacketType::Ethernet as u8 {
+            return Err("invalid direct multipath inner packet type");
+        }
+        let flow_tag = u32::from_le_bytes(payload[start + 1..start + 5].try_into().unwrap());
+        let seq = u32::from_le_bytes(payload[start + 5..start + 9].try_into().unwrap());
+        self.remove_payload_suffix_preserving_flow_hash(DIRECT_MULTIPATH_TRAILER_LEN)?;
+        let new_len = u32::try_from(self.payload_len()).map_err(|_| "payload length overflow")?;
+        let header = self
+            .mut_peer_manager_header()
+            .ok_or("packet without header")?;
+        header.packet_type = original_type;
+        header.len.set(new_len);
+        self.multipath_seq = Some((flow_tag, seq));
         Ok(())
     }
 

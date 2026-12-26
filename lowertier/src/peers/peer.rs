@@ -11,6 +11,7 @@ use tracing::Instrument;
 use super::{
     PacketRecvChan,
     flow::{FlowPathCache, classify_packet_flow, stamp_critical_l2_control, stamp_packet_flow},
+    multipath::{DirectConnCandidate, DirectMultipathScheduler},
     peer_conn::{PeerConn, PeerConnId},
     route_trait::NextHopPolicy,
 };
@@ -22,8 +23,12 @@ use crate::{
         global_ctx::{ArcGlobalCtx, GlobalCtxEvent},
     },
     proto::peer_rpc::{PeerIdentityType, SecureAuthLevel},
-    tunnel::{batch::PacketBatch, packet_def::ZCPacket},
+    tunnel::{
+        batch::PacketBatch,
+        packet_def::{PacketType, ZCPacket},
+    },
 };
+use smallvec::SmallVec;
 use tokio_util::task::AbortOnDropHandle;
 
 #[cfg(test)]
@@ -61,6 +66,7 @@ pub struct Peer {
 
     default_conn_id: Arc<AtomicCell<PeerConnId>>,
     connection_flow_paths: Arc<FlowPathCache<PeerConnId>>,
+    direct_multipath: Arc<DirectMultipathScheduler>,
     peer_identity_type: Arc<AtomicCell<Option<PeerIdentityType>>>,
     peer_public_key: Arc<RwLock<Option<Vec<u8>>>>,
     origin_auth_update: Arc<RwLock<OriginAuthUpdate>>,
@@ -90,7 +96,9 @@ impl Peer {
         global_ctx: ArcGlobalCtx,
         connection_flow_paths: Arc<FlowPathCache<PeerConnId>>,
     ) -> Self {
-        let conns: ConnMap = Arc::new(DashMap::new());
+        let conns: ConnMap = Arc::new(DashMap::with_shard_amount(4));
+        let direct_multipath = Arc::new(DirectMultipathScheduler::new());
+        let direct_multipath_for_close = direct_multipath.clone();
         let (close_event_sender, mut close_event_receiver) = mpsc::channel(10);
         let shutdown_notifier = Arc::new(tokio::sync::Notify::new());
         let conn_change_notifier = Arc::new(tokio::sync::Notify::new());
@@ -122,6 +130,7 @@ impl Peer {
 
                             if let Some((_, conn)) = conns_copy.remove(&ret) {
                                 connection_flow_paths_copy.invalidate_path(ret);
+                                direct_multipath_for_close.remove_conn(&ret);
                                 conn_change_notifier_for_close.notify_one();
                                 global_ctx_copy.issue_event(GlobalCtxEvent::PeerConnRemoved(
                                     conn.get_conn_info(),
@@ -206,6 +215,7 @@ impl Peer {
             conn_change_notifier,
             default_conn_id,
             connection_flow_paths,
+            direct_multipath,
             peer_identity_type,
             peer_public_key,
             origin_auth_update,
@@ -372,11 +382,77 @@ impl Peer {
         }
     }
 
+    fn packet_is_direct_multipath_data(&self, packet: &ZCPacket, policy: &NextHopPolicy) -> bool {
+        if !matches!(policy, NextHopPolicy::MaxGoodput | NextHopPolicy::LeastHop) {
+            return false;
+        }
+        let Some(header) = packet.peer_manager_header() else {
+            return false;
+        };
+        header.to_peer_id.get() == self.peer_node_id
+            && header.from_peer_id.get() != self.peer_node_id
+            && header.forward_counter == 1
+            && !header.is_encrypted()
+            && !header.is_critical_l2_control()
+            && (header.packet_type == PacketType::Data as u8
+                || header.packet_type == PacketType::Ethernet as u8)
+    }
+
+    fn collect_live_direct_candidates(
+        &self,
+    ) -> (
+        SmallVec<[ArcPeerConn; 8]>,
+        SmallVec<[DirectConnCandidate; 8]>,
+    ) {
+        let now = std::time::Instant::now();
+        let mut conns = SmallVec::<[ArcPeerConn; 8]>::new();
+        let mut candidates = SmallVec::<[DirectConnCandidate; 8]>::new();
+        for entry in self.conns.iter() {
+            let conn = entry.value();
+            if conn.is_closed() {
+                continue;
+            }
+            let (snap, latency_us) = conn.queue_and_latency_snapshot();
+            let speed_bps = conn
+                .fresh_speed_sample(now)
+                .map_or(0, |sample| sample.delivery_bps);
+            conns.push(conn.clone());
+            candidates.push(DirectConnCandidate {
+                conn_id: conn.get_conn_id(),
+                queued_bytes: snap.queued_bytes,
+                drain_rate_bps: snap.drain_rate_bps,
+                saturated: snap.saturated,
+                latency_us,
+                speed_bps,
+            });
+        }
+        // Stable deterministic ordering by conn_id so burstlet stickiness and
+        // round-robin indices do not fluctuate across DashMap iterations.
+        let mut order: SmallVec<[usize; 8]> = (0..conns.len()).collect();
+        order.sort_unstable_by_key(|&i| candidates[i].conn_id);
+        let sorted_conns = order.iter().map(|&i| conns[i].clone()).collect();
+        let sorted_candidates = order.iter().map(|&i| candidates[i]).collect();
+        (sorted_conns, sorted_candidates)
+    }
+
     pub async fn send_msg(&self, mut msg: ZCPacket) -> Result<(), Error> {
         stamp_critical_l2_control(&mut msg);
         stamp_packet_flow(&mut msg);
         let policy = Self::packet_connection_policy(&msg);
         let flow_hash = classify_packet_flow(&msg).hash;
+        if self.conns.len() > 1 && self.packet_is_direct_multipath_data(&msg, &policy) {
+            let (conns, candidates) = self.collect_live_direct_candidates();
+            if conns.len() > 1 {
+                let (idx, mp_seq) =
+                    self.direct_multipath
+                        .assign_packet(&candidates, flow_hash, msg.buf_len());
+                if let Some(seq) = mp_seq {
+                    msg.multipath_seq = Some(seq);
+                }
+                conns[idx].send_msg(msg).await?;
+                return Ok(());
+            }
+        }
         let Some(conn) = self.select_conn_for_flow(policy, flow_hash) else {
             return Err(Error::PeerNoConnectionError(self.peer_node_id));
         };
@@ -393,6 +469,53 @@ impl Peer {
         for packet in batch.iter_mut() {
             stamp_critical_l2_control(packet);
             stamp_packet_flow(packet);
+        }
+        if self.conns.len() > 1 {
+            let (conns, candidates) = self.collect_live_direct_candidates();
+            if conns.len() > 1 {
+                let mut grouped: SmallVec<[(ArcPeerConn, PacketBatch); 4]> = SmallVec::new();
+                for mut packet in batch {
+                    let policy = Self::packet_connection_policy(&packet);
+                    let flow_hash = packet
+                        .flow_hash()
+                        .unwrap_or_else(|| classify_packet_flow(&packet).hash);
+                    let chosen_conn = if self.packet_is_direct_multipath_data(&packet, &policy) {
+                        let (idx, mp_seq) = self.direct_multipath.assign_packet(
+                            &candidates,
+                            flow_hash,
+                            packet.buf_len(),
+                        );
+                        if let Some(seq) = mp_seq {
+                            packet.multipath_seq = Some(seq);
+                        }
+                        conns[idx].clone()
+                    } else {
+                        let Some(conn) = self.select_conn_for_flow(policy, flow_hash) else {
+                            return Err(Error::PeerNoConnectionError(self.peer_node_id));
+                        };
+                        conn
+                    };
+                    let conn_id = chosen_conn.get_conn_id();
+                    if let Some((_, target_batch)) =
+                        grouped.iter_mut().find(|(c, _)| c.get_conn_id() == conn_id)
+                    {
+                        let _ = target_batch.try_push(packet);
+                    } else {
+                        grouped.push((chosen_conn, PacketBatch::singleton(packet)));
+                    }
+                }
+                if grouped.len() == 1 {
+                    let (conn, sub_batch) = grouped.pop().unwrap();
+                    return self.send_msg_batch_to_conn(conn, sub_batch).await;
+                }
+                futures::future::try_join_all(
+                    grouped
+                        .into_iter()
+                        .map(|(conn, sub_batch)| self.send_msg_batch_to_conn(conn, sub_batch)),
+                )
+                .await?;
+                return Ok(());
+            }
         }
         let first = batch.first().expect("a non-singleton batch is not empty");
         let policy = Self::packet_connection_policy(first);

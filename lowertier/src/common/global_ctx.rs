@@ -43,7 +43,7 @@ use socket2::Protocol;
 
 pub type NetworkIdentity = crate::common::config::NetworkIdentity;
 
-const MIN_PROCESS_MEMORY_BYTES: usize = 64 * 1024 * 1024;
+const MIN_PROCESS_MEMORY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PROCESS_MEMORY_BYTES: usize = 1024 * 1024 * 1024;
 const NETWORK_EXTENSION_MEMORY_BYTES: usize = 16 * 1024 * 1024;
 

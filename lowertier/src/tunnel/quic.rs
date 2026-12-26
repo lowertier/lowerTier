@@ -94,11 +94,15 @@ const DATAGRAM_FRAGMENT_MAX_PENDING: usize = 64;
 // Preserve the WAN queue and flow-control windows. Quinn allocates storage from demand.
 const QUIC_DATAGRAM_SEND_BUFFER_BYTES: usize = 2 * 1024 * 1024;
 const QUIC_DATAGRAM_RECEIVE_BUFFER_BYTES: usize = 4 * 1024 * 1024;
+const QUIC_MIN_STREAM_RECEIVE_WINDOW_BYTES: u64 = 256 * 1024;
 const QUIC_STREAM_RECEIVE_WINDOW_BYTES: u64 = 8 * 1024 * 1024;
 const QUIC_MAX_STREAM_RECEIVE_WINDOW_BYTES: u64 = 16 * 1024 * 1024;
+const QUIC_MIN_CONNECTION_RECEIVE_WINDOW_BYTES: u64 = 512 * 1024;
 const QUIC_CONNECTION_RECEIVE_WINDOW_BYTES: u64 = 16 * 1024 * 1024;
 const QUIC_MAX_CONNECTION_RECEIVE_WINDOW_BYTES: u64 = 32 * 1024 * 1024;
 const QUIC_CONNECTION_SEND_WINDOW_BYTES: u64 = 8 * 1024 * 1024;
+const QUIC_LOW_MEMORY_BUDGET_BYTES: usize = 64 * 1024 * 1024;
+const QUIC_MEDIUM_MEMORY_BUDGET_BYTES: usize = 192 * 1024 * 1024;
 const QUIC_PENDING_ACCEPT_BUFFER_BYTES: u64 = 256 * 1024;
 // Idle loopback RSS grew by about 260 KiB per endpoint. Allow approximately four times that amount.
 // This charge bounds admission, not peak RSS when connections fill their windows together.
@@ -110,7 +114,7 @@ pub(crate) const QUIC_CONNECTION_MEMORY_CHARGE_BYTES: usize = 1024 * 1024;
 // incarnation before the next private-tracker rediscovery cycle.
 const QUIC_MAX_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 const QUIC_KEEP_ALIVE_INTERVAL: Duration = Duration::from_secs(3);
-const QUIC_RELIABLE_INITIAL_BUFFER_SIZE: usize = 64 * 1024;
+const QUIC_RELIABLE_INITIAL_BUFFER_SIZE: usize = 16 * 1024;
 /// Bound reliable frame allocation even though the wire length field is 32-bit.
 const QUIC_RELIABLE_MAX_PACKET_SIZE: usize = 64 * 1024;
 const QUIC_RELIABLE_MAX_INCOMPLETE_BUFFER_BYTES: usize = QUIC_RELIABLE_MAX_PACKET_SIZE + 16;
@@ -173,8 +177,15 @@ fn derive_transport_binding(connection: &Connection) -> Result<TransportBinding,
     })
 }
 
-const fn quic_socket_buffer_bytes() -> usize {
-    QUIC_SOCKET_BUFFER_BYTES
+fn quic_socket_buffer_bytes() -> usize {
+    let budget = crate::common::global_ctx::global_process_memory_governor().limit();
+    if budget <= QUIC_LOW_MEMORY_BUDGET_BYTES {
+        512 * 1024
+    } else if budget <= QUIC_MEDIUM_MEMORY_BUDGET_BYTES {
+        2 * 1024 * 1024
+    } else {
+        QUIC_SOCKET_BUFFER_BYTES
+    }
 }
 
 const fn quic_socket_buffer_reported_target(target: usize, linux_accounting: bool) -> usize {
@@ -633,11 +644,11 @@ type H3ServerRecvStream = h3::server::RequestStream<fast_h3::RecvStream, Bytes>;
 enum ConnectIpStream {
     Client {
         stream: H3ClientStream,
-        direct_send: Option<quinn::SendStream>,
+        direct_send: quinn::SendStream,
     },
     Server {
         stream: H3ServerStream,
-        direct_send: Option<quinn::SendStream>,
+        direct_send: quinn::SendStream,
     },
 }
 
@@ -654,89 +665,47 @@ impl ConnectIpStream {
                 direct_send,
             } => {
                 let (send, recv) = stream.split();
-                let send_stream = match direct_send {
-                    Some(stream) => ConnectIpSendStream::Direct {
-                        stream,
+                (
+                    ConnectIpSendStream {
+                        stream: direct_send,
                         _keepalive: ConnectIpH3SendKeepalive::Client(send),
                     },
-                    None => ConnectIpSendStream::Client(send),
-                };
-                (send_stream, ConnectIpRecvStream::Client(recv))
+                    ConnectIpRecvStream::Client(recv),
+                )
             }
             Self::Server {
                 stream,
                 direct_send,
             } => {
                 let (send, recv) = stream.split();
-                let send_stream = match direct_send {
-                    Some(stream) => ConnectIpSendStream::Direct {
-                        stream,
+                (
+                    ConnectIpSendStream {
+                        stream: direct_send,
                         _keepalive: ConnectIpH3SendKeepalive::Server(send),
                     },
-                    None => ConnectIpSendStream::Server(send),
-                };
-                (send_stream, ConnectIpRecvStream::Server(recv))
+                    ConnectIpRecvStream::Server(recv),
+                )
             }
         }
     }
 }
 
-enum ConnectIpSendStream {
-    Direct {
-        stream: quinn::SendStream,
-        _keepalive: ConnectIpH3SendKeepalive,
-    },
-    Client(H3ClientSendStream),
-    Server(H3ServerSendStream),
+struct ConnectIpSendStream {
+    stream: quinn::SendStream,
+    _keepalive: ConnectIpH3SendKeepalive,
 }
 
 impl ConnectIpSendStream {
-    fn is_direct(&self) -> bool {
-        matches!(self, Self::Direct { .. })
-    }
-
     async fn write_direct_chunks(&mut self, chunks: &mut [Bytes]) -> Result<(), TunnelError> {
-        let Self::Direct { stream, .. } = self else {
-            unreachable!("write_direct_chunks called on non-direct ConnectIpSendStream");
-        };
-        stream.write_all_chunks(chunks).await.map_err(|error| {
+        self.stream.write_all_chunks(chunks).await.map_err(|error| {
             TunnelError::InternalError(format!("send HTTP/3 DATA chunks: {error}"))
         })
     }
 
-    async fn send_data(&mut self, data: Bytes) -> Result<(), TunnelError> {
-        match self {
-            Self::Direct { stream, .. } => {
-                let mut hdr = BytesMut::with_capacity(16);
-                encode_h3_data_frame_header(&mut hdr, data.len());
-                let mut bufs = [hdr.freeze(), data];
-                stream.write_all_chunks(&mut bufs).await.map_err(|error| {
-                    TunnelError::InternalError(format!("send HTTP/3 DATA: {error}"))
-                })
-            }
-            Self::Client(stream) => stream
-                .send_data(data)
-                .await
-                .map_err(|error| TunnelError::InternalError(format!("send HTTP/3 DATA: {error}"))),
-            Self::Server(stream) => stream
-                .send_data(data)
-                .await
-                .map_err(|error| TunnelError::InternalError(format!("send HTTP/3 DATA: {error}"))),
-        }
-    }
-
     async fn finish(&mut self) -> Result<(), TunnelError> {
-        match self {
-            Self::Direct { stream, .. } => stream.finish().map_err(|error| {
-                TunnelError::InternalError(format!("finish HTTP/3 stream: {error}"))
-            }),
-            Self::Client(stream) => stream.finish().await.map_err(|error| {
-                TunnelError::InternalError(format!("finish HTTP/3 request: {error}"))
-            }),
-            Self::Server(stream) => stream.finish().await.map_err(|error| {
-                TunnelError::InternalError(format!("finish HTTP/3 response: {error}"))
-            }),
-        }
+        self.stream
+            .finish()
+            .map_err(|error| TunnelError::InternalError(format!("finish HTTP/3 stream: {error}")))
     }
 }
 
@@ -823,7 +792,9 @@ async fn open_connect_ip_request(
         )));
     }
     let stream_id = connect_ip_stream_id(stream.id());
-    let direct_send = claimer.claim(stream.id());
+    let direct_send = claimer.claim(stream.id()).ok_or_else(|| {
+        TunnelError::InternalError("failed to claim direct QUIC send stream".to_owned())
+    })?;
     let proxy = proxy::ProxyEndpoint::new(Some(requests.clone()), context);
     let guard_connection = connection.clone();
     tokio::spawn(async move {
@@ -1140,7 +1111,9 @@ async fn accept_connect_ip_request(
             TunnelError::InternalError(format!("send CONNECT-IP response: {error}"))
         })?;
         let stream_id = connect_ip_stream_id(stream.id());
-        let direct_send = claimer.claim(stream.id());
+        let direct_send = claimer.claim(stream.id()).ok_or_else(|| {
+            TunnelError::InternalError("failed to claim direct QUIC send stream".to_owned())
+        })?;
         let proxy = context.map(|context| proxy::ProxyEndpoint::new(None, context));
         tokio::spawn(serve_additional_http3_requests(
             h3,
@@ -1222,25 +1195,95 @@ mod tls {
             .map_err(Into::into)
     }
 }
+#[derive(Clone, Copy, Debug)]
+struct QuicBufferProfile {
+    stream_receive_window: u64,
+    receive_window: u64,
+    send_window: u64,
+    datagram_receive_buffer: usize,
+    datagram_send_buffer: usize,
+}
+
+fn quic_buffer_profile(flags: &Flags, memory_budget_bytes: usize) -> QuicBufferProfile {
+    let default_flags = crate::common::config::gen_default_flags();
+    let explicit_small_stream =
+        flags.quic_initial_receive_window < default_flags.quic_initial_receive_window;
+    let explicit_small_conn = flags.quic_receive_window < default_flags.quic_receive_window;
+
+    if memory_budget_bytes <= QUIC_LOW_MEMORY_BUDGET_BYTES {
+        let stream_receive_window = flags
+            .quic_initial_receive_window
+            .clamp(QUIC_MIN_STREAM_RECEIVE_WINDOW_BYTES, 1024 * 1024);
+        let receive_window = flags
+            .quic_receive_window
+            .clamp(QUIC_MIN_CONNECTION_RECEIVE_WINDOW_BYTES, 2 * 1024 * 1024)
+            .max(stream_receive_window);
+        QuicBufferProfile {
+            stream_receive_window,
+            receive_window,
+            send_window: 1024 * 1024,
+            datagram_receive_buffer: 512 * 1024,
+            datagram_send_buffer: 256 * 1024,
+        }
+    } else if memory_budget_bytes <= QUIC_MEDIUM_MEMORY_BUDGET_BYTES {
+        let stream_receive_window = flags
+            .quic_initial_receive_window
+            .clamp(QUIC_MIN_STREAM_RECEIVE_WINDOW_BYTES, 4 * 1024 * 1024);
+        let receive_window = flags
+            .quic_receive_window
+            .clamp(QUIC_MIN_CONNECTION_RECEIVE_WINDOW_BYTES, 8 * 1024 * 1024)
+            .max(stream_receive_window);
+        QuicBufferProfile {
+            stream_receive_window,
+            receive_window,
+            send_window: 2 * 1024 * 1024,
+            datagram_receive_buffer: 1024 * 1024,
+            datagram_send_buffer: 512 * 1024,
+        }
+    } else {
+        let stream_receive_window = if explicit_small_stream {
+            flags.quic_initial_receive_window.clamp(
+                QUIC_MIN_STREAM_RECEIVE_WINDOW_BYTES,
+                QUIC_MAX_STREAM_RECEIVE_WINDOW_BYTES,
+            )
+        } else {
+            flags.quic_initial_receive_window.clamp(
+                QUIC_STREAM_RECEIVE_WINDOW_BYTES,
+                QUIC_MAX_STREAM_RECEIVE_WINDOW_BYTES,
+            )
+        };
+        let receive_window = if explicit_small_conn {
+            flags.quic_receive_window.clamp(
+                QUIC_MIN_CONNECTION_RECEIVE_WINDOW_BYTES,
+                QUIC_MAX_CONNECTION_RECEIVE_WINDOW_BYTES,
+            )
+        } else {
+            flags.quic_receive_window.clamp(
+                QUIC_CONNECTION_RECEIVE_WINDOW_BYTES,
+                QUIC_MAX_CONNECTION_RECEIVE_WINDOW_BYTES,
+            )
+        }
+        .max(stream_receive_window);
+        QuicBufferProfile {
+            stream_receive_window,
+            receive_window,
+            send_window: QUIC_CONNECTION_SEND_WINDOW_BYTES,
+            datagram_receive_buffer: QUIC_DATAGRAM_RECEIVE_BUFFER_BYTES,
+            datagram_send_buffer: QUIC_DATAGRAM_SEND_BUFFER_BYTES,
+        }
+    }
+}
+
 pub fn transport_config(flags: &Flags) -> Result<Arc<TransportConfig>, TunnelError> {
     let mut config = TransportConfig::default();
     config.pacing_burst_size(std::num::NonZeroU16::new(64).unwrap());
 
-    let stream_receive_window = VarInt::from_u64(flags.quic_initial_receive_window.clamp(
-        QUIC_STREAM_RECEIVE_WINDOW_BYTES,
-        QUIC_MAX_STREAM_RECEIVE_WINDOW_BYTES,
-    ))
-    .map_err(|error| TunnelError::InternalError(error.to_string()))?;
-    let receive_window = VarInt::from_u64(
-        flags
-            .quic_receive_window
-            .clamp(
-                QUIC_CONNECTION_RECEIVE_WINDOW_BYTES,
-                QUIC_MAX_CONNECTION_RECEIVE_WINDOW_BYTES,
-            )
-            .max(stream_receive_window.into_inner()),
-    )
-    .map_err(|error| TunnelError::InternalError(error.to_string()))?;
+    let budget = crate::common::global_ctx::global_process_memory_governor().limit();
+    let profile = quic_buffer_profile(flags, budget);
+    let stream_receive_window = VarInt::from_u64(profile.stream_receive_window)
+        .map_err(|error| TunnelError::InternalError(error.to_string()))?;
+    let receive_window = VarInt::from_u64(profile.receive_window)
+        .map_err(|error| TunnelError::InternalError(error.to_string()))?;
     let idle_timeout = QUIC_MAX_IDLE_TIMEOUT.try_into().map_err(|error| {
         TunnelError::InternalError(format!("invalid QUIC idle timeout: {error}"))
     })?;
@@ -1261,12 +1304,12 @@ pub fn transport_config(flags: &Flags) -> Result<Arc<TransportConfig>, TunnelErr
             ack_frequency.max_ack_delay(Some(Duration::from_millis(1)));
             ack_frequency
         }))
-        .datagram_receive_buffer_size(Some(QUIC_DATAGRAM_RECEIVE_BUFFER_BYTES))
+        .datagram_receive_buffer_size(Some(profile.datagram_receive_buffer))
         .datagram_receive_drop_policy(DatagramReceiveDropPolicy::Newest)
-        .datagram_send_buffer_size(QUIC_DATAGRAM_SEND_BUFFER_BYTES)
+        .datagram_send_buffer_size(profile.datagram_send_buffer)
         .datagram_send_queue_time(Some(Duration::from_millis(4)))
         .datagram_send_queue_control(Some((Duration::from_millis(5), Duration::from_millis(100))))
-        .send_window(QUIC_CONNECTION_SEND_WINDOW_BYTES)
+        .send_window(profile.send_window)
         .stream_receive_window(stream_receive_window)
         .receive_window(receive_window)
         .congestion_controller_factory(tunnel_cc::controller_factory());
@@ -2336,6 +2379,7 @@ fn select_quic_delivery(packet: &ZCPacket, _max_datagram_size: Option<usize>) ->
     QuicDelivery::ReliableStream
 }
 
+#[cfg(test)]
 fn put_quic_varint(buffer: &mut BytesMut, value: u64) {
     let mut scratch = [0_u8; 8];
     let length = put_quic_varint_at(&mut scratch, 0, value);
@@ -2791,11 +2835,7 @@ const H3_DATA_FRAME_TYPE: u64 = 0x00;
 const QUIC_RELIABLE_HEADER_SLAB_BYTES: usize = 4096;
 const QUIC_RELIABLE_MAX_TX_CHUNKS: usize = 256;
 
-fn encode_h3_data_frame_header(out: &mut BytesMut, payload_len: usize) {
-    put_quic_varint(out, H3_DATA_FRAME_TYPE);
-    put_quic_varint(out, payload_len as u64);
-}
-
+#[cfg(test)]
 fn encode_packet_capsule_into(packet: ZCPacket, out: &mut BytesMut) -> Result<(), TunnelError> {
     let body = packet.tunnel_payload();
     if body.len() < PEER_MANAGER_HEADER_SIZE || body.len() > QUIC_RELIABLE_MAX_PACKET_SIZE {
@@ -2816,32 +2856,6 @@ fn encode_packet_capsule(packet: ZCPacket) -> Result<Bytes, TunnelError> {
     Ok(capsule.freeze())
 }
 
-fn encode_packet_batch_into(
-    batch: PacketBatch,
-    scratch: &mut BytesMut,
-    frames: &mut Vec<Bytes>,
-) -> Result<(), TunnelError> {
-    for packet in batch {
-        let body_len = packet.tunnel_payload().len();
-        if body_len < PEER_MANAGER_HEADER_SIZE || body_len > QUIC_RELIABLE_MAX_PACKET_SIZE {
-            return Err(TunnelError::InvalidPacket(
-                "CONNECT-IP capsule packet has an invalid length".to_owned(),
-            ));
-        }
-        let max_capsule_len = 16 + body_len;
-        if !scratch.is_empty()
-            && scratch.len() + max_capsule_len > QUIC_RELIABLE_MAX_H3_DATA_FRAME_BYTES
-        {
-            frames.push(scratch.split().freeze());
-        }
-        if scratch.capacity() - scratch.len() < max_capsule_len {
-            scratch.reserve(QUIC_RELIABLE_MAX_H3_DATA_FRAME_BYTES.max(max_capsule_len));
-        }
-        encode_packet_capsule_into(packet, scratch)?;
-    }
-    Ok(())
-}
-
 /// Zero-copy scatter/gather encoder producing RFC 9114 HTTP/3 `DATA` frames
 /// directly from `ZCPacket` buffers without intermediate payload copies.
 struct H3ZeroCopyFrameEncoder {
@@ -2855,7 +2869,7 @@ impl H3ZeroCopyFrameEncoder {
     fn new() -> Self {
         Self {
             header_slab: BytesMut::with_capacity(QUIC_RELIABLE_HEADER_SLAB_BYTES),
-            chunks: Vec::with_capacity(QUIC_RELIABLE_MAX_TX_CHUNKS),
+            chunks: Vec::with_capacity(16),
             current_frame_hdr_idx: None,
             current_frame_bytes: 0,
         }
@@ -3103,73 +3117,42 @@ async fn run_http3_reliable_tx(
     let result: Result<(), TunnelError> = async {
         let closed = connection.closed();
         tokio::pin!(closed);
-        if send_stream.is_direct() {
-            let mut encoder = H3ZeroCopyFrameEncoder::new();
-            loop {
-                let batch = tokio::select! {
-                    error = &mut closed => {
-                        return if is_clean_quic_close(&error) {
-                            Ok(())
-                        } else {
-                            Err(connection_closed_error(
-                                error,
-                                "QUIC connection closed during CONNECT-IP send",
-                            ))
-                        };
-                    }
-                    batch = outgoing.recv() => batch,
-                };
-                let Some(batch) = batch else {
-                    break;
-                };
-                encoder.clear();
-                encoder.push_batch(batch)?;
-                let mut channel_closed = false;
-                while encoder.can_coalesce_more() {
-                    match outgoing.try_recv() {
-                        Ok(next_batch) => {
-                            encoder.push_batch(next_batch)?;
-                        }
-                        Err(mpsc::error::TryRecvError::Empty) => break,
-                        Err(mpsc::error::TryRecvError::Disconnected) => {
-                            channel_closed = true;
-                            break;
-                        }
-                    }
+        let mut encoder = H3ZeroCopyFrameEncoder::new();
+        loop {
+            let batch = tokio::select! {
+                error = &mut closed => {
+                    return if is_clean_quic_close(&error) {
+                        Ok(())
+                    } else {
+                        Err(connection_closed_error(
+                            error,
+                            "QUIC connection closed during CONNECT-IP send",
+                        ))
+                    };
                 }
-                let chunks = encoder.finish_chunks();
-                if !chunks.is_empty() {
-                    tokio::select! {
-                        error = &mut closed => {
-                            return if is_clean_quic_close(&error) {
-                                Ok(())
-                            } else {
-                                Err(connection_closed_error(
-                                    error,
-                                    "QUIC connection closed during CONNECT-IP send",
-                                ))
-                            };
-                        }
-                        sent = send_stream.write_direct_chunks(chunks) => {
-                            match sent {
-                                Ok(()) => {}
-                                Err(_) if connection.close_reason().as_ref().is_some_and(is_clean_quic_close) => {
-                                    return Ok(());
-                                }
-                                Err(error) => return Err(error),
-                            }
-                        }
+                batch = outgoing.recv() => batch,
+            };
+            let Some(batch) = batch else {
+                break;
+            };
+            encoder.clear();
+            encoder.push_batch(batch)?;
+            let mut channel_closed = false;
+            while encoder.can_coalesce_more() {
+                match outgoing.try_recv() {
+                    Ok(next_batch) => {
+                        encoder.push_batch(next_batch)?;
                     }
-                }
-                if channel_closed {
-                    break;
+                    Err(mpsc::error::TryRecvError::Empty) => break,
+                    Err(mpsc::error::TryRecvError::Disconnected) => {
+                        channel_closed = true;
+                        break;
+                    }
                 }
             }
-        } else {
-            let mut scratch = BytesMut::with_capacity(QUIC_RELIABLE_MAX_H3_DATA_FRAME_BYTES);
-            let mut frames = Vec::with_capacity(2);
-            loop {
-                let batch = tokio::select! {
+            let chunks = encoder.finish_chunks();
+            if !chunks.is_empty() {
+                tokio::select! {
                     error = &mut closed => {
                         return if is_clean_quic_close(&error) {
                             Ok(())
@@ -3180,54 +3163,19 @@ async fn run_http3_reliable_tx(
                             ))
                         };
                     }
-                    batch = outgoing.recv() => batch,
-                };
-                let Some(batch) = batch else {
-                    break;
-                };
-                encode_packet_batch_into(batch, &mut scratch, &mut frames)?;
-                let mut channel_closed = false;
-                while scratch.len() < QUIC_RELIABLE_MAX_H3_DATA_FRAME_BYTES && frames.is_empty() {
-                    match outgoing.try_recv() {
-                        Ok(next_batch) => {
-                            encode_packet_batch_into(next_batch, &mut scratch, &mut frames)?;
-                        }
-                        Err(mpsc::error::TryRecvError::Empty) => break,
-                        Err(mpsc::error::TryRecvError::Disconnected) => {
-                            channel_closed = true;
-                            break;
-                        }
-                    }
-                }
-                if !scratch.is_empty() {
-                    frames.push(scratch.split().freeze());
-                }
-                for frame in frames.drain(..) {
-                    tokio::select! {
-                        error = &mut closed => {
-                            return if is_clean_quic_close(&error) {
-                                Ok(())
-                            } else {
-                                Err(connection_closed_error(
-                                    error,
-                                    "QUIC connection closed during CONNECT-IP send",
-                                ))
-                            };
-                        }
-                        sent = send_stream.send_data(frame) => {
-                            match sent {
-                                Ok(()) => {}
-                                Err(_) if connection.close_reason().as_ref().is_some_and(is_clean_quic_close) => {
-                                    return Ok(());
-                                }
-                                Err(error) => return Err(error),
+                    sent = send_stream.write_direct_chunks(chunks) => {
+                        match sent {
+                            Ok(()) => {}
+                            Err(_) if connection.close_reason().as_ref().is_some_and(is_clean_quic_close) => {
+                                return Ok(());
                             }
+                            Err(error) => return Err(error),
                         }
                     }
                 }
-                if channel_closed {
-                    break;
-                }
+            }
+            if channel_closed {
+                break;
             }
         }
         tokio::select! {
@@ -6348,18 +6296,23 @@ mod tests {
             batch.try_push(packet).unwrap();
         }
 
-        let mut scratch = BytesMut::with_capacity(QUIC_RELIABLE_MAX_H3_DATA_FRAME_BYTES);
-        let mut frames = Vec::new();
-        encode_packet_batch_into(batch, &mut scratch, &mut frames).unwrap();
-        if !scratch.is_empty() {
-            frames.push(scratch.split().freeze());
+        let mut encoder = H3ZeroCopyFrameEncoder::new();
+        encoder.push_batch(batch).unwrap();
+        let chunks = encoder.finish_chunks();
+        let mut wire = Vec::new();
+        for chunk in chunks.iter() {
+            wire.extend_from_slice(chunk);
         }
+        // Strip the single RFC 9114 HTTP/3 DATA frame header (type=0x00, varint length).
+        let (frame_type, type_len) = decode_quic_varint(&wire).unwrap();
+        assert_eq!(frame_type, H3_DATA_FRAME_TYPE);
+        let (frame_len, len_len) = decode_quic_varint(&wire[type_len..]).unwrap();
+        let coalesced = Bytes::copy_from_slice(&wire[type_len + len_len..]);
         assert_eq!(
-            frames.len(),
-            1,
+            coalesced.len(),
+            frame_len as usize,
             "64 x 1400 B capsules should coalesce into one H3 DATA frame"
         );
-        let coalesced = frames.pop().unwrap();
         assert!(
             coalesced.len() > QUIC_RELIABLE_MAX_PACKET_SIZE + 16,
             "coalesced frame ({} B) must exceed single-capsule limit to exercise multi-capsule decoding",
@@ -7710,7 +7663,8 @@ mod pacing_configuration_tests {
     fn connection_admission_keeps_process_memory_reserve() {
         use crate::common::global_ctx::{ProcessMemoryGovernor, process_memory_limit};
         for (physical, network_extension, expected) in [
-            (0, false, 48),
+            (0, false, 12),
+            (512 * 1024 * 1024, false, 24),
             (16 * 1024 * 1024 * 1024, false, 768),
             (0, true, 12),
         ] {
@@ -7737,6 +7691,39 @@ mod pacing_configuration_tests {
             drop(permits);
             assert_eq!(governor.retained(), 0);
         }
+    }
+
+    #[test]
+    fn quic_buffer_profile_scales_down_for_embedded_budgets_and_respects_small_windows() {
+        let mut flags = crate::common::config::gen_default_flags();
+        let embedded = quic_buffer_profile(&flags, 32 * 1024 * 1024);
+        assert_eq!(embedded.stream_receive_window, 1024 * 1024);
+        assert_eq!(embedded.receive_window, 2 * 1024 * 1024);
+        assert_eq!(embedded.datagram_receive_buffer, 512 * 1024);
+        assert_eq!(embedded.datagram_send_buffer, 256 * 1024);
+
+        let router = quic_buffer_profile(&flags, 128 * 1024 * 1024);
+        assert_eq!(router.stream_receive_window, 2 * 1024 * 1024);
+        assert_eq!(router.receive_window, 4 * 1024 * 1024);
+        assert_eq!(router.datagram_receive_buffer, 1024 * 1024);
+
+        let server = quic_buffer_profile(&flags, 512 * 1024 * 1024);
+        assert_eq!(
+            server.stream_receive_window,
+            QUIC_STREAM_RECEIVE_WINDOW_BYTES
+        );
+        assert_eq!(server.receive_window, QUIC_CONNECTION_RECEIVE_WINDOW_BYTES);
+        assert_eq!(
+            server.datagram_receive_buffer,
+            QUIC_DATAGRAM_RECEIVE_BUFFER_BYTES
+        );
+
+        // Explicit small windows must never be clamped upward to 8 MiB / 16 MiB.
+        flags.quic_initial_receive_window = 512 * 1024;
+        flags.quic_receive_window = 1024 * 1024;
+        let explicit_small = quic_buffer_profile(&flags, 512 * 1024 * 1024);
+        assert_eq!(explicit_small.stream_receive_window, 512 * 1024);
+        assert_eq!(explicit_small.receive_window, 1024 * 1024);
     }
 }
 

@@ -6,6 +6,20 @@ use mimalloc::MiMalloc;
 static GLOBAL_MIMALLOC: MiMalloc = MiMalloc;
 
 #[cfg(all(feature = "mimalloc", not(feature = "jemalloc")))]
+fn low_memory_host() -> bool {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    {
+        let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        if pages > 0 && page_size > 0 {
+            let total = (pages as u64).saturating_mul(page_size as u64);
+            return total <= 2 * 1024 * 1024 * 1024;
+        }
+    }
+    false
+}
+
+#[cfg(all(feature = "mimalloc", not(feature = "jemalloc")))]
 fn configure_mimalloc_rss() {
     // Matches mimalloc.h `mi_option_e` (v2.2). Must run before the first
     // heap alloc or the default 1 GiB arena is already reserved.
@@ -13,6 +27,10 @@ fn configure_mimalloc_rss() {
     const MI_OPTION_ARENA_EAGER_COMMIT: i32 = 4;
     const MI_OPTION_PURGE_DELAY: i32 = 15;
     const MI_OPTION_ARENA_RESERVE: i32 = 23;
+    let low_mem = low_memory_host();
+    let purge_delay = if low_mem { 0 } else { 10 };
+    // Internally KiB. 1 MiB arenas on <= 2 GiB embedded/router hosts, 4 MiB otherwise.
+    let arena_reserve_kib = if low_mem { 1024 } else { 4096 };
     unsafe extern "C" {
         fn mi_option_set_default(option: i32, value: std::ffi::c_long);
     }
@@ -20,9 +38,8 @@ fn configure_mimalloc_rss() {
         mi_option_set_default(MI_OPTION_EAGER_COMMIT, 0);
         mi_option_set_default(MI_OPTION_ARENA_EAGER_COMMIT, 0);
         // Keep a short reuse interval; explicit environment values take precedence.
-        mi_option_set_default(MI_OPTION_PURGE_DELAY, 10);
-        // Internally KiB. 4 MiB arenas instead of the 1 GiB default.
-        mi_option_set_default(MI_OPTION_ARENA_RESERVE, 4096);
+        mi_option_set_default(MI_OPTION_PURGE_DELAY, purge_delay);
+        mi_option_set_default(MI_OPTION_ARENA_RESERVE, arena_reserve_kib);
     }
 }
 
@@ -57,13 +74,14 @@ fn ensure_mimalloc_env() {
     use std::os::unix::process::CommandExt as _;
     // Some allocator initialization precedes main. Re-exec only when a default
     // is missing, without replacing any caller-provided option.
-    const DEFAULTS: [(&str, &str); 4] = [
+    let low_mem = low_memory_host();
+    let defaults: [(&str, &str); 4] = [
         ("MIMALLOC_EAGER_COMMIT", "0"),
         ("MIMALLOC_ARENA_EAGER_COMMIT", "0"),
-        ("MIMALLOC_PURGE_DELAY", "10"),
-        ("MIMALLOC_ARENA_RESERVE", "4M"),
+        ("MIMALLOC_PURGE_DELAY", if low_mem { "0" } else { "10" }),
+        ("MIMALLOC_ARENA_RESERVE", if low_mem { "1M" } else { "4M" }),
     ];
-    let missing: Vec<_> = DEFAULTS
+    let missing: Vec<_> = defaults
         .into_iter()
         .filter(|(key, _)| std::env::var_os(key).is_none())
         .collect();
@@ -128,6 +146,8 @@ fn main() -> std::process::ExitCode {
     #[cfg(all(feature = "mimalloc", not(feature = "jemalloc")))]
     report_mimalloc_options();
     tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(4)
+        .thread_keep_alive(std::time::Duration::from_secs(5))
         .enable_all()
         .build()
         .expect("current-thread runtime")

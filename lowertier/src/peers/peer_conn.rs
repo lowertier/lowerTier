@@ -1062,12 +1062,63 @@ impl PeerSessionTunnelFilter {
     }
 }
 
+fn encode_direct_multipath_if_needed(packet: &mut ZCPacket) {
+    let Some((flow_tag, seq)) = packet.multipath_seq else {
+        return;
+    };
+    let is_plain_direct_data = packet.peer_manager_header().is_some_and(|header| {
+        !header.is_encrypted()
+            && (header.packet_type == PacketType::Data as u8
+                || header.packet_type == PacketType::Ethernet as u8)
+    });
+    if is_plain_direct_data && packet.encode_direct_multipath(flow_tag, seq).is_ok() {
+        packet.multipath_seq = None;
+    }
+}
+
+fn decode_direct_multipath_if_needed(packet: &mut ZCPacket) -> bool {
+    if packet
+        .peer_manager_header()
+        .is_some_and(|header| header.packet_type == PacketType::DirectMultipath as u8)
+    {
+        return packet.decode_direct_multipath().is_ok();
+    }
+    true
+}
+
+fn decode_direct_multipath_batch(result: BatchStreamItem) -> BatchStreamItem {
+    let mut batch = result?;
+    let mut has_direct_mp = false;
+    for packet in batch.iter() {
+        if packet
+            .peer_manager_header()
+            .is_some_and(|header| header.packet_type == PacketType::DirectMultipath as u8)
+        {
+            has_direct_mp = true;
+            break;
+        }
+    }
+    if !has_direct_mp {
+        return Ok(batch);
+    }
+    let mut keep = [true; MAX_PACKET_BATCH_SIZE];
+    let len = batch.len();
+    for (index, packet) in batch.iter_mut().enumerate() {
+        keep[index] = decode_direct_multipath_if_needed(packet);
+    }
+    if keep[..len].iter().any(|&ok| !ok) {
+        batch.retain_flags(&keep[..len]);
+    }
+    Ok(batch)
+}
+
 impl TunnelFilter for PeerSessionTunnelFilter {
     type FilterOutput = ();
 
     fn before_send(&self, mut data: crate::tunnel::SinkItem) -> Option<crate::tunnel::SinkItem> {
         // Authentication metadata belongs to the receiving connection, including on ring transports.
         data.clear_authenticated_peer_id();
+        encode_direct_multipath_if_needed(&mut data);
         if let Err(e) = self.encrypt_packet_if_needed(&mut data) {
             tracing::warn!(
                 ?e,
@@ -1081,7 +1132,12 @@ impl TunnelFilter for PeerSessionTunnelFilter {
 
     fn after_received(&self, data: crate::tunnel::StreamItem) -> Option<crate::tunnel::StreamItem> {
         if !self.enabled {
-            return Some(data);
+            return match data {
+                Ok(mut packet) => {
+                    decode_direct_multipath_if_needed(&mut packet).then_some(Ok(packet))
+                }
+                Err(error) => Some(Err(error)),
+            };
         }
 
         let mut data = match data {
@@ -1131,7 +1187,7 @@ impl TunnelFilter for PeerSessionTunnelFilter {
                 );
                 return None;
             }
-            return Some(Ok(data));
+            return decode_direct_multipath_if_needed(&mut data).then_some(Ok(data));
         }
         // Established raw streams require session authentication before packet classification.
         if !hdr.is_encrypted() {
@@ -1157,12 +1213,13 @@ impl TunnelFilter for PeerSessionTunnelFilter {
             return None;
         }
 
-        Some(Ok(data))
+        decode_direct_multipath_if_needed(&mut data).then_some(Ok(data))
     }
 
     fn before_send_batch(&self, mut data: PacketBatch) -> Result<Option<PacketBatch>, TunnelError> {
         for packet in data.iter_mut() {
             packet.clear_authenticated_peer_id();
+            encode_direct_multipath_if_needed(packet);
         }
         if self.enabled {
             self.encrypt_batch_sequential(&mut data).map_err(|error| {
@@ -1174,7 +1231,7 @@ impl TunnelFilter for PeerSessionTunnelFilter {
 
     fn after_received_batch(&self, data: BatchStreamItem) -> Option<BatchStreamItem> {
         if !self.enabled {
-            return Some(data);
+            return Some(decode_direct_multipath_batch(data));
         }
         if self.uses_quic_exporter() {
             if data.is_err() {
@@ -1184,7 +1241,9 @@ impl TunnelFilter for PeerSessionTunnelFilter {
                 Ok(batch) => batch,
                 Err(_) => unreachable!("error batch was handled above"),
             };
-            return Some(self.decrypt_quic_exporter_batch(batch));
+            return Some(decode_direct_multipath_batch(
+                self.decrypt_quic_exporter_batch(batch),
+            ));
         }
         let can_batch_decrypt = data.as_ref().is_ok_and(|batch| {
             let Some(peer_id) = self.peer_id.load() else {
@@ -1208,14 +1267,18 @@ impl TunnelFilter for PeerSessionTunnelFilter {
                 Ok(batch) => batch,
                 Err(_) => unreachable!("batch decrypt check accepted an error item"),
             };
-            return Some(self.decrypt_direct_batch(batch));
+            return Some(decode_direct_multipath_batch(
+                self.decrypt_direct_batch(batch),
+            ));
         }
         if data.is_ok() {
             let batch = match data {
                 Ok(batch) => batch,
                 Err(_) => unreachable!("mixed batch decrypt check accepted an error item"),
             };
-            return Some(self.decrypt_mixed_batch(batch));
+            return Some(decode_direct_multipath_batch(
+                self.decrypt_mixed_batch(batch),
+            ));
         }
         scalar_after_received_batch(self, data)
     }

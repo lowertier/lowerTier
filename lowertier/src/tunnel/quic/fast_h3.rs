@@ -55,8 +55,8 @@ impl SendStreamClaimer {
 
 const INITIAL_RECV_CHUNKS: usize = 8;
 const MAX_RECV_CHUNKS: usize = 64;
-const SEND_SLAB_MIN_BYTES: usize = 64 * 1024;
-const SEND_SLAB_MAX_BYTES: usize = 256 * 1024;
+const SEND_SLAB_MIN_BYTES: usize = 4 * 1024;
+const SEND_SLAB_MAX_BYTES: usize = 16 * 1024;
 const SEND_SLAB_THRESHOLD_BYTES: usize = 256;
 
 /// QUIC connection adapter implementing `h3::quic::Connection`.

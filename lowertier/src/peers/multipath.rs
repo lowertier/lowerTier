@@ -26,6 +26,7 @@ use crate::{
     common::PeerId,
     peers::{
         path_policy::{CandidateChain, MAX_ACTIVE_CHAINS, MAX_LAYERS},
+        peer_conn::PeerConnId,
         peer_map::PeerMap,
         route_trait::NextHopPolicy,
     },
@@ -450,6 +451,276 @@ impl MultipathSender {
 #[inline]
 fn chosen_normalize(idx: usize, count: usize) -> usize {
     if idx < count { idx } else { 0 }
+}
+
+const DIRECT_SHARD_COUNT: usize = 16;
+const DIRECT_MAX_FLOWS_PER_SHARD: usize = 64;
+const DIRECT_MAX_CONNS: usize = 16;
+const DIRECT_DRAIN_GRACE: Duration = Duration::from_millis(50);
+
+#[derive(Clone, Copy, Debug)]
+pub struct DirectConnCandidate {
+    pub conn_id: PeerConnId,
+    pub queued_bytes: usize,
+    pub drain_rate_bps: f64,
+    pub saturated: bool,
+    pub latency_us: u32,
+    pub speed_bps: u64,
+}
+
+#[derive(Default)]
+struct DirectConnMetrics {
+    deficit: AtomicI64,
+    packets: AtomicU64,
+}
+
+struct DirectFlowTxState {
+    flow_tag: u32,
+    next_seq: u32,
+    active_conn: Option<PeerConnId>,
+    burst_packets: u8,
+    burst_bytes: u32,
+    last_multipath_tx: Option<Instant>,
+}
+
+/// Transport-agnostic BLEST + burstlet weighted deficit round-robin scheduler
+/// across all live direct `PeerConn`s to a single peer (e.g., QUIC + H2 + WSS,
+/// IPv4 + IPv6).
+///
+/// Only emits a per-flow sequence number when two or more connections are
+/// actively striping (or within a short drain grace window after leaving
+/// striping), keeping single-path forwarding at zero wire and reorder overhead.
+pub struct DirectMultipathScheduler {
+    metrics: DashMap<PeerConnId, std::sync::Arc<DirectConnMetrics>>,
+    flows: Vec<Mutex<VecDeque<DirectFlowTxState>>>,
+}
+
+impl Default for DirectMultipathScheduler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DirectMultipathScheduler {
+    pub fn new() -> Self {
+        let flows = (0..DIRECT_SHARD_COUNT)
+            .map(|_| Mutex::new(VecDeque::new()))
+            .collect();
+        Self {
+            metrics: DashMap::with_shard_amount(4),
+            flows,
+        }
+    }
+
+    pub fn remove_conn(&self, conn_id: &PeerConnId) {
+        self.metrics.remove(conn_id);
+    }
+
+    fn metrics_for(&self, conn_id: PeerConnId) -> std::sync::Arc<DirectConnMetrics> {
+        if let Some(entry) = self.metrics.get(&conn_id) {
+            return entry.clone();
+        }
+        self.metrics
+            .entry(conn_id)
+            .or_insert_with(|| std::sync::Arc::new(DirectConnMetrics::default()))
+            .clone()
+    }
+
+    /// Select a direct connection index from `candidates` and optionally assign
+    /// a `(flow_tag, seq)` for destination reordering.
+    pub fn assign_packet(
+        &self,
+        candidates: &[DirectConnCandidate],
+        flow_hash: u64,
+        packet_bytes: usize,
+    ) -> (usize, Option<(u32, u32)>) {
+        debug_assert!(!candidates.is_empty());
+        let count = candidates.len().min(DIRECT_MAX_CONNS);
+        if count <= 1 {
+            return (0, None);
+        }
+
+        let mut arrival_us = [u64::MAX; DIRECT_MAX_CONNS];
+        let mut saturated = [false; DIRECT_MAX_CONNS];
+        let mut min_arrival = u64::MAX;
+        for (i, candidate) in candidates.iter().take(count).enumerate() {
+            let base_rtt = u64::from(candidate.latency_us).max(1_000);
+            let queue_delay_us = if candidate.drain_rate_bps > 1.0 {
+                ((candidate.queued_bytes as f64) * 8_000_000.0 / candidate.drain_rate_bps) as u64
+            } else {
+                (candidate.queued_bytes as u64) / 128
+            };
+            let est = base_rtt.saturating_add(queue_delay_us);
+            arrival_us[i] = est;
+            saturated[i] = candidate.saturated;
+            if !saturated[i] && est < min_arrival {
+                min_arrival = est;
+            }
+        }
+
+        let mut eligible = 0_u16;
+        if min_arrival < u64::MAX {
+            let ceiling = min_arrival.saturating_add(REORDER_BUDGET_US);
+            for i in 0..count {
+                if !saturated[i] && arrival_us[i] <= ceiling {
+                    eligible |= 1_u16 << i;
+                }
+            }
+        }
+        if eligible == 0 {
+            let min_any = arrival_us[..count].iter().copied().min().unwrap_or(0);
+            let ceiling = min_any.saturating_add(REORDER_BUDGET_US);
+            for (i, &arrival) in arrival_us.iter().enumerate().take(count) {
+                if arrival <= ceiling {
+                    eligible |= 1_u16 << i;
+                }
+            }
+            if eligible == 0 {
+                eligible = 1;
+            }
+        }
+
+        // Distinguish direct flow tags from relay flow tags in the destination reorder buffer.
+        let flow_tag = fold_flow_tag(flow_hash ^ 0x9e37_79b9_7f4a_7c15);
+        let shard = &self.flows[(flow_tag as usize) & (DIRECT_SHARD_COUNT - 1)];
+        let now = Instant::now();
+
+        if eligible.count_ones() <= 1 {
+            let idx = chosen_normalize(eligible.trailing_zeros() as usize, count);
+            let mut flows = shard.lock();
+            if let Some(state) = flows.iter_mut().find(|entry| entry.flow_tag == flow_tag) {
+                if state
+                    .last_multipath_tx
+                    .is_some_and(|ts| now.saturating_duration_since(ts) < DIRECT_DRAIN_GRACE)
+                {
+                    let seq = state.next_seq;
+                    state.next_seq = seq.wrapping_add(1);
+                    state.active_conn = Some(candidates[idx].conn_id);
+                    return (idx, Some((flow_tag, seq)));
+                }
+                state.last_multipath_tx = None;
+            }
+            return (idx, None);
+        }
+
+        // Compute proportional weights from observed throughput (or equal weights before warmup).
+        let mut rates = [0_u64; DIRECT_MAX_CONNS];
+        let mut min_nonzero_rate = u64::MAX;
+        for (i, candidate) in candidates.iter().take(count).enumerate() {
+            if (eligible & (1_u16 << i)) == 0 {
+                continue;
+            }
+            let rate = candidate.speed_bps.max(candidate.drain_rate_bps as u64);
+            rates[i] = rate;
+            if rate > 0 && rate < min_nonzero_rate {
+                min_nonzero_rate = rate;
+            }
+        }
+        let mut weights = [10_i64; DIRECT_MAX_CONNS];
+        if min_nonzero_rate < u64::MAX {
+            for i in 0..count {
+                if (eligible & (1_u16 << i)) != 0 && rates[i] > 0 {
+                    let ratio = (rates[i] / min_nonzero_rate.max(1)).clamp(1, 32);
+                    weights[i] = (ratio as i64) * 4;
+                }
+            }
+        }
+
+        let mut conn_metrics =
+            SmallVec::<[std::sync::Arc<DirectConnMetrics>; DIRECT_MAX_CONNS]>::new();
+        for candidate in candidates.iter().take(count) {
+            conn_metrics.push(self.metrics_for(candidate.conn_id));
+        }
+
+        let packet_bytes = packet_bytes.max(1);
+        let mut flows = shard.lock();
+        let pos = if let Some(pos) = flows.iter().position(|entry| entry.flow_tag == flow_tag) {
+            pos
+        } else {
+            if flows.len() >= DIRECT_MAX_FLOWS_PER_SHARD {
+                flows.pop_front();
+            }
+            flows.push_back(DirectFlowTxState {
+                flow_tag,
+                next_seq: 0,
+                active_conn: None,
+                burst_packets: 0,
+                burst_bytes: 0,
+                last_multipath_tx: None,
+            });
+            flows.len() - 1
+        };
+
+        let state = &mut flows[pos];
+        let seq = state.next_seq;
+        state.next_seq = seq.wrapping_add(1);
+        state.last_multipath_tx = Some(now);
+
+        let sticky = (0..count).find(|&i| {
+            (eligible & (1_u16 << i)) != 0
+                && state.active_conn == Some(candidates[i].conn_id)
+                && state.burst_packets < BURSTLET_MAX_PACKETS
+                && state.burst_bytes < BURSTLET_MAX_BYTES
+        });
+
+        let chosen_idx = if let Some(idx) = sticky {
+            state.burst_packets = state.burst_packets.saturating_add(1);
+            state.burst_bytes = state.burst_bytes.saturating_add(packet_bytes as u32);
+            conn_metrics[idx]
+                .deficit
+                .fetch_sub(packet_bytes as i64, Ordering::Relaxed);
+            idx
+        } else {
+            let mut min_rounds = i64::MAX;
+            for i in 0..count {
+                if (eligible & (1_u16 << i)) == 0 {
+                    continue;
+                }
+                let current = conn_metrics[i].deficit.load(Ordering::Relaxed);
+                if current > 0 {
+                    min_rounds = 0;
+                    break;
+                }
+                let quantum = weights[i].saturating_mul(1500);
+                let rounds = current.saturating_neg() / quantum + 1;
+                min_rounds = min_rounds.min(rounds);
+            }
+
+            let mut best = eligible.trailing_zeros() as usize;
+            let mut best_score = i64::MIN;
+            for i in 0..count {
+                if (eligible & (1_u16 << i)) == 0 {
+                    continue;
+                }
+                let current = conn_metrics[i].deficit.load(Ordering::Relaxed);
+                let updated = if min_rounds > 0 {
+                    let quantum = weights[i].saturating_mul(1500);
+                    let add = quantum.saturating_mul(min_rounds);
+                    let next = current.saturating_add(add).min(quantum.saturating_mul(4));
+                    conn_metrics[i].deficit.store(next, Ordering::Relaxed);
+                    next
+                } else {
+                    current
+                };
+                if updated > best_score {
+                    best_score = updated;
+                    best = i;
+                }
+            }
+            conn_metrics[best]
+                .deficit
+                .fetch_sub(packet_bytes as i64, Ordering::Relaxed);
+            state.active_conn = Some(candidates[best].conn_id);
+            state.burst_packets = 1;
+            state.burst_bytes = packet_bytes as u32;
+            chosen_normalize(best, count)
+        };
+
+        conn_metrics[chosen_idx]
+            .packets
+            .fetch_add(1, Ordering::Relaxed);
+        (chosen_idx, Some((flow_tag, seq)))
+    }
 }
 
 type RingSlot = Option<(ZCPacket, Instant)>;
@@ -1058,5 +1329,87 @@ mod tests {
         }
         assert_eq!(out_seqs, (0..1_500_u32).collect::<Vec<_>>());
         assert!(!buffer.has_buffered());
+    }
+
+    #[test]
+    fn direct_multipath_stripes_across_similar_rtt_conns_and_skips_slow_or_saturated() {
+        let scheduler = DirectMultipathScheduler::new();
+        let c1 = PeerConnId::new_v4();
+        let c2 = PeerConnId::new_v4();
+        let c3 = PeerConnId::new_v4();
+
+        // Three similar-RTT connections (e.g. QUIC + H2 + WSS): must stripe across all 3.
+        let similar = [
+            DirectConnCandidate {
+                conn_id: c1,
+                queued_bytes: 0,
+                drain_rate_bps: 100_000_000.0,
+                saturated: false,
+                latency_us: 10_000,
+                speed_bps: 100_000_000,
+            },
+            DirectConnCandidate {
+                conn_id: c2,
+                queued_bytes: 0,
+                drain_rate_bps: 100_000_000.0,
+                saturated: false,
+                latency_us: 12_000,
+                speed_bps: 100_000_000,
+            },
+            DirectConnCandidate {
+                conn_id: c3,
+                queued_bytes: 0,
+                drain_rate_bps: 100_000_000.0,
+                saturated: false,
+                latency_us: 14_000,
+                speed_bps: 100_000_000,
+            },
+        ];
+        let mut counts = [0_usize; 3];
+        let mut seqs = Vec::new();
+        for _ in 0..96 {
+            let (idx, mp_seq) = scheduler.assign_packet(&similar, 42, 1300);
+            counts[idx] += 1;
+            let (_, seq) = mp_seq.expect("multi-conn striping emits sequence numbers");
+            seqs.push(seq);
+        }
+        assert_eq!(seqs, (0..96_u32).collect::<Vec<_>>());
+        assert!(counts.iter().all(|&c| c >= 16), "counts={counts:?}");
+
+        // One fast 10 ms link + one slow 150 ms link (new flow): BLEST selects only fast link with zero wire overhead.
+        let asymmetric = [
+            similar[0],
+            DirectConnCandidate {
+                conn_id: c2,
+                queued_bytes: 0,
+                drain_rate_bps: 100_000_000.0,
+                saturated: false,
+                latency_us: 150_000,
+                speed_bps: 100_000_000,
+            },
+        ];
+        let (idx, mp_seq) = scheduler.assign_packet(&asymmetric, 999, 1300);
+        assert_eq!(idx, 0);
+        assert!(mp_seq.is_none());
+
+        // Trailer encode/decode round-trip and invalid-type rejection.
+        let mut pkt = ZCPacket::new_with_payload(b"direct-mp-payload");
+        pkt.fill_peer_manager_hdr(1, 2, PacketType::Data as u8);
+        pkt.encode_direct_multipath(77, 123).unwrap();
+        assert_eq!(
+            pkt.peer_manager_header().unwrap().packet_type,
+            PacketType::DirectMultipath as u8
+        );
+        pkt.decode_direct_multipath().unwrap();
+        assert_eq!(
+            pkt.peer_manager_header().unwrap().packet_type,
+            PacketType::Data as u8
+        );
+        assert_eq!(pkt.payload(), b"direct-mp-payload");
+        assert_eq!(pkt.multipath_seq, Some((77, 123)));
+
+        let mut rpc = ZCPacket::new_with_payload(b"rpc");
+        rpc.fill_peer_manager_hdr(1, 2, PacketType::RpcReq as u8);
+        assert!(rpc.encode_direct_multipath(1, 1).is_err());
     }
 }
