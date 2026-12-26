@@ -458,7 +458,7 @@ const DIRECT_MAX_FLOWS_PER_SHARD: usize = 64;
 const DIRECT_MAX_CONNS: usize = 16;
 const DIRECT_FLOW_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 const DIRECT_FLOW_ACTIVE_WINDOW: Duration = Duration::from_secs(2);
-const DIRECT_AUTO_QUEUE_PRESSURE_BYTES: usize = 64 * 1024;
+const DIRECT_AUTO_QUEUE_PRESSURE_BYTES: usize = 32 * 1024;
 const DIRECT_LATENCY_SLACK_US: u64 = 25_000;
 const DIRECT_AUTO_LATENCY_SLACK_US: u64 = 15_000;
 const DIRECT_LATENCY_BUCKET_US: u32 = 1_500;
@@ -698,7 +698,6 @@ impl DirectMultipathScheduler {
 
         let chosen = if mode == DirectParallelMode::Auto
             && (eligible & (1_u16 << primary_idx)) != 0
-            && active_flows[primary_idx] == 0
             && !candidates[primary_idx].saturated
             && candidates[primary_idx].queued_bytes < DIRECT_AUTO_QUEUE_PRESSURE_BYTES
         {
@@ -1434,7 +1433,7 @@ mod tests {
             );
         }
 
-        // Off mode always stays on primary even with many concurrent flows.
+        // Off mode always stays on primary even under queue pressure.
         for flow in 0..8_u64 {
             assert_eq!(
                 scheduler.assign_flow_at(&healthy, 500 + flow, DirectParallelMode::Off, t0),
@@ -1442,14 +1441,37 @@ mod tests {
             );
         }
 
-        // Additional concurrent flows spread across all 3 healthy connections in auto & on.
+        // Auto mode keeps concurrent flows on the single best connection while primary has no backpressure.
+        for flow in 0..6_u64 {
+            assert_eq!(
+                scheduler.assign_flow_at(&healthy, 600 + flow, DirectParallelMode::Auto, t0),
+                0
+            );
+        }
+
+        // When primary builds queue pressure, auto mode automatically spreads new flows across healthy peers.
+        let mut pressured = healthy;
+        pressured[0].queued_bytes = DIRECT_AUTO_QUEUE_PRESSURE_BYTES;
+        let mut auto_counts = [0_usize; 3];
+        for flow in 0..6_u64 {
+            let idx =
+                scheduler.assign_flow_at(&pressured, 700 + flow, DirectParallelMode::Auto, t0);
+            auto_counts[idx] += 1;
+        }
+        assert!(
+            auto_counts[1] > 0 && auto_counts[2] > 0,
+            "auto_counts={auto_counts:?}"
+        );
+
+        // On mode unconditionally spreads concurrent flows across all 3 healthy connections.
+        let on_t = t0 + Duration::from_secs(3);
         let mut counts = [0_usize; 3];
         for flow in 0..9_u64 {
-            let idx = scheduler.assign_flow_at(&healthy, 100 + flow, DirectParallelMode::Auto, t0);
+            let idx = scheduler.assign_flow_at(&healthy, 100 + flow, DirectParallelMode::On, on_t);
             counts[idx] += 1;
             // Re-sending on the same flow stays strictly pinned.
             assert_eq!(
-                scheduler.assign_flow_at(&healthy, 100 + flow, DirectParallelMode::Auto, t0),
+                scheduler.assign_flow_at(&healthy, 100 + flow, DirectParallelMode::On, on_t),
                 idx
             );
         }
@@ -1457,9 +1479,9 @@ mod tests {
 
         // Once earlier flows go idle (>2s active window), a new single flow returns to primary
         // instead of drifting onto secondary connections due to stale lifetime counters.
-        let after_idle = t0 + Duration::from_secs(3);
+        let after_idle = on_t + Duration::from_secs(3);
         assert_eq!(
-            scheduler.assign_flow_at(&healthy, 7777, DirectParallelMode::Auto, after_idle),
+            scheduler.assign_flow_at(&healthy, 7777, DirectParallelMode::On, after_idle),
             0
         );
 

@@ -839,6 +839,9 @@ mod tests {
 
             let a = create_mock_peer_manager_secure("direct-mp".into(), "secret".into()).await;
             let b = create_mock_peer_manager_secure("direct-mp".into(), "secret".into()).await;
+            let mut a_flags = a.get_global_ctx().get_flags();
+            a_flags.direct_parallel = "on".to_string();
+            a.get_global_ctx().set_flags(a_flags);
 
             struct FlowSeqCapture(mpsc::UnboundedSender<(u16, u32)>);
             #[async_trait::async_trait]

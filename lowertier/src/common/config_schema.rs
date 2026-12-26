@@ -499,7 +499,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         To("flags.direct_parallel"),
         Live,
         "auto",
-        "Direct multi-connection flow balancing: auto stays on the single best connection for light traffic and spreads concurrent flows across healthy connections under load; on always balances flows across healthy connections; off uses one connection per peer.",
+        "Direct multi-connection flow balancing: auto stays on the single best connection while clean and spreads new flows onto healthy secondary connections only under queue pressure; on always balances concurrent flows across healthy connections; off uses one connection per peer.",
     ),
     opt(
         "transport.listen",
