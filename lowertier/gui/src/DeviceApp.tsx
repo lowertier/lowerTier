@@ -128,8 +128,13 @@ function routeHops(route: Doc): string {
   return `${count} ${count === 1 ? "hop" : "hops"}`;
 }
 
+const tabFromHash = (): Tab => {
+  const raw = location.hash.replace(/^#/, "").toLowerCase();
+  return (tabs.some((t) => t.id === raw) ? raw : "connect") as Tab;
+};
+
 export default function DeviceApp() {
-  const [tab, setTab] = createSignal<Tab>("connect");
+  const [tab, setTab] = createSignal<Tab>(tabFromHash());
   const [status, setStatus] = createSignal<VpnStatus>({ state: "disconnected", platform: "preview", mtu: 1280, connectionGeneration: 0, lastError: "" });
   const [busy, setBusy] = createSignal(false);
   const [failure, setFailure] = createSignal("");
@@ -155,6 +160,8 @@ export default function DeviceApp() {
   const openTab = (next: Tab) => {
     setSetup(false);
     setTab(next);
+    const nextHash = `#${next}`;
+    if (location.hash !== nextHash) history.pushState(null, "", nextHash);
     window.scrollTo({ top: 0 });
   };
   const openSetup = () => {
@@ -225,12 +232,20 @@ export default function DeviceApp() {
       window.clearTimeout(timer);
       if (!document.hidden) void refresh();
     };
+    const syncTab = () => {
+      setSetup(false);
+      setTab(tabFromHash());
+    };
+    window.addEventListener("hashchange", syncTab);
+    window.addEventListener("popstate", syncTab);
     document.addEventListener("visibilitychange", visibility);
     return () => {
       disposed = true;
       revision++;
       window.clearTimeout(timer);
       clearSnapshot();
+      window.removeEventListener("hashchange", syncTab);
+      window.removeEventListener("popstate", syncTab);
       document.removeEventListener("visibilitychange", visibility);
       document.body.classList.remove("device-mode-active");
     };

@@ -25,7 +25,7 @@ function readKey(): string {
     try {
       sessionStorage.setItem(STORAGE, found[1]);
     } catch {}
-    history.replaceState(null, "", location.pathname);
+    history.replaceState(null, "", `${location.pathname}${location.search}`);
     return found[1];
   }
   try {

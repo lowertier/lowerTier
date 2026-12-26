@@ -8,13 +8,14 @@ import { olderVersion } from "../peerIssues";
 import { history, machines, now, peerName, peers, restart, selectRemote, snapshot, tick, type PeerRow } from "../store";
 import { rpc } from "../api";
 import { retentionLabel } from "../retention";
+import { MACHINE_FILTER_LABELS, MACHINE_FILTERS, type MachineFilter } from "../router";
 import MachineRetention from "./MachineRetention";
 
 export const SELF = -1;
 const LOSSY = 10_000;
-const FILTERS = ["all", "direct", "relayed", "offline", "attention"] as const;
-type Filter = (typeof FILTERS)[number];
-const FILTER_LABEL: Record<Filter, string> = { all: "All", direct: "Direct", relayed: "Relayed", offline: "Offline", attention: "Attention" };
+const FILTERS = MACHINE_FILTERS;
+type Filter = MachineFilter;
+const FILTER_LABEL = MACHINE_FILTER_LABELS;
 
 type Sort = "name" | "rtt" | "traffic";
 
@@ -28,12 +29,19 @@ export const bareAddress = (address: string) => address.split("/")[0];
 
 export default function Machines(props: {
   selected?: number;
+  filter?: Filter;
+  onFilter?: (filter: Filter) => void;
   onSelect: (id?: number) => void;
   onEdit: (id: number, field: "name" | "text") => void;
   onAdd: () => void;
 }) {
   const [query, setQuery] = createSignal("");
-  const [filter, setFilter] = createSignal<Filter>("all");
+  const [localFilter, setLocalFilter] = createSignal<Filter>("all");
+  const filter = () => props.filter ?? localFilter();
+  const setFilter = (next: Filter) => {
+    setLocalFilter(next);
+    props.onFilter?.(next);
+  };
   const [sort, setSort] = createSignal<Sort>("name");
   const [retention, setRetention] = createSignal<PeerRow>();
   const node = () => snapshot()?.node?.node ?? {};

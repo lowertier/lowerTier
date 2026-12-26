@@ -12,25 +12,12 @@ import Logs from "./views/Logs";
 import Machines from "./views/Machines";
 import PeerDetail from "./views/PeerDetail";
 import Routing from "./views/Routing";
-import Settings, { PAGES, type Page } from "./views/Settings";
+import { formatHref, pageTitle, parsePlace, shouldInterceptClick, VIEW_TITLES, VIEWS, type Place } from "./router";
+import Settings from "./views/Settings";
 
-const VIEWS = ["machines", "routes", "logs", "settings"] as const;
-type View = (typeof VIEWS)[number];
-const TITLES: Record<View, string> = { machines: "Machines", routes: "Routes", logs: "Logs", settings: "Settings" };
-
-interface Place {
-  view: View;
-  page: Page;
+function fromLocation(): Place {
+  return parsePlace(location.pathname, location.search);
 }
-
-function fromPath(): Place {
-  const [first, second] = location.pathname.replace(/^\/+/, "").split("/");
-  const view = (VIEWS as readonly string[]).includes(first) ? (first as View) : "machines";
-  const page = (PAGES as readonly string[]).includes(second) ? (second as Page) : "general";
-  return { view, page };
-}
-
-const href = (place: Place) => (place.view === "machines" ? "/" : place.view === "settings" ? `/settings/${place.page}` : `/${place.view}`);
 
 function Lock() {
   return (
@@ -179,7 +166,7 @@ function RemoteDialog(props: {
 }
 
 export default function App() {
-  const [place, setPlace] = createSignal<Place>(fromPath());
+  const [place, setPlace] = createSignal<Place>(fromLocation());
   const [selected, setSelected] = createSignal<number>();
   const [adding, setAdding] = createSignal(false);
   const [editing, setEditing] = createSignal<{ id: number; focus: "name" | "text" } | null>(null);
@@ -187,13 +174,25 @@ export default function App() {
   const [confirming, setConfirming] = createSignal(false);
   const [localControlKeys, setLocalControlKeys] = createSignal<Record<string, string>>({});
   const [localControlDefault, setLocalControlDefault] = createSignal("");
-  const go = (next: Partial<Place>) => {
-    const target = { ...place(), ...next };
+  const go = (next: Partial<Place>, options?: { replace?: boolean; scroll?: boolean }) => {
+    const prev = place();
+    const target: Place = { ...prev, ...next };
     setPlace(target);
-    history.pushState(null, "", href(target));
-    window.scrollTo({ top: 0 });
+    const nextUrl = formatHref(target);
+    const currentUrl = `${location.pathname}${location.search}`;
+    if (nextUrl !== currentUrl) {
+      if (options?.replace) history.replaceState(null, "", nextUrl);
+      else history.pushState(null, "", nextUrl);
+    }
+    const shouldScroll = options?.scroll ?? (target.view !== prev.view || target.page !== prev.page || target.routeTab !== prev.routeTab);
+    if (shouldScroll) window.scrollTo({ top: 0 });
   };
-  window.addEventListener("popstate", () => setPlace(fromPath()));
+  createEffect(
+    () => pageTitle(place()),
+    (title) => {
+      document.title = title;
+    },
+  );
 
   // Configuration belongs to the selected daemon: reload it when the daemon or instance changes.
   createEffect(
@@ -221,6 +220,9 @@ export default function App() {
   );
   onSettled(() => {
     if (hasKey) loadSchema();
+    const onPopState = () => setPlace(fromLocation());
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
   });
 
   const node = () => snapshot()?.node?.node;
@@ -237,8 +239,9 @@ export default function App() {
               class="brand"
               href="/"
               onClick={(event) => {
+                if (!shouldInterceptClick(event)) return;
                 event.preventDefault();
-                go({ view: "machines" });
+                go({ view: "machines", filter: "all" });
               }}
             >
               <Mark />
@@ -281,14 +284,15 @@ export default function App() {
             <For each={VIEWS}>
               {(name) => (
                 <a
-                  href={href({ view: name, page: place().page })}
+                  href={formatHref({ ...place(), view: name })}
                   aria-current={place().view === name ? "page" : undefined}
                   onClick={(event) => {
+                    if (!shouldInterceptClick(event)) return;
                     event.preventDefault();
                     go({ view: name });
                   }}
                 >
-                  {TITLES[name]}
+                  {VIEW_TITLES[name]}
                 </a>
               )}
             </For>
@@ -361,10 +365,19 @@ export default function App() {
           </Show>
           <Switch>
             <Match when={place().view === "machines"}>
-              <Machines selected={selected()} onSelect={setSelected} onEdit={(id, focus) => setEditing({ id, focus })} onAdd={() => setAdding(true)} />
+              <Machines
+                selected={selected()}
+                filter={place().filter}
+                onFilter={(filter) => go({ view: "machines", filter }, { scroll: false })}
+                onSelect={setSelected}
+                onEdit={(id, focus) => setEditing({ id, focus })}
+                onAdd={() => setAdding(true)}
+              />
             </Match>
             <Match when={place().view === "routes"}>
               <Routing
+                tab={place().routeTab}
+                onTab={(routeTab) => go({ view: "routes", routeTab })}
                 onOpenPeer={(id) => {
                   setSelected(id);
                   go({ view: "machines" });
@@ -372,10 +385,18 @@ export default function App() {
               />
             </Match>
             <Match when={place().view === "settings"}>
-              <Settings page={place().page} onPage={(page) => go({ page })} onRouting={() => go({ view: "routes" })} onAddMachine={() => setAdding(true)} />
+              <Settings
+                page={place().page}
+                onPage={(page) => go({ view: "settings", page })}
+                onRouting={() => go({ view: "routes" })}
+                onAddMachine={() => setAdding(true)}
+              />
             </Match>
             <Match when={place().view === "logs"}>
-              <Logs />
+              <Logs
+                level={place().logLevel}
+                onLevel={(logLevel) => go({ view: "logs", logLevel }, { scroll: false })}
+              />
             </Match>
           </Switch>
         </main>

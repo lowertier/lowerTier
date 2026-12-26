@@ -22,6 +22,7 @@ import {
   type PathStageConfig,
 } from "../config";
 import { latency, rate } from "../format";
+import { ROUTE_TAB_TITLES, ROUTE_TABS, type RouteTab } from "../router";
 import { peerName, peers, snapshot } from "../store";
 import { PathChain, pathIndexFor, routeFor, wildcardPathIndex } from "./PeerDetail";
 import type { Doc } from "../api";
@@ -334,17 +335,18 @@ function GroupEditor(props: { initial?: GroupConfig; onSave: (group: GroupConfig
   );
 }
 
-type PerspectiveTab = "overview" | "subnets" | "delegation" | "routes";
+const PERSPECTIVE_TABS: { id: RouteTab; label: string }[] = ROUTE_TABS.map((id) => ({
+  id,
+  label: ROUTE_TAB_TITLES[id],
+}));
 
-const PERSPECTIVE_TABS: { id: PerspectiveTab; label: string }[] = [
-  { id: "overview", label: "Topology & Policy" },
-  { id: "subnets", label: "Subnets & Exports" },
-  { id: "delegation", label: "IP Delegation" },
-  { id: "routes", label: "Paths & Routing Table" },
-];
-
-export default function Routing(props: { onOpenPeer: (id: number) => void }) {
-  const [activeTab, setActiveTab] = createSignal<PerspectiveTab>("overview");
+export default function Routing(props: { tab?: RouteTab; onTab?: (tab: RouteTab) => void; onOpenPeer: (id: number) => void }) {
+  const [localTab, setLocalTab] = createSignal<RouteTab>("overview");
+  const activeTab = () => props.tab ?? localTab();
+  const selectTab = (next: RouteTab) => {
+    setLocalTab(next);
+    props.onTab?.(next);
+  };
   const [routeFamily, setRouteFamily] = createSignal<"all" | "ipv4" | "ipv6">("all");
   const [routeKind, setRouteKind] = createSignal<"all" | "peer" | "subnet" | "delegated">("all");
   const [routeQuery, setRouteQuery] = createSignal("");
@@ -365,7 +367,7 @@ export default function Routing(props: { onOpenPeer: (id: number) => void }) {
   const steerSubnet = (cidr: string) => {
     setNewPathDraft({ to: cidr });
     setEditingPath("new");
-    setActiveTab("routes");
+    selectTab("routes");
   };
 
   interface UnifiedRouteRow {
@@ -523,7 +525,7 @@ export default function Routing(props: { onOpenPeer: (id: number) => void }) {
         class="perspective-tabs"
         value={activeTab()}
         onValueChange={(next) => {
-          if (next) setActiveTab(next as PerspectiveTab);
+          if (next) selectTab(next as RouteTab);
         }}
       >
         <TabsList class="perspective-tablist" aria-label="Routing perspectives">

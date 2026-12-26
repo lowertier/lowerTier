@@ -6,19 +6,14 @@ import BindAddresses from "../components/BindAddresses";
 import OutgoingInterfaces from "../components/OutgoingInterfaces";
 import { apply, busy, config, configured, loadSchema, lookup, readDefaultBootstrapPeers, restartPending, say, schema, writeDefaultBootstrapPeers, type OptionSpec } from "../config";
 import { words } from "../format";
+import { SETTINGS_PAGE_TITLES, SETTINGS_PAGES, shouldInterceptClick, type Page } from "../router";
 import { selection, snapshot } from "../store";
 import { credentialChanges, guiChanges, guiRules, overlaySubnet, REDACTED, ROUTING_PATHS, secretChanges, secretSource, type Changes, type GuiRule, type HostInterface, type SecretSource } from "../settingsModel";
 
 const ORDER = ["node", "network", "identity", "address", "tun", "transport", "peer", "nat", "underlay", "discovery", "relay", "routes", "export", "delegate", "proxy", "forward", "dns", "acl", "camouflage", "limits", "l2", "log", "control", "gui"];
-export const PAGES = ["general", "keys", "access", "connectivity", "advanced"] as const;
-export type Page = (typeof PAGES)[number];
-export const PAGE_TITLES: Record<Page, string> = {
-  general: "General",
-  keys: "Keys",
-  access: "Access",
-  connectivity: "Connectivity",
-  advanced: "All options",
-};
+export const PAGES = SETTINGS_PAGES;
+export type { Page };
+export const PAGE_TITLES = SETTINGS_PAGE_TITLES;
 // Curated sections per page. "All options" lists the full registry.
 const LAYOUT: Record<Exclude<Page, "advanced">, [string, string[]][]> = {
   general: [
@@ -425,6 +420,7 @@ export default function Settings(props: { page: Page; onPage: (page: Page) => vo
               href={`/settings/${page}`}
               aria-current={props.page === page ? "page" : undefined}
               onClick={(event) => {
+                if (!shouldInterceptClick(event)) return;
                 event.preventDefault();
                 if (changed() && page !== props.page && !confirm("Discard unsaved changes?")) return;
                 props.onPage(page);

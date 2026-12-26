@@ -3,14 +3,23 @@ import { ApiError, rpc, type Doc } from "../api";
 import { Segmented } from "../components/controls";
 import { say } from "../config";
 import { clock } from "../format";
+import { LOG_LEVELS, type LogLevel } from "../router";
 import { selection } from "../store";
 
 const KEEP = 2000;
-const LEVELS = ["error", "warn", "info", "debug", "trace"];
+const LEVELS = LOG_LEVELS;
 
-export default function Logs() {
+export default function Logs(props: { level?: LogLevel; onLevel?: (level: LogLevel) => void }) {
   const [lines, setLines] = createSignal<Doc[]>([]);
-  const [level, setLevel] = createSignal("info");
+  const [localLevel, setLocalLevel] = createSignal<LogLevel>("info");
+  const level = () => props.level ?? localLevel();
+  const setLevel = (next: string) => {
+    if ((LEVELS as readonly string[]).includes(next)) {
+      const valid = next as LogLevel;
+      setLocalLevel(valid);
+      props.onLevel?.(valid);
+    }
+  };
   const [daemonLevel, setDaemonLevel] = createSignal<string>();
   const [filter, setFilter] = createSignal("");
   const [follow, setFollow] = createSignal(true);
@@ -68,7 +77,7 @@ export default function Logs() {
     const limit = LEVELS.indexOf(level());
     const query = filter().trim().toLowerCase();
     return lines().filter((line) => {
-      const rank = LEVELS.indexOf(String(line.level).toLowerCase());
+      const rank = LEVELS.indexOf(String(line.level).toLowerCase() as LogLevel);
       if (rank > limit) return false;
       return !query || `${line.target} ${line.message}`.toLowerCase().includes(query);
     });
