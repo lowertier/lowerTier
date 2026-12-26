@@ -11,7 +11,8 @@ use std::{
 use bytes::{Buf, BytesMut};
 use futures::{Sink, Stream, ready, stream::FuturesUnordered};
 use quincy_tun::{
-    AsyncDevice, GROTable, GsoReadContinuation, RecvMultipleResult, VIRTIO_NET_HDR_LEN,
+    AsyncDevice, GROTable, GsoReadContinuation, RecvMultipleResult, TrySendMultiple,
+    VIRTIO_NET_HDR_LEN,
 };
 use smallvec::SmallVec;
 
@@ -93,9 +94,14 @@ impl ReadState {
         reusable_pool: ReusableBufferPool,
         telemetry: Arc<DataplaneTelemetry>,
     ) -> Self {
+        let original = if device.tcp_gso() {
+            vec![0; VIRTIO_NET_HDR_LEN + MAX_TUN_PACKET_SIZE]
+        } else {
+            Vec::new()
+        };
         Self {
             device,
-            original: vec![0; VIRTIO_NET_HDR_LEN + MAX_TUN_PACKET_SIZE],
+            original,
             segments: (0..MAX_PACKET_BATCH_SIZE)
                 .map(|_| reusable_pool.take_or_allocate())
                 .collect(),
@@ -108,6 +114,26 @@ impl ReadState {
             pending_gso: None,
             pending_error: None,
             failed: false,
+        }
+    }
+
+    fn push_received_range(
+        &mut self,
+        range: std::ops::Range<usize>,
+        target: &mut PacketBatch,
+    ) {
+        for index in range {
+            let packet_len = self.payload_offset + self.sizes[index];
+            let replacement = self.reusable_pool.take_or_allocate();
+            let mut segment = std::mem::replace(&mut self.segments[index], replacement);
+            segment.truncate(packet_len);
+            target
+                .try_push(ZCPacket::new_from_reusable_buf(
+                    segment,
+                    ZCPacketType::NIC,
+                    self.reusable_pool.clone(),
+                ))
+                .expect("the TUN output batch checks its fixed bound");
         }
     }
 
@@ -128,35 +154,11 @@ impl ReadState {
             }
         }
 
-        for index in 0..appended {
-            let packet_len = self.payload_offset + self.sizes[index];
-            let replacement = self.reusable_pool.take_or_allocate();
-            let mut segment = std::mem::replace(&mut self.segments[index], replacement);
-            segment.truncate(packet_len);
-            batch
-                .try_push(ZCPacket::new_from_reusable_buf(
-                    segment,
-                    ZCPacketType::NIC,
-                    self.reusable_pool.clone(),
-                ))
-                .expect("the TUN output batch checks its fixed bound");
-        }
+        self.push_received_range(0..appended, batch);
 
         if overflow_count != 0 {
             let mut overflow = PacketBatch::with_capacity(overflow_count);
-            for index in appended..count {
-                let packet_len = self.payload_offset + self.sizes[index];
-                let replacement = self.reusable_pool.take_or_allocate();
-                let mut segment = std::mem::replace(&mut self.segments[index], replacement);
-                segment.truncate(packet_len);
-                overflow
-                    .try_push(ZCPacket::new_from_reusable_buf(
-                        segment,
-                        ZCPacketType::NIC,
-                        self.reusable_pool.clone(),
-                    ))
-                    .expect("one TUN GSO packet cannot exceed one fixed batch");
-            }
+            self.push_received_range(appended..count, &mut overflow);
             debug_assert!(self.pending_batch.is_none());
             self.pending_batch = Some(overflow);
         }
@@ -337,7 +339,10 @@ impl Stream for LinuxTunStream {
     }
 }
 
-fn packet_into_tun_buffer(packet: ZCPacket) -> Result<BytesMut, TunnelError> {
+fn packet_into_tun_buffer(mut packet: ZCPacket) -> Result<BytesMut, TunnelError> {
+    if let Some(feedback) = packet.queue_feedback.take() {
+        feedback.clear();
+    }
     let payload_offset = packet.payload_offset();
     let mut inner = packet.inner();
     let packet_start = payload_offset;
@@ -523,53 +528,6 @@ impl QueueSink {
     }
 }
 
-async fn send_batch_async(
-    device: &AsyncDevice,
-    gro_table: &mut GROTable,
-    buffers: &mut [BytesMut],
-) -> io::Result<(usize, usize)> {
-    if buffers.is_empty() {
-        return Ok((0, 0));
-    }
-    let write_offset = device.coalesce_gro_batch(gro_table, buffers, VIRTIO_NET_HDR_LEN)?;
-    let indices = gro_table.write_indices();
-    let mut total = 0;
-    let mut writes = 0;
-    let mut error = None;
-    let mut next = 0;
-    while next < indices.len() {
-        device.writable().await?;
-        while next < indices.len() {
-            let buf_idx = indices[next];
-            let Some(buf) = buffers[buf_idx].get(write_offset..) else {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "invalid offset",
-                ));
-            };
-            writes += 1;
-            match device.try_send(buf) {
-                Ok(n) => {
-                    total += n;
-                    next += 1;
-                }
-                Err(current) if current.kind() == io::ErrorKind::WouldBlock => break,
-                Err(current) => {
-                    if current.raw_os_error() == Some(nix::libc::EBADFD) {
-                        return Err(current);
-                    }
-                    error = Some(current);
-                    next += 1;
-                }
-            }
-        }
-    }
-    if let Some(error) = error {
-        return Err(error);
-    }
-    Ok((total, writes))
-}
-
 struct LinuxTunSink {
     devices: Vec<Arc<AsyncDevice>>,
     queues: Vec<QueueSink>,
@@ -651,92 +609,175 @@ impl LinuxTunSink {
         ready
     }
 
-    fn begin_flush(&mut self) {
+    #[allow(clippy::too_many_arguments)]
+    fn complete_write(
+        &mut self,
+        index: usize,
+        result: io::Result<(usize, usize)>,
+        buffers: Vec<BytesMut>,
+        gro_table: GROTable,
+        selected_indices: Vec<usize>,
+        packets: usize,
+        started: Option<std::time::Instant>,
+        used_io_uring: bool,
+    ) -> Result<(), TunnelError> {
+        // Restore queue buffers before surfacing errors so QueueSink invariants hold.
+        self.queues[index].restore_flush_resources(buffers, gro_table, selected_indices);
+        self.record_queue_occupancy(index);
+        let (bytes, writes) = result.map_err(TunnelError::IOError)?;
+        if used_io_uring {
+            self.telemetry
+                .record_io(DataplaneIo::IoUringSubmit, 1, packets, bytes);
+        }
+        self.telemetry
+            .record_io(DataplaneIo::TunWrite, writes, packets, bytes);
+        self.telemetry
+            .record_stage_sample(DataplaneStage::TunWrite, started, packets, bytes);
+        Ok(())
+    }
+
+    fn begin_flush(&mut self) -> Result<(), TunnelError> {
         for index in 0..self.queues.len() {
-            let queue = &mut self.queues[index];
-            if queue.write_active || queue.pending.is_empty() {
-                continue;
-            }
-            let schedule_started = DataplaneTelemetry::sample_start();
-            let (mut buffers, mut gro_table, mut selected_indices, stats) =
-                queue.take_flush_resources();
-            self.telemetry.record_stage_sample(
-                DataplaneStage::TunSchedule,
-                schedule_started,
-                stats.packets,
-                stats.bytes,
-            );
-            self.record_queue_occupancy(index);
-            let write_started = DataplaneTelemetry::sample_start();
-            if let Some(writer) = self.io_uring_writers[index].clone() {
-                let device = self.devices[index].clone();
-                self.in_flight.push(Box::pin(async move {
-                    if device.tcp_gso() {
-                        let write_offset = match device.coalesce_gro_batch(
-                            &mut gro_table,
-                            &mut buffers,
-                            VIRTIO_NET_HDR_LEN,
-                        ) {
-                            Ok(offset) => offset,
-                            Err(error) => {
-                                return (
-                                    index,
-                                    Err(error),
-                                    buffers,
-                                    gro_table,
-                                    selected_indices,
-                                    stats.packets,
-                                    write_started,
-                                    true,
-                                );
-                            }
-                        };
-                        selected_indices.clear();
-                        selected_indices.extend_from_slice(gro_table.write_indices());
-                        let (result, buffers, selected_indices) = writer
-                            .submit_selected(buffers, selected_indices, write_offset)
-                            .await;
-                        (
+            loop {
+                let queue = &mut self.queues[index];
+                if queue.write_active || queue.pending.is_empty() {
+                    break;
+                }
+                let schedule_started = DataplaneTelemetry::sample_start();
+                let (mut buffers, mut gro_table, mut selected_indices, stats) =
+                    queue.take_flush_resources();
+                self.telemetry.record_stage_sample(
+                    DataplaneStage::TunSchedule,
+                    schedule_started,
+                    stats.packets,
+                    stats.bytes,
+                );
+                self.record_queue_occupancy(index);
+                let write_started = DataplaneTelemetry::sample_start();
+                if let Some(writer) = self.io_uring_writers[index].clone() {
+                    let device = self.devices[index].clone();
+                    self.in_flight.push(Box::pin(async move {
+                        if device.tcp_gso() {
+                            let write_offset = match device.coalesce_gro_batch(
+                                &mut gro_table,
+                                &mut buffers,
+                                VIRTIO_NET_HDR_LEN,
+                            ) {
+                                Ok(offset) => offset,
+                                Err(error) => {
+                                    return (
+                                        index,
+                                        Err(error),
+                                        buffers,
+                                        gro_table,
+                                        selected_indices,
+                                        stats.packets,
+                                        write_started,
+                                        true,
+                                    );
+                                }
+                            };
+                            selected_indices.clear();
+                            selected_indices.extend_from_slice(gro_table.write_indices());
+                            let (result, buffers, selected_indices) = writer
+                                .submit_selected(buffers, selected_indices, write_offset)
+                                .await;
+                            (
+                                index,
+                                result,
+                                buffers,
+                                gro_table,
+                                selected_indices,
+                                stats.packets,
+                                write_started,
+                                true,
+                            )
+                        } else {
+                            let (result, buffers) = writer.submit(buffers).await;
+                            (
+                                index,
+                                result,
+                                buffers,
+                                gro_table,
+                                selected_indices,
+                                stats.packets,
+                                write_started,
+                                true,
+                            )
+                        }
+                    }));
+                    break;
+                }
+
+                // Fast path: coalesce and write synchronously without boxing a future
+                // or touching FuturesUnordered unless the kernel TUN queue fills up.
+                match self.devices[index].try_send_multiple_with_stats(
+                    &mut gro_table,
+                    &mut buffers,
+                    VIRTIO_NET_HDR_LEN,
+                ) {
+                    Ok(TrySendMultiple::Complete { bytes, writes }) => {
+                        self.complete_write(
                             index,
-                            result,
+                            Ok((bytes, writes)),
                             buffers,
                             gro_table,
                             selected_indices,
                             stats.packets,
                             write_started,
-                            true,
-                        )
-                    } else {
-                        let (result, buffers) = writer.submit(buffers).await;
-                        (
-                            index,
-                            result,
-                            buffers,
-                            gro_table,
-                            selected_indices,
-                            stats.packets,
-                            write_started,
-                            true,
-                        )
+                            false,
+                        )?;
                     }
-                }));
-            } else {
-                let device = self.devices[index].clone();
-                self.in_flight.push(Box::pin(async move {
-                    let result = send_batch_async(&device, &mut gro_table, &mut buffers).await;
-                    (
-                        index,
-                        result,
-                        buffers,
-                        gro_table,
-                        selected_indices,
-                        stats.packets,
-                        write_started,
-                        false,
-                    )
-                }));
+                    Ok(TrySendMultiple::WouldBlock {
+                        write_offset,
+                        next_index,
+                        bytes,
+                        writes,
+                        error,
+                    }) => {
+                        let device = self.devices[index].clone();
+                        self.in_flight.push(Box::pin(async move {
+                            let result = device
+                                .finish_send_multiple_with_stats(
+                                    &gro_table,
+                                    &buffers,
+                                    write_offset,
+                                    next_index,
+                                    bytes,
+                                    writes,
+                                    error,
+                                )
+                                .await;
+                            (
+                                index,
+                                result,
+                                buffers,
+                                gro_table,
+                                selected_indices,
+                                stats.packets,
+                                write_started,
+                                false,
+                            )
+                        }));
+                        break;
+                    }
+                    Err(error) => {
+                        self.complete_write(
+                            index,
+                            Err(error),
+                            buffers,
+                            gro_table,
+                            selected_indices,
+                            stats.packets,
+                            write_started,
+                            false,
+                        )?;
+                        break;
+                    }
+                }
             }
         }
+        Ok(())
     }
 
     fn poll_complete_in_flight(&mut self, cx: &mut Context<'_>) -> Poll<Result<(), TunnelError>> {
@@ -753,25 +794,16 @@ impl LinuxTunSink {
                     started,
                     used_io_uring,
                 ))) => {
-                    let (bytes, writes) = result.map_err(TunnelError::IOError)?;
-                    if used_io_uring {
-                        self.telemetry
-                            .record_io(DataplaneIo::IoUringSubmit, 1, packets, bytes);
-                    }
-                    self.telemetry
-                        .record_io(DataplaneIo::TunWrite, writes, packets, bytes);
-                    self.telemetry.record_stage_sample(
-                        DataplaneStage::TunWrite,
-                        started,
-                        packets,
-                        bytes,
-                    );
-                    self.queues[index].restore_flush_resources(
+                    self.complete_write(
+                        index,
+                        result,
                         buffers,
                         gro_table,
                         selected_indices,
-                    );
-                    self.record_queue_occupancy(index);
+                        packets,
+                        started,
+                        used_io_uring,
+                    )?;
                     completed = true;
                 }
                 Poll::Ready(None) => break,
@@ -836,7 +868,7 @@ impl Sink<PacketBatch> for LinuxTunSink {
 
     fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         let this = self.as_mut().get_mut();
-        this.begin_flush();
+        this.begin_flush()?;
         match this.poll_complete_in_flight(cx) {
             Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
             Poll::Ready(Ok(())) | Poll::Pending => {}
@@ -845,7 +877,7 @@ impl Sink<PacketBatch> for LinuxTunSink {
         // next ready vector before checking admission; otherwise a full
         // queue can return Pending with no in-flight future left to wake this
         // sink.
-        this.begin_flush();
+        this.begin_flush()?;
         match this.poll_newly_started_writes(cx) {
             Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
             Poll::Ready(Ok(())) | Poll::Pending => {}
@@ -886,14 +918,14 @@ impl Sink<PacketBatch> for LinuxTunSink {
                 this.record_queue_occupancy(index);
             }
         }
-        this.begin_flush();
+        this.begin_flush()?;
         Ok(())
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         let this = self.as_mut().get_mut();
         loop {
-            this.begin_flush();
+            this.begin_flush()?;
             let queues_empty = this.queues.iter().all(|queue| queue.pending.is_empty());
             if queues_empty && this.in_flight.is_empty() {
                 return Poll::Ready(Ok(()));

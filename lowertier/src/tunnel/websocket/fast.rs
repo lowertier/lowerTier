@@ -22,8 +22,7 @@ use tokio_util::io::poll_read_buf;
 use crate::{
     proto::common::TunnelInfo,
     tunnel::{
-        BatchStreamItem, ReceiveBackpressure, SplitTunnel, TransportBinding, Tunnel, TunnelError,
-        TunnelPathState,
+        BatchStreamItem, TransportBinding, Tunnel, TunnelError,
         batch::{MAX_PACKET_BATCH_SIZE, PacketBatch},
         common::BatchTunnelWrapper,
         packet_def::{ZCPacket, ZCPacketType},
@@ -967,49 +966,31 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Stream for FastWsRead<S
     }
 }
 
-struct FastWsTunnel<S>
-where
-    S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-{
-    inner: BatchTunnelWrapper<FastWsRead<S>, FastWsWrite<S>>,
+fn wrap_ws_tunnel<S>(
+    io: S,
+    role: WsRole,
+    leftover: BytesMut,
+    info: TunnelInfo,
+    transport_binding: Option<TransportBinding>,
     probe_guard: Option<Arc<crate::tunnel::ProbeGuard>>,
-}
-
-impl<S> Tunnel for FastWsTunnel<S>
+) -> Box<dyn Tunnel>
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    fn split(&self) -> SplitTunnel {
-        self.inner.split()
+    let shared = Shared::new(io);
+    let read = FastWsRead::new(shared.clone(), role, leftover, MAX_WS_MESSAGE_BYTES);
+    let write = FastWsWrite::new(shared, role);
+    let mut tunnel = BatchTunnelWrapper::new_with_transport_authentication_and_binding(
+        read,
+        write,
+        Some(info),
+        false,
+        transport_binding,
+    );
+    if let Some(guard) = probe_guard {
+        tunnel = tunnel.with_probe_guard(guard);
     }
-
-    fn info(&self) -> Option<TunnelInfo> {
-        self.inner.info()
-    }
-
-    fn path_state(&self) -> Option<Arc<TunnelPathState>> {
-        self.inner.path_state()
-    }
-
-    fn transport_binding(&self) -> Option<TransportBinding> {
-        self.inner.transport_binding()
-    }
-
-    fn is_transport_authenticated(&self) -> bool {
-        self.inner.is_transport_authenticated()
-    }
-
-    fn probe_guard(&self) -> Option<Arc<crate::tunnel::ProbeGuard>> {
-        self.probe_guard.clone()
-    }
-
-    fn tcp_proxy(&self) -> Option<Arc<crate::tunnel::stream_proxy::ProxyEndpoint>> {
-        self.inner.tcp_proxy()
-    }
-
-    fn receive_backpressure(&self) -> Option<ReceiveBackpressure> {
-        self.inner.receive_backpressure()
-    }
+    Box::new(tunnel)
 }
 
 pub(super) fn wrap_server<S>(
@@ -1022,24 +1003,14 @@ pub(super) fn wrap_server<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let shared = Shared::new(io);
-    let read = FastWsRead::new(
-        shared.clone(),
+    wrap_ws_tunnel(
+        io,
         WsRole::Server,
         leftover,
-        MAX_WS_MESSAGE_BYTES,
-    );
-    let write = FastWsWrite::new(shared, WsRole::Server);
-    Box::new(FastWsTunnel {
-        inner: BatchTunnelWrapper::new_with_transport_authentication_and_binding(
-            read,
-            write,
-            Some(info),
-            false,
-            transport_binding,
-        ),
-        probe_guard: Some(probe_guard),
-    })
+        info,
+        transport_binding,
+        Some(probe_guard),
+    )
 }
 
 pub(super) fn wrap_client<S>(
@@ -1051,24 +1022,7 @@ pub(super) fn wrap_client<S>(
 where
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
-    let shared = Shared::new(io);
-    let read = FastWsRead::new(
-        shared.clone(),
-        WsRole::Client,
-        leftover,
-        MAX_WS_MESSAGE_BYTES,
-    );
-    let write = FastWsWrite::new(shared, WsRole::Client);
-    Box::new(FastWsTunnel {
-        inner: BatchTunnelWrapper::new_with_transport_authentication_and_binding(
-            read,
-            write,
-            Some(info),
-            false,
-            transport_binding,
-        ),
-        probe_guard: None,
-    })
+    wrap_ws_tunnel(io, WsRole::Client, leftover, info, transport_binding, None)
 }
 
 #[cfg(test)]

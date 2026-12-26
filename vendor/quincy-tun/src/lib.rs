@@ -62,7 +62,7 @@ mod platform;
 
 pub use async_device::AsyncDevice;
 #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
-pub use async_device::{GsoReadContinuation, RecvMultipleResult};
+pub use async_device::{GsoReadContinuation, RecvMultipleResult, TrySendMultiple};
 
 #[cfg(any(
     target_os = "macos",

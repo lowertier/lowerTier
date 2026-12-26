@@ -19,11 +19,8 @@ use crate::tunnel::{
     BatchStreamItem, Tunnel, TunnelError,
     batch::{MAX_PACKET_BATCH_SIZE, PacketBatch},
     common::BatchTunnelWrapper,
-    packet_def::{TAIL_RESERVED_SIZE, ZCPacket, ZCPacketType},
+    packet_def::{ReusableBufferPool, TAIL_RESERVED_SIZE, ZCPacket, ZCPacketType},
 };
-
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios", test))]
-use crate::tunnel::packet_def::ReusableBufferPool;
 
 /// Sliding window granularity for [`RateJuggler`] rate estimation.
 pub(crate) const RATE_MEASUREMENT_GRANULARITY: Duration = Duration::from_secs(1);
@@ -159,7 +156,6 @@ pub(crate) fn zc_packet_from_raw_ip(
 /// [`ReusableBufferPool`] with `ZCPacketType::NIC` headroom.
 ///
 /// Any packets remaining after `MAX_PACKET_BATCH_SIZE` stay unread in `packets` for the next call.
-#[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios", test))]
 #[allow(dead_code)]
 pub(crate) fn batch_drain_into_zc_packets<'a, I>(
     packets: &mut I,
@@ -240,31 +236,39 @@ impl WindowsTunBatchStream {
     {
         let (tx, rx) = mpsc::channel(WINDOWS_RX_CHANNEL_CAPACITY);
         let thread_closed = closed.clone();
-        let read_buf_len = mtu.max(WINDOWS_MAX_IP_PACKET_SIZE);
+        let base_payload_offset = ZCPacketType::NIC.get_packet_offsets().payload_offset;
+        let payload_offset = base_payload_offset + payload_prefix_len;
+        let read_buf_len = mtu.max(1500).min(WINDOWS_MAX_IP_PACKET_SIZE);
+        let pool = ReusableBufferPool::new(
+            payload_offset + read_buf_len + TAIL_RESERVED_SIZE,
+            MAX_PACKET_BATCH_SIZE * 2,
+        );
         std::thread::Builder::new()
             .name("wintun-rx".to_owned())
             .spawn(move || {
-                let mut read_buf = vec![0_u8; read_buf_len];
                 loop {
                     if thread_closed.load(Ordering::Acquire) {
                         break;
                     }
-                    match reader.read(&mut read_buf) {
+                    let mut buf = pool.take_or_allocate();
+                    let required_len = payload_offset + read_buf_len;
+                    if buf.len() < required_len {
+                        buf.resize(required_len, 0);
+                    }
+                    if payload_prefix_len != 0 {
+                        buf[base_payload_offset..payload_offset].fill(0);
+                    }
+                    match reader.read(&mut buf[payload_offset..required_len]) {
                         Ok(0) => break,
                         Ok(n) => {
                             let now = Instant::now();
                             rate.update_at(n as u64, now);
-                            let packet = match zc_packet_from_raw_ip(
-                                &read_buf[..n],
-                                payload_prefix_len,
-                                read_buf_len,
-                            ) {
-                                Ok(packet) => packet,
-                                Err(error) => {
-                                    let _ = tx.blocking_send(Err(error));
-                                    break;
-                                }
-                            };
+                            buf.truncate(payload_offset + n);
+                            let packet = ZCPacket::new_from_reusable_buf(
+                                buf,
+                                ZCPacketType::NIC,
+                                pool.clone(),
+                            );
                             match tx.try_send(Ok(packet)) {
                                 Ok(()) => {}
                                 Err(mpsc::error::TrySendError::Closed(_)) => break,

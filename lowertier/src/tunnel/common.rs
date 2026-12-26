@@ -111,6 +111,11 @@ pub fn eligible_bind_addrs(
     bind_addrs: &[SocketAddr],
     remote: SocketAddr,
 ) -> Result<Vec<SocketAddr>, TunnelError> {
+    // Snapshot OS interfaces once per call instead of dumping netlink/getifaddrs per bind addr.
+    let interface_snapshot = policy
+        .has_interface_rules()
+        .then(|| network_interface::NetworkInterface::show().ok())
+        .flatten();
     let mut eligible = bind_addrs
         .iter()
         .copied()
@@ -127,12 +132,10 @@ pub fn eligible_bind_addrs(
             {
                 return false;
             }
-            let interface = if policy.has_interface_rules() {
-                get_interface_name_by_ip(&addr.ip())
-            } else {
-                None
-            };
-            policy.allows_local_endpoint(interface.as_deref(), addr.ip())
+            let interface = interface_snapshot
+                .as_deref()
+                .and_then(|ifaces| interface_name_in_snapshot(ifaces, &addr.ip()));
+            policy.allows_local_endpoint(interface, addr.ip())
         })
         .collect::<Vec<_>>();
     let min_prefix = if remote.is_ipv4() { 16 } else { 32 };
@@ -174,7 +177,6 @@ pub struct TunnelWrapper<R, W> {
     transport_binding: Option<TransportBinding>,
     transport_authenticated: bool,
     probe_guard: Option<Arc<super::ProbeGuard>>,
-    tcp_proxy: Option<Arc<super::stream_proxy::ProxyEndpoint>>,
 }
 
 impl<R, W> TunnelWrapper<R, W> {
@@ -196,7 +198,6 @@ impl<R, W> TunnelWrapper<R, W> {
             transport_binding: None,
             transport_authenticated: false,
             probe_guard: None,
-            tcp_proxy: None,
         }
     }
 
@@ -214,7 +215,6 @@ impl<R, W> TunnelWrapper<R, W> {
             transport_binding: None,
             transport_authenticated,
             probe_guard: None,
-            tcp_proxy: None,
         }
     }
 
@@ -248,7 +248,6 @@ impl<R, W> TunnelWrapper<R, W> {
             transport_binding,
             transport_authenticated,
             probe_guard: None,
-            tcp_proxy: None,
         }
     }
 
@@ -258,11 +257,6 @@ impl<R, W> TunnelWrapper<R, W> {
 
     pub(crate) fn with_probe_guard(mut self, guard: Arc<super::ProbeGuard>) -> Self {
         self.probe_guard = Some(guard);
-        self
-    }
-
-    pub(crate) fn with_tcp_proxy(mut self, proxy: Arc<super::stream_proxy::ProxyEndpoint>) -> Self {
-        self.tcp_proxy = Some(proxy);
         self
     }
 }
@@ -296,10 +290,6 @@ where
     fn probe_guard(&self) -> Option<Arc<super::ProbeGuard>> {
         self.probe_guard.clone()
     }
-
-    fn tcp_proxy(&self) -> Option<Arc<super::stream_proxy::ProxyEndpoint>> {
-        self.tcp_proxy.clone()
-    }
 }
 
 /// Holds a transport that already reads and writes owned packet batches.
@@ -312,22 +302,13 @@ pub struct BatchTunnelWrapper<R, W> {
     transport_authenticated: bool,
     receive_backpressure: Option<ReceiveBackpressure>,
     path_state: Option<Arc<super::TunnelPathState>>,
+    probe_guard: Option<Arc<super::ProbeGuard>>,
     tcp_proxy: Option<Arc<super::stream_proxy::ProxyEndpoint>>,
 }
 
 impl<R, W> BatchTunnelWrapper<R, W> {
     pub fn new(reader: R, writer: W, info: Option<TunnelInfo>) -> Self {
-        Self {
-            reader: Arc::new(Mutex::new(Some(reader))),
-            writer: Arc::new(Mutex::new(Some(writer))),
-            info,
-            _associate_data: None,
-            transport_binding: None,
-            transport_authenticated: false,
-            receive_backpressure: None,
-            path_state: None,
-            tcp_proxy: None,
-        }
+        Self::new_with_transport_authentication_and_binding(reader, writer, info, false, None)
     }
 
     pub fn new_with_transport_authentication(
@@ -336,17 +317,13 @@ impl<R, W> BatchTunnelWrapper<R, W> {
         info: Option<TunnelInfo>,
         transport_authenticated: bool,
     ) -> Self {
-        Self {
-            reader: Arc::new(Mutex::new(Some(reader))),
-            writer: Arc::new(Mutex::new(Some(writer))),
+        Self::new_with_transport_authentication_and_binding(
+            reader,
+            writer,
             info,
-            _associate_data: None,
-            transport_binding: None,
             transport_authenticated,
-            receive_backpressure: None,
-            path_state: None,
-            tcp_proxy: None,
-        }
+            None,
+        )
     }
 
     pub fn new_with_transport_authentication_and_binding(
@@ -365,12 +342,22 @@ impl<R, W> BatchTunnelWrapper<R, W> {
             transport_authenticated,
             receive_backpressure: None,
             path_state: None,
+            probe_guard: None,
             tcp_proxy: None,
         }
     }
 
+    pub fn set_associate_data(&mut self, associate_data: Box<dyn Any + Send + 'static>) {
+        self._associate_data = Some(associate_data);
+    }
+
     pub fn with_receive_backpressure(mut self, signal: ReceiveBackpressure) -> Self {
         self.receive_backpressure = Some(signal);
+        self
+    }
+
+    pub(crate) fn with_probe_guard(mut self, guard: Arc<super::ProbeGuard>) -> Self {
+        self.probe_guard = Some(guard);
         self
     }
 
@@ -420,6 +407,10 @@ where
 
     fn receive_backpressure(&self) -> Option<ReceiveBackpressure> {
         self.receive_backpressure.clone()
+    }
+
+    fn probe_guard(&self) -> Option<Arc<super::ProbeGuard>> {
+        self.probe_guard.clone()
     }
 
     fn tcp_proxy(&self) -> Option<Arc<super::stream_proxy::ProxyEndpoint>> {
@@ -773,17 +764,30 @@ where
     }
 }
 
+pub(crate) fn interface_name_in_snapshot<'a>(
+    ifaces: &'a [network_interface::NetworkInterface],
+    local_ip: &IpAddr,
+) -> Option<&'a str> {
+    if local_ip.is_unspecified() || local_ip.is_multicast() {
+        return None;
+    }
+    for iface in ifaces {
+        for addr in &iface.addr {
+            if addr.ip() == *local_ip {
+                return Some(iface.name.as_str());
+            }
+        }
+    }
+    None
+}
+
 pub(crate) fn get_interface_name_by_ip(local_ip: &IpAddr) -> Option<String> {
     if local_ip.is_unspecified() || local_ip.is_multicast() {
         return None;
     }
     let ifaces = network_interface::NetworkInterface::show().ok()?;
-    for iface in ifaces {
-        for addr in iface.addr {
-            if addr.ip() == *local_ip {
-                return Some(iface.name);
-            }
-        }
+    if let Some(name) = interface_name_in_snapshot(&ifaces, local_ip) {
+        return Some(name.to_owned());
     }
 
     tracing::error!(?local_ip, "can not find interface name by ip");

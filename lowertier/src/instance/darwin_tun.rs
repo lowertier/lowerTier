@@ -250,6 +250,7 @@ struct DarwinReceiveState {
     slots: Vec<ReceiveSlot>,
     iovecs: Vec<[libc::iovec; 2]>,
     messages: Vec<MsgHdrX>,
+    dirty_slots: usize,
     payload_prefix_len: usize,
     mtu: usize,
     pool: ReusableBufferPool,
@@ -288,6 +289,7 @@ impl DarwinReceiveState {
             slots,
             iovecs,
             messages,
+            dirty_slots: MAX_TUN_BATCH,
             payload_prefix_len,
             mtu,
             pool,
@@ -298,11 +300,11 @@ impl DarwinReceiveState {
     where
         F: FnMut(&mut [MsgHdrX]) -> io::Result<usize>,
     {
-        for ((slot, iovec), message) in self
-            .slots
+        let refresh = self.dirty_slots.min(self.slots.len());
+        for ((slot, iovec), message) in self.slots[..refresh]
             .iter_mut()
-            .zip(&mut self.iovecs)
-            .zip(&mut self.messages)
+            .zip(&mut self.iovecs[..refresh])
+            .zip(&mut self.messages[..refresh])
         {
             *iovec = [
                 libc::iovec {
@@ -321,12 +323,14 @@ impl DarwinReceiveState {
                 ..MsgHdrX::default()
             };
         }
+        self.dirty_slots = 0;
 
         let received = receive(&mut self.messages)?;
         let received = validate_batch_completion(self.messages.len(), received, true, "recvmsg_x")?;
         if received == 0 {
             return Ok(None);
         }
+        self.dirty_slots = received;
 
         let mut batch = PacketBatch::with_capacity(received);
         for (slot, message) in self.slots[..received]
@@ -385,7 +389,7 @@ impl Stream for DarwinTunBatchStream {
 
 struct DarwinSendQueue {
     has_packet_info: bool,
-    pending: VecDeque<ZCPacket>,
+    pending: VecDeque<(ZCPacket, Option<&'static [u8; UTUN_HEADER_LEN]>)>,
     iovecs: Box<[[libc::iovec; 2]; MAX_TUN_BATCH]>,
     messages: Box<[MsgHdrX; MAX_TUN_BATCH]>,
 }
@@ -421,27 +425,26 @@ impl DarwinSendQueue {
         if self.pending.len().saturating_add(batch.len()) > MAX_PENDING_WRITE_PACKETS {
             return Err(TunnelError::BufferFull);
         }
+        let mut headers = [None; MAX_PACKET_BATCH_SIZE];
         if self.has_packet_info {
-            for packet in &batch {
-                utun_header_for_payload(packet.payload())?;
+            for (slot, packet) in headers.iter_mut().zip(batch.iter()) {
+                *slot = Some(utun_header_for_payload(packet.payload())?);
             }
         }
-        for mut packet in batch {
+        for (mut packet, header) in batch.into_iter().zip(headers) {
             if let Some(feedback) = packet.queue_feedback.take() {
                 feedback.clear();
             }
-            self.pending.push_back(packet);
+            self.pending.push_back((packet, header));
         }
         Ok(())
     }
 
     fn prepare_messages(&mut self) -> io::Result<usize> {
         let count = self.pending.len().min(MAX_TUN_BATCH);
-        for (index, packet) in self.pending.iter().take(count).enumerate() {
+        for (index, (packet, cached_header)) in self.pending.iter().take(count).enumerate() {
             let payload = packet.payload();
-            let (iov_len, msg_datalen) = if self.has_packet_info {
-                let header = utun_header_for_payload(payload)
-                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+            let (iov_len, msg_datalen) = if let Some(header) = cached_header {
                 self.iovecs[index] = [
                     libc::iovec {
                         iov_base: header.as_ptr().cast_mut().cast(),

@@ -157,6 +157,16 @@ impl quinn::PathPolicy for QuicMigrationPolicy {
     }
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn snapshot_interfaces(net_ns: crate::common::netns::NetNS) -> Vec<NetworkInterface> {
+    tokio::task::spawn_blocking(move || {
+        let _namespace = net_ns.guard();
+        NetworkInterface::show().unwrap_or_default()
+    })
+    .await
+    .unwrap_or_default()
+}
+
 fn source_interface(address: IpAddr) -> Option<u32> {
     if address.is_unspecified() {
         return None;
@@ -309,8 +319,7 @@ pub(super) async fn migrate_client_paths(
         }
         let need_interfaces = policy.has_interface_rules() || !previous_local.ip().is_unspecified();
         if need_interfaces && interface_snapshot.is_none() {
-            let _namespace = ctx.net_ns.guard();
-            interface_snapshot = Some(NetworkInterface::show().unwrap_or_default());
+            interface_snapshot = Some(snapshot_interfaces(ctx.net_ns.clone()).await);
         }
         let interfaces = if need_interfaces {
             interface_snapshot.as_deref().unwrap_or(&[])
@@ -434,8 +443,7 @@ pub(super) async fn migrate_client_paths(
         if (policy.has_interface_rules() || !bind_addr.ip().is_unspecified())
             && interface_snapshot.is_none()
         {
-            let _namespace = ctx.net_ns.guard();
-            interface_snapshot = Some(NetworkInterface::show().unwrap_or_default());
+            interface_snapshot = Some(snapshot_interfaces(ctx.net_ns.clone()).await);
         }
         let rebind_interfaces = interface_snapshot.as_deref().unwrap_or(&[]);
         let result = (|| -> Result<(), TunnelError> {

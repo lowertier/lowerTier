@@ -130,6 +130,19 @@ fn interface_mac(ifname: &str) -> Result<[u8; 6], Error> {
         .ok_or_else(|| anyhow::anyhow!("cannot find the MAC address for {ifname}").into())
 }
 
+async fn interface_mac_async(
+    ifname: String,
+    net_ns: crate::common::netns::NetNS,
+) -> Result<[u8; 6], Error> {
+    tokio::task::spawn_blocking(move || {
+        let _guard = net_ns.guard();
+        interface_mac(&ifname)
+    })
+    .await
+    .map_err(|error| anyhow::anyhow!("MAC lookup task failed: {error}").into())
+    .and_then(|res| res)
+}
+
 fn restore_compact_ip_for_tap(
     packet: &mut ZCPacket,
     local_mac: [u8; 6],
@@ -148,10 +161,8 @@ fn restore_compact_ip_for_tap(
     };
     let destination_mac = crate::instance::l2_tun::ip_destination_mac(packet.payload(), local_mac)
         .ok_or("compact packet has an invalid IP destination")?;
-    let mut ethernet_header = [0_u8; crate::instance::l2_tun::ETHERNET_HEADER_LEN];
-    ethernet_header[..6].copy_from_slice(&destination_mac);
-    ethernet_header[6..12].copy_from_slice(&source_mac);
-    ethernet_header[12..14].copy_from_slice(&ether_type.to_be_bytes());
+    let ethernet_header =
+        crate::instance::l2_tun::encode_ethernet_header(destination_mac, source_mac, ether_type);
     packet.prepend_payload_preserving_flow_hash(&ethernet_header)
 }
 
@@ -1654,87 +1665,24 @@ impl NicCtx {
         }
     }
 
-    async fn apply_route_changes(
-        ifcfg: &impl IfConfiguerTrait,
-        ifname: &str,
-        net_ns: &crate::common::netns::NetNS,
-        cur_proxy_cidrs: &mut BTreeSet<cidr::IpCidr>,
-        added: Vec<cidr::IpCidr>,
-        removed: Vec<cidr::IpCidr>,
-    ) {
-        tracing::debug!(?added, ?removed, "applying proxy_cidrs route changes");
-
-        for cidr in removed {
-            if !cur_proxy_cidrs.contains(&cidr) {
-                continue;
-            }
-            let _g = net_ns.guard();
-            let ret = match cidr {
-                cidr::IpCidr::V4(v4) => {
-                    ifcfg
-                        .remove_ipv4_route(ifname, v4.first_address(), v4.network_length())
-                        .await
-                }
-                cidr::IpCidr::V6(v6) => {
-                    ifcfg
-                        .remove_ipv6_route(ifname, v6.first_address(), v6.network_length())
-                        .await
-                }
-            };
-
-            if ret.is_err() {
-                tracing::trace!(
-                    cidr = ?cidr,
-                    err = ?ret,
-                    "remove route failed.",
-                );
-            }
-            cur_proxy_cidrs.remove(&cidr);
-        }
-
-        for cidr in added {
-            if cur_proxy_cidrs.contains(&cidr) {
-                continue;
-            }
-            let _g = net_ns.guard();
-            let ret = match cidr {
-                cidr::IpCidr::V4(v4) => {
-                    ifcfg
-                        .add_ipv4_route(ifname, v4.first_address(), v4.network_length(), None)
-                        .await
-                }
-                cidr::IpCidr::V6(v6) => {
-                    ifcfg
-                        .add_ipv6_route(ifname, v6.first_address(), v6.network_length(), None)
-                        .await
-                }
-            };
-
-            if ret.is_err() {
-                tracing::trace!(
-                    cidr = ?cidr,
-                    err = ?ret,
-                    "add route failed.",
-                );
-            }
-            cur_proxy_cidrs.insert(cidr);
-        }
-    }
-
-    async fn apply_delegated_route_changes(
+    async fn apply_cidr_route_changes(
         ifcfg: &impl IfConfiguerTrait,
         ifname: &str,
         net_ns: &crate::common::netns::NetNS,
         cur_routes: &mut BTreeSet<cidr::IpCidr>,
         added: Vec<cidr::IpCidr>,
         removed: Vec<cidr::IpCidr>,
+        kind: &'static str,
+        insert_on_error: bool,
     ) {
-        for route in removed {
-            if !cur_routes.contains(&route) {
+        tracing::debug!(kind, ?added, ?removed, "applying CIDR route changes");
+
+        for cidr in removed {
+            if !cur_routes.contains(&cidr) {
                 continue;
             }
             let _g = net_ns.guard();
-            let ret = match route {
+            let ret = match cidr {
                 cidr::IpCidr::V4(v4) => {
                     ifcfg
                         .remove_ipv4_route(ifname, v4.first_address(), v4.network_length())
@@ -1747,17 +1695,17 @@ impl NicCtx {
                 }
             };
             if ret.is_err() {
-                tracing::trace!(route = ?route, err = ?ret, "remove delegated route failed");
+                tracing::trace!(kind, ?cidr, err = ?ret, "remove route failed");
             }
-            cur_routes.remove(&route);
+            cur_routes.remove(&cidr);
         }
 
-        for route in added {
-            if cur_routes.contains(&route) {
+        for cidr in added {
+            if cur_routes.contains(&cidr) {
                 continue;
             }
             let _g = net_ns.guard();
-            let ret = match route {
+            let ret = match cidr {
                 cidr::IpCidr::V4(v4) => {
                     ifcfg
                         .add_ipv4_route(ifname, v4.first_address(), v4.network_length(), None)
@@ -1770,9 +1718,12 @@ impl NicCtx {
                 }
             };
             if ret.is_err() {
-                tracing::trace!(route = ?route, err = ?ret, "add delegated route failed");
+                tracing::trace!(kind, ?cidr, err = ?ret, "add route failed");
+                if insert_on_error {
+                    cur_routes.insert(cidr);
+                }
             } else {
-                cur_routes.insert(route);
+                cur_routes.insert(cidr);
             }
         }
     }
@@ -1798,13 +1749,15 @@ impl NicCtx {
                 &cur_proxy_cidrs,
             )
             .await;
-            Self::apply_route_changes(
+            Self::apply_cidr_route_changes(
                 &ifcfg,
                 &ifname,
                 &net_ns,
                 &mut cur_proxy_cidrs,
                 added,
                 removed,
+                "proxy_cidrs",
+                true,
             )
             .await;
 
@@ -1835,13 +1788,15 @@ impl NicCtx {
                     _ => continue,
                 };
 
-                Self::apply_route_changes(
+                Self::apply_cidr_route_changes(
                     &ifcfg,
                     &ifname,
                     &net_ns,
                     &mut cur_proxy_cidrs,
                     added,
                     removed,
+                    "proxy_cidrs",
+                    true,
                 )
                 .await;
             }
@@ -1865,13 +1820,15 @@ impl NicCtx {
             let mut cur_routes = BTreeSet::<cidr::IpCidr>::new();
             let initial_routes = peer_mgr.list_delegated_routes().await;
             let initial_added = initial_routes.iter().copied().collect::<Vec<_>>();
-            Self::apply_delegated_route_changes(
+            Self::apply_cidr_route_changes(
                 &ifcfg,
                 &ifname,
                 &net_ns,
                 &mut cur_routes,
                 initial_added,
                 Vec::new(),
+                "delegated",
+                false,
             )
             .await;
 
@@ -1893,13 +1850,15 @@ impl NicCtx {
                     _ => continue,
                 };
 
-                Self::apply_delegated_route_changes(
+                Self::apply_cidr_route_changes(
                     &ifcfg,
                     &ifname,
                     &net_ns,
                     &mut cur_routes,
                     added,
                     removed,
+                    "delegated",
+                    false,
                 )
                 .await;
             }
@@ -2070,11 +2029,15 @@ impl NicCtx {
                 .ifname()
                 .await
                 .ok_or_else(|| anyhow::anyhow!("virtual NIC has no interface name"))?;
-            let _guard = self.global_ctx.net_ns.guard();
             // Subscribe before the snapshot. Systemd can change the MAC after TAP creation.
             #[cfg(target_os = "linux")]
-            let monitor = super::tap_mac::linux::LinkMonitor::new(&ifname)?;
-            let local_mac = Arc::new(TapMac::new(interface_mac(&ifname)?));
+            let monitor = {
+                let _guard = self.global_ctx.net_ns.guard();
+                super::tap_mac::linux::LinkMonitor::new(&ifname)?
+            };
+            let local_mac = Arc::new(TapMac::new(
+                interface_mac_async(ifname.clone(), self.global_ctx.net_ns.clone()).await?,
+            ));
             #[cfg(target_os = "linux")]
             {
                 let local_mac = local_mac.clone();
@@ -2102,10 +2065,9 @@ impl NicCtx {
                             }
                         }
                         loop {
-                            let current_mac = {
-                                let _guard = global_ctx.net_ns.guard();
-                                interface_mac(&ifname)
-                            };
+                            let current_mac =
+                                interface_mac_async(ifname.clone(), global_ctx.net_ns.clone())
+                                    .await;
                             match current_mac {
                                 Ok(mac) => {
                                     local_mac.store(mac);

@@ -16,8 +16,10 @@
 //! does not splice TCP in that mode.
 
 use super::{
-    TransportBinding, TransportBindingKind, Tunnel, TunnelError, TunnelInfo,
-    common::{FramedWriter, TunnelWrapper},
+    BatchStreamItem, TransportBinding, TransportBindingKind, Tunnel, TunnelError, TunnelInfo,
+    batch::{MAX_PACKET_BATCH_SIZE, PacketBatch},
+    buf::BufList,
+    common::{BatchTunnelWrapper, TcpZCPacketToBytes, ZCPacketToBytes},
     packet_def::{
         PEER_MANAGER_HEADER_SIZE, TCP_TUNNEL_HEADER_SIZE, ZCPacket, ZCPacketType,
         bounded_owned_buffer,
@@ -33,7 +35,7 @@ use crate::common::{
     global_ctx::{ProcessMemoryGovernor, ProcessMemoryPermit},
 };
 use bytes::{Buf, Bytes, BytesMut};
-use futures::Stream;
+use futures::{Sink, Stream};
 use h2::{RecvStream, SendStream};
 use http::{Method, Request, Response, StatusCode};
 use std::{
@@ -47,7 +49,7 @@ use std::{
 };
 #[cfg(test)]
 use tokio::io::{AsyncRead, ReadBuf};
-use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsAcceptor;
 use tokio_util::task::AbortOnDropHandle;
@@ -365,12 +367,13 @@ impl H2FrameDecoder {
     }
 }
 
-struct H2PacketReader {
+struct H2BatchReader {
     recv: RecvStream,
     decoder: H2FrameDecoder,
     // Return consumed credit at DATA boundaries, avoiding one flow-control
     // lock/wakeup operation for every small inner packet in a coalesced slab.
     pending_release: usize,
+    pending_error: Option<TunnelError>,
     ended: bool,
 }
 
@@ -395,63 +398,116 @@ fn is_h2_peer_close(error: &h2::Error) -> bool {
     false
 }
 
-impl H2PacketReader {
+impl H2BatchReader {
     fn new(recv: RecvStream) -> Self {
         Self {
             recv,
             decoder: H2FrameDecoder::default(),
             pending_release: 0,
+            pending_error: None,
             ended: false,
+        }
+    }
+
+    fn yield_or_err(
+        &mut self,
+        batch: PacketBatch,
+        error: TunnelError,
+    ) -> Poll<Option<BatchStreamItem>> {
+        self.ended = true;
+        if !batch.is_empty() {
+            self.pending_error = Some(error);
+            Poll::Ready(Some(Ok(batch)))
+        } else {
+            Poll::Ready(Some(Err(error)))
         }
     }
 }
 
-impl Stream for H2PacketReader {
-    type Item = Result<ZCPacket, TunnelError>;
+impl Stream for H2BatchReader {
+    type Item = BatchStreamItem;
 
     fn poll_next(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
+        if let Some(error) = this.pending_error.take() {
+            return Poll::Ready(Some(Err(error)));
+        }
         if this.ended {
             return Poll::Ready(None);
         }
-        // Bound ready empty DATA frames so a peer cannot monopolize a worker.
-        for _ in 0..super::batch::MAX_PACKET_BATCH_SIZE {
-            let before = this.decoder.chunk.len();
-            let packet = this.decoder.decode();
-            let consumed = before - this.decoder.chunk.len();
-            this.pending_release += consumed;
-            if this.pending_release != 0 && (this.decoder.chunk.is_empty() || packet.is_err()) {
-                let consumed = std::mem::take(&mut this.pending_release);
-                if let Err(error) = this.recv.flow_control().release_capacity(consumed) {
-                    this.ended = true;
-                    return Poll::Ready(Some(Err(TunnelError::IOError(io::Error::other(error)))));
+
+        let mut batch = PacketBatch::new();
+        // Bound empty DATA frames so a peer cannot monopolize a worker.
+        let mut empty_polls = 0usize;
+        loop {
+            while batch.len() < MAX_PACKET_BATCH_SIZE {
+                let before = this.decoder.chunk.len();
+                let packet = this.decoder.decode();
+                let consumed = before - this.decoder.chunk.len();
+                this.pending_release += consumed;
+                if this.pending_release != 0 && (this.decoder.chunk.is_empty() || packet.is_err()) {
+                    let consumed = std::mem::take(&mut this.pending_release);
+                    if let Err(error) = this.recv.flow_control().release_capacity(consumed) {
+                        return this.yield_or_err(batch, TunnelError::IOError(io::Error::other(error)));
+                    }
+                }
+                match packet {
+                    Ok(Some(packet)) => {
+                        batch
+                            .try_push(packet)
+                            .expect("batch length checked before push");
+                    }
+                    Err(error) => return this.yield_or_err(batch, error),
+                    Ok(None) => break,
                 }
             }
-            match packet {
-                Ok(Some(packet)) => return Poll::Ready(Some(Ok(packet))),
-                Err(error) => {
-                    this.ended = true;
-                    return Poll::Ready(Some(Err(error)));
-                }
-                Ok(None) => {}
+
+            if batch.len() >= MAX_PACKET_BATCH_SIZE {
+                return Poll::Ready(Some(Ok(batch)));
             }
-            match ready!(this.recv.poll_data(cx)) {
-                Some(Ok(data)) => this.decoder.load(data),
-                Some(Err(error)) => {
+            if empty_polls >= MAX_PACKET_BATCH_SIZE {
+                if !batch.is_empty() {
+                    return Poll::Ready(Some(Ok(batch)));
+                }
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+
+            match this.recv.poll_data(cx) {
+                Poll::Ready(Some(Ok(data))) => {
+                    if data.is_empty() {
+                        empty_polls += 1;
+                    }
+                    this.decoder.load(data);
+                }
+                Poll::Ready(Some(Err(error))) => {
                     this.ended = true;
                     if is_h2_peer_close(&error) && this.decoder.finish().is_ok() {
+                        if !batch.is_empty() {
+                            return Poll::Ready(Some(Ok(batch)));
+                        }
                         return Poll::Ready(None);
                     }
-                    return Poll::Ready(Some(Err(TunnelError::IOError(io::Error::other(error)))));
+                    return this.yield_or_err(batch, TunnelError::IOError(io::Error::other(error)));
                 }
-                None => {
+                Poll::Ready(None) => {
                     this.ended = true;
-                    return Poll::Ready(this.decoder.finish().err().map(Err));
+                    if let Err(error) = this.decoder.finish() {
+                        return this.yield_or_err(batch, error);
+                    }
+                    if !batch.is_empty() {
+                        return Poll::Ready(Some(Ok(batch)));
+                    }
+                    return Poll::Ready(None);
+                }
+                Poll::Pending => {
+                    if !batch.is_empty() {
+                        return Poll::Ready(Some(Ok(batch)));
+                    }
+                    return Poll::Pending;
                 }
             }
         }
-        cx.waker().wake_by_ref();
-        Poll::Pending
     }
 }
 
@@ -573,8 +629,24 @@ impl Drop for H2ReceivePermit {
 
 // Release application admission when h2 consumes DATA, before TLS and socket admission.
 #[derive(Debug)]
+enum H2DataPayload {
+    Single(Bytes),
+    List(BufList<Bytes>),
+}
+
+impl H2DataPayload {
+    #[inline]
+    fn remaining(&self) -> usize {
+        match self {
+            Self::Single(bytes) => bytes.remaining(),
+            Self::List(list) => list.remaining(),
+        }
+    }
+}
+
+#[derive(Debug)]
 pub(super) struct H2Data {
-    bytes: Bytes,
+    payload: H2DataPayload,
     budget: Arc<H2SendBudget>,
 }
 
@@ -582,14 +654,21 @@ impl H2Data {
     pub(super) fn new(bytes: Bytes, budget: &Arc<H2SendBudget>) -> Self {
         budget.queued.fetch_add(bytes.len(), Ordering::AcqRel);
         Self {
-            bytes,
+            payload: H2DataPayload::Single(bytes),
             budget: budget.clone(),
         }
     }
 
     pub(super) fn admitted(bytes: Bytes, budget: &Arc<H2SendBudget>) -> Self {
         Self {
-            bytes,
+            payload: H2DataPayload::Single(bytes),
+            budget: budget.clone(),
+        }
+    }
+
+    fn admitted_list(list: BufList<Bytes>, budget: &Arc<H2SendBudget>) -> Self {
+        Self {
+            payload: H2DataPayload::List(list),
             budget: budget.clone(),
         }
     }
@@ -597,31 +676,52 @@ impl H2Data {
 
 impl Buf for H2Data {
     fn remaining(&self) -> usize {
-        self.bytes.remaining()
+        self.payload.remaining()
     }
+
     fn chunk(&self) -> &[u8] {
-        self.bytes.chunk()
+        match &self.payload {
+            H2DataPayload::Single(bytes) => bytes.chunk(),
+            H2DataPayload::List(list) => list.chunk(),
+        }
     }
+
+    fn chunks_vectored<'t>(&'t self, dst: &mut [IoSlice<'t>]) -> usize {
+        match &self.payload {
+            H2DataPayload::Single(bytes) => bytes.chunks_vectored(dst),
+            H2DataPayload::List(list) => list.chunks_vectored(dst),
+        }
+    }
+
     fn advance(&mut self, count: usize) {
-        self.bytes.advance(count);
+        match &mut self.payload {
+            H2DataPayload::Single(bytes) => bytes.advance(count),
+            H2DataPayload::List(list) => list.advance(count),
+        }
         self.budget.release(count);
     }
 }
 
 impl Drop for H2Data {
     fn drop(&mut self) {
-        self.budget.release(self.bytes.len());
+        self.budget.release(self.payload.remaining());
     }
 }
 
-struct H2Writer {
+/// Zero-copy batch HTTP/2 DATA sink.
+///
+/// Coalesces `ZCPacket` payloads directly in a `BufList<Bytes>` up to one TLS
+/// record (`coalesce_bytes`) and hands disjoint slices straight to `h2` for
+/// vectored TLS writes, avoiding intermediate `BytesMut` payload copies.
+struct H2BatchSink {
     send: SendStream<H2Data>,
     budget: Arc<H2SendBudget>,
-    pending: BytesMut,
+    pending: BufList<Bytes>,
     coalesce_bytes: usize,
+    converter: TcpZCPacketToBytes,
 }
 
-impl H2Writer {
+impl H2BatchSink {
     #[cfg(test)]
     fn new(send: SendStream<H2Data>, limit: Arc<AtomicUsize>) -> Self {
         Self::with_budget(send, H2SendBudget::new(limit))
@@ -638,8 +738,9 @@ impl H2Writer {
         Self {
             send,
             budget,
-            pending: BytesMut::with_capacity(coalesce_bytes),
+            pending: BufList::new(),
             coalesce_bytes,
+            converter: TcpZCPacketToBytes::default(),
         }
     }
 
@@ -647,12 +748,12 @@ impl H2Writer {
         &mut self,
         cx: &mut TaskContext<'_>,
         end_stream: bool,
-    ) -> Poll<io::Result<()>> {
+    ) -> Poll<Result<(), TunnelError>> {
         if self.pending.is_empty() {
             if end_stream {
                 self.send
                     .send_data(H2Data::new(Bytes::new(), &self.budget), true)
-                    .map_err(io::Error::other)?;
+                    .map_err(|error| TunnelError::IOError(io::Error::other(error)))?;
             }
             return Poll::Ready(Ok(()));
         }
@@ -660,7 +761,7 @@ impl H2Writer {
         self.budget.waker.register(cx.waker());
         let want = self
             .pending
-            .len()
+            .remaining()
             .min(self.coalesce_bytes)
             .min(self.budget.available());
         if want == 0 {
@@ -679,98 +780,72 @@ impl H2Writer {
                 if take == 0 {
                     return Poll::Pending;
                 }
-                let data = self.pending.split_to(take).freeze();
+                let data = self.pending.split_to(take);
                 let end = end_stream && self.pending.is_empty();
                 self.send
-                    .send_data(H2Data::admitted(data, &self.budget), end)
-                    .map_err(io::Error::other)?;
+                    .send_data(H2Data::admitted_list(data, &self.budget), end)
+                    .map_err(|error| TunnelError::IOError(io::Error::other(error)))?;
                 Poll::Ready(Ok(()))
             }
-            Some(Err(error)) => Poll::Ready(Err(io::Error::other(error))),
-            None => Poll::Ready(Err(io::Error::new(
+            Some(Err(error)) => Poll::Ready(Err(TunnelError::IOError(io::Error::other(error)))),
+            None => Poll::Ready(Err(TunnelError::IOError(io::Error::new(
                 io::ErrorKind::BrokenPipe,
                 "HTTP/2 send stream closed",
-            ))),
+            )))),
         }
     }
+}
 
-    fn poll_make_space(&mut self, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        while self.pending.len() >= self.coalesce_bytes {
+impl Sink<PacketBatch> for H2BatchSink {
+    type Error = TunnelError;
+
+    fn poll_ready(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Result<(), Self::Error>> {
+        while self.pending.remaining() >= self.coalesce_bytes
+            || self.pending.bufs_cnt() >= MAX_PACKET_BATCH_SIZE
+        {
             ready!(self.poll_send_one_frame(cx, false))?;
         }
         Poll::Ready(Ok(()))
     }
-}
 
-impl AsyncWrite for H2Writer {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        if buf.is_empty() {
-            return Poll::Ready(Ok(0));
-        }
-        ready!(self.poll_make_space(cx))?;
-        let coalesce_bytes = self.coalesce_bytes;
-        if self.pending.is_empty() && self.pending.capacity() < coalesce_bytes {
-            self.pending.reserve(coalesce_bytes);
-        }
-        let space = coalesce_bytes.saturating_sub(self.pending.len());
-        let n = buf.len().min(space.max(1));
-        self.pending.extend_from_slice(&buf[..n]);
-        Poll::Ready(Ok(n))
-    }
-
-    fn poll_write_vectored(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        bufs: &[IoSlice<'_>],
-    ) -> Poll<io::Result<usize>> {
-        if bufs.iter().all(|buf| buf.is_empty()) {
-            return Poll::Ready(Ok(0));
-        }
-        ready!(self.poll_make_space(cx))?;
-        let coalesce_bytes = self.coalesce_bytes;
-        if self.pending.is_empty() && self.pending.capacity() < coalesce_bytes {
-            self.pending.reserve(coalesce_bytes);
-        }
-        let space = coalesce_bytes
-            .saturating_sub(self.pending.len())
-            .max(1);
-        let mut copied = 0;
-        for buf in bufs {
-            if copied == space {
-                break;
+    fn start_send(mut self: Pin<&mut Self>, batch: PacketBatch) -> Result<(), Self::Error> {
+        let this = self.as_mut().get_mut();
+        for mut packet in batch {
+            if let Some(feedback) = packet.queue_feedback.take() {
+                feedback.clear();
             }
-            let n = buf.len().min(space - copied);
-            self.pending.extend_from_slice(&buf[..n]);
-            copied += n;
-            if n < buf.len() {
-                break;
+            let bytes = this.converter.zcpacket_into_bytes(packet)?;
+            if !bytes.is_empty() {
+                this.pending.push(bytes);
             }
         }
-        Poll::Ready(Ok(copied))
+        Ok(())
     }
 
-    fn is_write_vectored(&self) -> bool {
-        true
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+    fn poll_flush(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Result<(), Self::Error>> {
         while !self.pending.is_empty() {
             ready!(self.poll_send_one_frame(cx, false))?;
         }
         Poll::Ready(Ok(()))
     }
 
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
+    fn poll_close(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Result<(), Self::Error>> {
         ready!(self.as_mut().poll_flush(cx))?;
         ready!(self.poll_send_one_frame(cx, true))?;
         Poll::Ready(Ok(()))
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn wrap_http2_tunnel(
     recv: RecvStream,
     send: SendStream<H2Data>,
@@ -779,14 +854,19 @@ fn wrap_http2_tunnel(
     binding: TransportBinding,
     driver: AbortOnDropHandle<()>,
     proxy: Arc<super::stream_proxy::ProxyEndpoint>,
+    probe_guard: Option<Arc<super::ProbeGuard>>,
 ) -> Box<dyn Tunnel> {
-    let mut tunnel = TunnelWrapper::new_with_transport_binding(
-        H2PacketReader::new(recv),
-        FramedWriter::new(H2Writer::with_budget(send, budget)),
+    let mut tunnel = BatchTunnelWrapper::new_with_transport_authentication_and_binding(
+        H2BatchReader::new(recv),
+        H2BatchSink::with_budget(send, budget),
         Some(info),
+        false,
         Some(binding),
     )
-    .with_tcp_proxy(proxy);
+    .with_tcp_proxy(Some(proxy));
+    if let Some(guard) = probe_guard {
+        tunnel = tunnel.with_probe_guard(guard);
+    }
     tunnel.set_associate_data(Box::new(driver));
     Box::new(tunnel)
 }
@@ -1148,16 +1228,16 @@ async fn accept_inner(
         remote_addr: Some(remote.clone().into()),
         resolved_remote_addr: Some(remote.into()),
     };
-    let mut tunnel = TunnelWrapper::new_with_transport_binding(
-        H2PacketReader::new(recv),
-        FramedWriter::new(H2Writer::with_budget(send, budget)),
-        Some(info),
-        Some(binding),
-    )
-    .with_probe_guard(guard)
-    .with_tcp_proxy(proxy);
-    tunnel.set_associate_data(Box::new(driver));
-    Ok(Some(Box::new(tunnel)))
+    Ok(Some(wrap_http2_tunnel(
+        recv,
+        send,
+        budget,
+        info,
+        binding,
+        driver,
+        proxy,
+        Some(guard),
+    )))
 }
 
 pub async fn connect(
@@ -1212,21 +1292,16 @@ async fn connect_inner(
             "HTTP/2 ALPN was not negotiated".into(),
         ));
     }
-    let mut bytes = [0; 32];
-    tls.get_ref()
-        .1
-        .export_keying_material(
-            &mut bytes,
-            HTTP2_TRANSPORT_BINDING_LABEL,
-            Some(HTTP2_TRANSPORT_BINDING_CONTEXT),
-        )
-        .map_err(|error| {
-            TunnelError::InternalError(format!("derive HTTP/2 transport binding: {error}"))
-        })?;
-    let binding = TransportBinding {
-        kind: TransportBindingKind::Http2TlsExporterV1,
-        bytes,
-    };
+    let binding = derive_http2_binding(|output| {
+        tls.get_ref()
+            .1
+            .export_keying_material(
+                output,
+                HTTP2_TRANSPORT_BINDING_LABEL,
+                Some(HTTP2_TRANSPORT_BINDING_CONTEXT),
+            )
+            .map(|_| ())
+    })?;
 
     let (stream_window, conn_window) = window_sizes();
     let budget = H2SendBudget::new(budget);
@@ -1297,7 +1372,7 @@ async fn connect_inner(
         ),
     };
     Ok(wrap_http2_tunnel(
-        recv, send, budget, info, binding, driver, proxy,
+        recv, send, budget, info, binding, driver, proxy, None,
     ))
 }
 
@@ -1374,27 +1449,31 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn empty_vectored_write_keeps_buffered_h2_data() {
-        use tokio::io::AsyncWrite;
-        let (_reader, send, _server, _driver) = stream_pair::<super::H2Data>().await;
-        let mut writer = super::H2Writer::new(
+    async fn h2_batch_sink_coalesces_zero_copy_and_releases_send_budget() {
+        use bytes::Buf as _;
+        use futures::Sink as _;
+
+        let (reader, send, _server, _driver) = stream_pair::<super::H2Data>().await;
+        let mut sink = super::H2BatchSink::new(
             send,
             std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(131072)),
         );
-        writer.pending.resize(writer.coalesce_bytes, 0x5a);
-        let mut cx = std::task::Context::from_waker(futures::task::noop_waker_ref());
-        let empty = [std::io::IoSlice::new(&[])];
-        assert!(matches!(
-            std::pin::Pin::new(&mut writer).poll_write_vectored(&mut cx, &empty),
-            std::task::Poll::Ready(Ok(0))
-        ));
-        assert_eq!(writer.pending.len(), writer.coalesce_bytes);
+        let mut batch = super::PacketBatch::new();
+        for n in 0..4u8 {
+            let mut packet = super::ZCPacket::new_with_payload(&[n; 64]);
+            packet.fill_peer_manager_hdr(1, 2, crate::tunnel::packet_def::PacketType::Data as u8);
+            batch.try_push(packet).unwrap();
+        }
+        std::pin::Pin::new(&mut sink).start_send(batch).unwrap();
+        let queued_bytes = sink.pending.remaining();
+        assert_eq!(sink.pending.bufs_cnt(), 4);
+        assert!(queued_bytes > 0);
 
         // Consumed and discarded DATA both release admission after the shared limit changes.
-        let limit = writer.budget.limit.clone();
+        let limit = sink.budget.limit.clone();
         limit.store(6, super::Ordering::Relaxed);
-        let mut data = super::H2Data::new(bytes::Bytes::from_static(b"abcdef"), &writer.budget);
-        assert_eq!(writer.budget.available(), 0);
+        let mut data = super::H2Data::new(bytes::Bytes::from_static(b"abcdef"), &sink.budget);
+        assert_eq!(sink.budget.available(), 0);
         struct WakeCount(std::sync::atomic::AtomicUsize);
         impl std::task::Wake for WakeCount {
             fn wake(self: std::sync::Arc<Self>) {
@@ -1405,17 +1484,33 @@ mod tests {
         let waker = std::task::Waker::from(wakes.clone());
         let mut blocked = std::task::Context::from_waker(&waker);
         assert!(
-            std::pin::Pin::new(&mut writer)
+            std::pin::Pin::new(&mut sink)
                 .poll_flush(&mut blocked)
                 .is_pending()
         );
         bytes::Buf::advance(&mut data, 2);
         assert_eq!(wakes.0.load(super::Ordering::Relaxed), 1);
-        assert_eq!(writer.budget.available(), 2);
+        assert_eq!(sink.budget.available(), 2);
         limit.store(10, super::Ordering::Relaxed);
-        assert_eq!(writer.budget.available(), 6);
+        assert_eq!(sink.budget.available(), 6);
         drop(data);
-        assert_eq!(writer.budget.available(), 10);
+        assert_eq!(sink.budget.available(), 10);
+
+        // Restore budget and flush the coalesced batch to H2BatchReader.
+        limit.store(131072, super::Ordering::Relaxed);
+        use futures::{SinkExt as _, StreamExt as _};
+        sink.close().await.unwrap();
+        let mut batch_reader = super::H2BatchReader::new(reader.recv);
+        let mut received = Vec::new();
+        while let Some(item) = batch_reader.next().await {
+            for packet in item.unwrap() {
+                received.push(packet.payload().to_vec());
+            }
+        }
+        assert_eq!(received.len(), 4);
+        for (idx, payload) in received.iter().enumerate() {
+            assert_eq!(payload, &[idx as u8; 64]);
+        }
     }
 
     #[test]
@@ -1582,7 +1677,7 @@ mod tests {
     async fn owned_h2_reader_delivers_split_data_and_returns_exact_credit() {
         use futures::StreamExt;
         let (reader, mut send, _server, _driver) = stream_pair::<bytes::Bytes>().await;
-        let mut reader = super::H2PacketReader::new(reader.recv);
+        let mut reader = super::H2BatchReader::new(reader.recv);
         let mut data = Vec::new();
         for n in 0..32 {
             data.extend_from_slice(&framed(96, n));
@@ -1592,11 +1687,14 @@ mod tests {
         send.send_data(data.slice(2..199), false).unwrap();
         send.send_data(data.slice(199..), true).unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
-            for n in 0..32 {
-                let p = reader.next().await.unwrap().unwrap();
-                assert_eq!(p.tunnel_payload(), &[n as u8; 96]);
+            let mut seen = 0usize;
+            while let Some(batch) = reader.next().await {
+                for p in batch.unwrap() {
+                    assert_eq!(p.tunnel_payload(), &[seen as u8; 96]);
+                    seen += 1;
+                }
             }
-            assert!(reader.next().await.is_none());
+            assert_eq!(seen, 32);
             assert!(reader.next().await.is_none());
             assert_eq!(reader.recv.flow_control().used_capacity(), 0);
         })
@@ -1608,18 +1706,20 @@ mod tests {
     async fn owned_h2_reader_returns_coalesced_credit_at_the_data_boundary() {
         use futures::StreamExt;
         let (reader, mut send, _server, _driver) = stream_pair::<bytes::Bytes>().await;
-        let mut reader = super::H2PacketReader::new(reader.recv);
+        let mut reader = super::H2BatchReader::new(reader.recv);
+        let count = super::MAX_PACKET_BATCH_SIZE + 1;
         let mut data = Vec::new();
-        data.extend_from_slice(&framed(96, 1));
-        data.extend_from_slice(&framed(96, 2));
+        for n in 0..count {
+            data.extend_from_slice(&framed(96, (n % 250) as u8));
+        }
         send.send_data(data.into(), true).unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let first = reader.next().await.unwrap().unwrap();
-            assert_eq!(first.tunnel_payload(), &[1; 96]);
-            assert_eq!(reader.pending_release, 100);
-            assert_eq!(reader.recv.flow_control().used_capacity(), 200);
+            assert_eq!(first.len(), super::MAX_PACKET_BATCH_SIZE);
+            assert_eq!(reader.pending_release, super::MAX_PACKET_BATCH_SIZE * 100);
+            assert_eq!(reader.recv.flow_control().used_capacity(), count * 100);
             let second = reader.next().await.unwrap().unwrap();
-            assert_eq!(second.tunnel_payload(), &[2; 96]);
+            assert_eq!(second.len(), 1);
             assert_eq!(reader.pending_release, 0);
             assert_eq!(reader.recv.flow_control().used_capacity(), 0);
             assert!(reader.next().await.is_none());
@@ -1632,7 +1732,7 @@ mod tests {
     async fn owned_h2_reader_reports_truncated_frame_once() {
         use futures::StreamExt;
         let (reader, mut send, _server, _driver) = stream_pair::<bytes::Bytes>().await;
-        let mut reader = super::H2PacketReader::new(reader.recv);
+        let mut reader = super::H2BatchReader::new(reader.recv);
         send.send_data(framed(96, 1).slice(..50), true).unwrap();
         assert!(reader.next().await.unwrap().is_err());
         assert!(reader.next().await.is_none());
@@ -1643,22 +1743,23 @@ mod tests {
         use futures::StreamExt;
         {
             let (reader, mut send, _server, _driver) = stream_pair::<bytes::Bytes>().await;
-            let mut reader = super::H2PacketReader::new(reader.recv);
+            let mut reader = super::H2BatchReader::new(reader.recv);
             send.send_data(framed(96, 5), false).unwrap();
-            let packet = reader.next().await.unwrap().unwrap();
-            assert_eq!(packet.tunnel_payload(), &[5; 96]);
+            let batch = reader.next().await.unwrap().unwrap();
+            assert_eq!(batch.len(), 1);
+            assert_eq!(batch.pop_singleton().unwrap().tunnel_payload(), &[5; 96]);
             send.send_reset(h2::Reason::CANCEL);
             assert!(reader.next().await.is_none());
         }
         {
             let (reader, mut send, _server, _driver) = stream_pair::<bytes::Bytes>().await;
-            let mut reader = super::H2PacketReader::new(reader.recv);
+            let mut reader = super::H2BatchReader::new(reader.recv);
             send.send_reset(h2::Reason::CANCEL);
             assert!(reader.next().await.is_none());
         }
         {
             let (reader, mut send, _server, _driver) = stream_pair::<bytes::Bytes>().await;
-            let mut reader = super::H2PacketReader::new(reader.recv);
+            let mut reader = super::H2BatchReader::new(reader.recv);
             send.send_data(framed(96, 9).slice(..50), false).unwrap();
             tokio::select! {
                 _ = reader.next() => panic!("partial frame should not yield yet"),

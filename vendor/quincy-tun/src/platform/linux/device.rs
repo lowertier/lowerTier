@@ -843,16 +843,14 @@ impl DeviceImpl {
                 "too many packet buffers",
             ));
         }
-        for buf in bufs.iter() {
-            if offset > buf.as_ref().len() {
+        let len = input.len();
+        if hdr.gso_type == VIRTIO_NET_HDR_GSO_NONE {
+            if offset > bufs[0].as_ref().len() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "invalid offset",
                 ));
             }
-        }
-        let len = input.len();
-        if hdr.gso_type == VIRTIO_NET_HDR_GSO_NONE {
             if hdr.flags & VIRTIO_NET_HDR_F_NEEDS_CSUM != 0 {
                 // This means CHECKSUM_PARTIAL in skb context. We are responsible
                 // for computing the checksum starting at hdr.csumStart and placing
@@ -868,6 +866,14 @@ impl DeviceImpl {
             sizes[0] = len;
             bufs[0].as_mut()[offset..offset + len].copy_from_slice(input);
             return Ok(VirtioReadResult::Complete(1));
+        }
+        for buf in bufs.iter() {
+            if offset > buf.as_ref().len() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid offset",
+                ));
+            }
         }
         if hdr.gso_size == 0 {
             return Err(io::Error::new(

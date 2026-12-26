@@ -2,12 +2,9 @@ use crate::platform::DeviceImpl;
 #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
 use crate::platform::{GROTable, VirtioReadResult};
 #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
-use crate::{
-    builder::Layer,
-    platform::offload::{
-        VIRTIO_NET_HDR_F_NEEDS_CSUM, VIRTIO_NET_HDR_GSO_NONE, VIRTIO_NET_HDR_LEN, VirtioNetHdr,
-        gso_none_checksum, handle_gro, handle_gro_ethernet,
-    },
+use crate::platform::offload::{
+    VIRTIO_NET_HDR_F_NEEDS_CSUM, VIRTIO_NET_HDR_GSO_NONE, VIRTIO_NET_HDR_LEN, VirtioNetHdr,
+    gso_none_checksum,
 };
 use std::io;
 use std::io::{IoSlice, IoSliceMut};
@@ -33,6 +30,22 @@ pub enum RecvMultipleResult {
     Partial {
         count: usize,
         continuation: GsoReadContinuation,
+    },
+}
+
+#[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+#[derive(Debug)]
+pub enum TrySendMultiple {
+    Complete {
+        bytes: usize,
+        writes: usize,
+    },
+    WouldBlock {
+        write_offset: usize,
+        next_index: usize,
+        bytes: usize,
+        writes: usize,
+        error: Option<io::Error>,
     },
 }
 
@@ -274,6 +287,51 @@ impl AsyncDevice {
     /// must have equal lengths. `offset` is the starting position within each
     /// segment buffer.
     #[cfg(target_os = "linux")]
+    fn decode_direct_virtio_read<B: AsRef<[u8]> + AsMut<[u8]>>(
+        tun: &DeviceImpl,
+        header: &[u8; VIRTIO_NET_HDR_LEN],
+        len: usize,
+        direct_capacity: usize,
+        original_buffer: &mut [u8],
+        bufs: &mut [B],
+        sizes: &mut [usize],
+        offset: usize,
+    ) -> io::Result<RecvMultipleResult> {
+        if len <= VIRTIO_NET_HDR_LEN {
+            return Err(io::Error::other(format!(
+                "length of packet ({len}) <= VIRTIO_NET_HDR_LEN ({VIRTIO_NET_HDR_LEN})",
+            )));
+        }
+        let hdr = VirtioNetHdr::decode(header)?;
+        let packet_len = len - VIRTIO_NET_HDR_LEN;
+        if hdr.gso_type == VIRTIO_NET_HDR_GSO_NONE {
+            if packet_len > direct_capacity {
+                return Err(io::Error::other(format!(
+                    "non-GSO packet length {packet_len} exceeds direct buffer length {direct_capacity}",
+                )));
+            }
+            let packet = &mut bufs[0].as_mut()[offset..offset + packet_len];
+            if hdr.flags & VIRTIO_NET_HDR_F_NEEDS_CSUM != 0 {
+                gso_none_checksum(packet, hdr.csum_start, hdr.csum_offset)?;
+            }
+            sizes[0] = packet_len;
+            return Ok(RecvMultipleResult::Complete(1));
+        }
+
+        let direct_len = packet_len.min(direct_capacity);
+        original_buffer[..direct_len]
+            .copy_from_slice(&bufs[0].as_ref()[offset..offset + direct_len]);
+        let result = tun.handle_virtio_read_bounded(
+            hdr,
+            &mut original_buffer[..packet_len],
+            bufs,
+            sizes,
+            offset,
+        )?;
+        Ok(recv_multiple_result(result, 0, packet_len))
+    }
+
+    #[cfg(target_os = "linux")]
     pub async fn recv_multiple<B: AsRef<[u8]> + AsMut<[u8]>>(
         &self,
         original_buffer: &mut [u8],
@@ -308,37 +366,22 @@ impl AsyncDevice {
                     ];
                     self.recv_vectored(&mut vectors).await?
                 };
-                if len <= VIRTIO_NET_HDR_LEN {
-                    return Err(io::Error::other(format!(
-                        "length of packet ({len}) <= VIRTIO_NET_HDR_LEN ({VIRTIO_NET_HDR_LEN})",
-                    )));
-                }
-                let hdr = VirtioNetHdr::decode(&header)?;
-                let packet_len = len - VIRTIO_NET_HDR_LEN;
-                let direct_len = packet_len.min(direct_capacity);
-                if hdr.gso_type == VIRTIO_NET_HDR_GSO_NONE {
-                    if packet_len > direct_capacity {
-                        return Err(io::Error::other(format!(
-                            "non-GSO packet length {packet_len} exceeds direct buffer length {direct_capacity}",
-                        )));
-                    }
-                    let packet = &mut bufs[0].as_mut()[offset..offset + packet_len];
-                    if hdr.flags & VIRTIO_NET_HDR_F_NEEDS_CSUM != 0 {
-                        gso_none_checksum(packet, hdr.csum_start, hdr.csum_offset)?;
-                    }
-                    sizes[0] = packet_len;
-                    return Ok(1);
-                }
-
-                original_buffer[..direct_len]
-                    .copy_from_slice(&bufs[0].as_ref()[offset..offset + direct_len]);
-                return tun.handle_virtio_read(
-                    hdr,
-                    &mut original_buffer[..packet_len],
+                return match Self::decode_direct_virtio_read(
+                    tun,
+                    &header,
+                    len,
+                    direct_capacity,
+                    original_buffer,
                     bufs,
                     sizes,
                     offset,
-                );
+                )? {
+                    RecvMultipleResult::Complete(count) => Ok(count),
+                    RecvMultipleResult::Partial { .. } => Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "too many GSO segments",
+                    )),
+                };
             }
 
             let len = self.recv(original_buffer).await?;
@@ -420,38 +463,16 @@ impl AsyncDevice {
                     ];
                     self.try_recv_vectored(&mut vectors)?
                 };
-                if len <= VIRTIO_NET_HDR_LEN {
-                    return Err(io::Error::other(format!(
-                        "length of packet ({len}) <= VIRTIO_NET_HDR_LEN ({VIRTIO_NET_HDR_LEN})",
-                    )));
-                }
-                let hdr = VirtioNetHdr::decode(&header)?;
-                let packet_len = len - VIRTIO_NET_HDR_LEN;
-                let direct_len = packet_len.min(direct_capacity);
-                if hdr.gso_type == VIRTIO_NET_HDR_GSO_NONE {
-                    if packet_len > direct_capacity {
-                        return Err(io::Error::other(format!(
-                            "non-GSO packet length {packet_len} exceeds direct buffer length {direct_capacity}",
-                        )));
-                    }
-                    let packet = &mut bufs[0].as_mut()[offset..offset + packet_len];
-                    if hdr.flags & VIRTIO_NET_HDR_F_NEEDS_CSUM != 0 {
-                        gso_none_checksum(packet, hdr.csum_start, hdr.csum_offset)?;
-                    }
-                    sizes[0] = packet_len;
-                    return Ok(RecvMultipleResult::Complete(1));
-                }
-
-                original_buffer[..direct_len]
-                    .copy_from_slice(&bufs[0].as_ref()[offset..offset + direct_len]);
-                let result = tun.handle_virtio_read_bounded(
-                    hdr,
-                    &mut original_buffer[..packet_len],
+                return Self::decode_direct_virtio_read(
+                    tun,
+                    &header,
+                    len,
+                    direct_capacity,
+                    original_buffer,
                     bufs,
                     sizes,
                     offset,
-                )?;
-                return Ok(recv_multiple_result(result, 0, packet_len));
+                );
             }
 
             let len = self.try_recv(original_buffer)?;
@@ -536,91 +557,153 @@ impl AsyncDevice {
             .map(|(bytes, _writes)| bytes)
     }
 
-    /// Sends independently framed packets and returns `(bytes, write_syscalls)`.
-    /// The aggregate permits callers to update telemetry once per batch.
-    #[cfg(target_os = "linux")]
-    pub async fn send_multiple_with_stats<B: crate::platform::ExpandBuffer>(
+    /// Coalesce a batch via GRO (if enabled) and send as many frames as possible
+    /// without blocking. Returns [`TrySendMultiple::WouldBlock`] with the exact
+    /// resume cursor if the kernel TUN queue fills mid-batch.
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+    pub fn try_send_multiple_with_stats<B: crate::platform::ExpandBuffer>(
         &self,
         gro_table: &mut GROTable,
         bufs: &mut [B],
-        mut offset: usize,
-    ) -> io::Result<(usize, usize)> {
-        gro_table.reset();
-
+        offset: usize,
+    ) -> io::Result<TrySendMultiple> {
         if bufs.is_empty() {
-            return Ok((0, 0));
+            return Ok(TrySendMultiple::Complete {
+                bytes: 0,
+                writes: 0,
+            });
         }
+        let write_offset = self
+            .get_ref()
+            .coalesce_gro_batch(gro_table, bufs, offset)?;
+        self.try_send_coalesced_from(gro_table, bufs, write_offset, 0, 0, 0, None)
+    }
 
-        if bufs.len() > u16::MAX as usize {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "too many packet buffers",
-            ));
-        }
-
-        let tun = self.get_ref();
-
-        if tun.vnet_hdr {
-            if tun.layer == Layer::L2 {
-                handle_gro_ethernet(
-                    bufs,
-                    offset,
-                    &mut gro_table.tcp_gro_table,
-                    &mut gro_table.udp_gro_table,
-                    tun.udp_gso,
-                    &mut gro_table.to_write,
-                )?;
-            } else {
-                handle_gro(
-                    bufs,
-                    offset,
-                    &mut gro_table.tcp_gro_table,
-                    &mut gro_table.udp_gro_table,
-                    tun.udp_gso,
-                    &mut gro_table.to_write,
-                )?;
-            }
-            offset -= VIRTIO_NET_HDR_LEN;
-        } else {
-            for i in 0..bufs.len() {
-                gro_table.to_write.push(i);
-            }
-        }
-
-        let mut total = 0;
-        let mut writes = 0;
-        let mut error = None;
-        let mut next = 0;
-        while next < gro_table.to_write.len() {
-            self.writable().await?;
-            while next < gro_table.to_write.len() {
-                let buf_idx = gro_table.to_write[next];
-                let Some(buf) = bufs[buf_idx].as_ref().get(offset..) else {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "invalid offset",
-                    ));
-                };
-                writes += 1;
-                match self.try_send(buf) {
-                    Ok(n) => {
-                        total += n;
-                        next += 1;
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+    #[allow(clippy::too_many_arguments)]
+    fn try_send_coalesced_from<B: crate::platform::ExpandBuffer>(
+        &self,
+        gro_table: &GROTable,
+        bufs: &[B],
+        write_offset: usize,
+        mut next: usize,
+        mut total: usize,
+        mut writes: usize,
+        mut error: Option<io::Error>,
+    ) -> io::Result<TrySendMultiple> {
+        let indices = gro_table.write_indices();
+        while next < indices.len() {
+            let buf_idx = indices[next];
+            let Some(buf) = bufs[buf_idx].as_ref().get(write_offset..) else {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "invalid offset",
+                ));
+            };
+            writes += 1;
+            match self.try_send(buf) {
+                Ok(n) => {
+                    total += n;
+                    next += 1;
+                }
+                Err(current) if current.kind() == io::ErrorKind::WouldBlock => {
+                    return Ok(TrySendMultiple::WouldBlock {
+                        write_offset,
+                        next_index: next,
+                        bytes: total,
+                        writes,
+                        error,
+                    });
+                }
+                Err(current) => {
+                    if current.raw_os_error() == Some(libc::EBADFD) {
+                        return Err(current);
                     }
-                    Err(current) if current.kind() == io::ErrorKind::WouldBlock => break,
-                    Err(current) => {
-                        if current.raw_os_error() == Some(libc::EBADFD) {
-                            return Err(current);
-                        }
-                        error = Some(current);
-                        next += 1;
-                    }
+                    error = Some(current);
+                    next += 1;
                 }
             }
         }
         if let Some(error) = error {
             return Err(error);
         }
-        Ok((total, writes))
+        Ok(TrySendMultiple::Complete {
+            bytes: total,
+            writes,
+        })
+    }
+
+    /// Finish a batch started by [`Self::try_send_multiple_with_stats`] after
+    /// hitting `WouldBlock`, awaiting writability only when needed.
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+    #[allow(clippy::too_many_arguments)]
+    pub async fn finish_send_multiple_with_stats<B: crate::platform::ExpandBuffer>(
+        &self,
+        gro_table: &GROTable,
+        bufs: &[B],
+        write_offset: usize,
+        mut next: usize,
+        mut total: usize,
+        mut writes: usize,
+        mut error: Option<io::Error>,
+    ) -> io::Result<(usize, usize)> {
+        loop {
+            self.writable().await?;
+            match self.try_send_coalesced_from(
+                gro_table,
+                bufs,
+                write_offset,
+                next,
+                total,
+                writes,
+                error.take(),
+            )? {
+                TrySendMultiple::Complete { bytes, writes } => return Ok((bytes, writes)),
+                TrySendMultiple::WouldBlock {
+                    next_index,
+                    bytes,
+                    writes: next_writes,
+                    error: next_error,
+                    ..
+                } => {
+                    next = next_index;
+                    total = bytes;
+                    writes = next_writes;
+                    error = next_error;
+                }
+            }
+        }
+    }
+
+    /// Sends independently framed packets and returns `(bytes, write_syscalls)`.
+    /// The aggregate permits callers to update telemetry once per batch.
+    #[cfg(all(target_os = "linux", not(target_env = "ohos")))]
+    pub async fn send_multiple_with_stats<B: crate::platform::ExpandBuffer>(
+        &self,
+        gro_table: &mut GROTable,
+        bufs: &mut [B],
+        offset: usize,
+    ) -> io::Result<(usize, usize)> {
+        match self.try_send_multiple_with_stats(gro_table, bufs, offset)? {
+            TrySendMultiple::Complete { bytes, writes } => Ok((bytes, writes)),
+            TrySendMultiple::WouldBlock {
+                write_offset,
+                next_index,
+                bytes,
+                writes,
+                error,
+            } => {
+                self.finish_send_multiple_with_stats(
+                    gro_table,
+                    bufs,
+                    write_offset,
+                    next_index,
+                    bytes,
+                    writes,
+                    error,
+                )
+                .await
+            }
+        }
     }
 }

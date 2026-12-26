@@ -5519,11 +5519,14 @@ impl PeerManager {
     }
 
     /// Preserve a packet's explicit destination before applying IP routing policy.
-    fn hybrid_destination_from_packet_snapshot(
+    fn hybrid_destination_from_packet_cached(
         &self,
         packet: &ZCPacket,
         snapshot: &ForwardingDecisionSnapshotHandle,
         ip_addr: IpAddr,
+        route_cache: &mut SmallVec<[HybridBatchRoute; 4]>,
+        route_inline_indexes: &mut SmallVec<[(HybridBatchRouteKey, usize); 4]>,
+        route_spill_indexes: &mut Option<HashMap<HybridBatchRouteKey, usize>>,
     ) -> HybridBatchRoute {
         let overridden_peer = packet
             .peer_manager_header()
@@ -5535,8 +5538,175 @@ impl PeerManager {
                 .is_some_and(|header| header.is_exit_node());
             return HybridBatchRoute::peer(overridden_peer, is_exit_node, None);
         }
-        let flow = packet.flow_hash().unwrap_or_default();
-        self.resolve_ip_destination(snapshot, ip_addr, flow)
+        let key = HybridBatchRouteKey {
+            address: ip_addr,
+            flow: packet.flow_hash().unwrap_or_default(),
+        };
+        if let Some(index) = lazy_batch_group_index(
+            key,
+            route_cache.len(),
+            route_inline_indexes,
+            route_spill_indexes,
+        ) {
+            route_cache[index].clone()
+        } else {
+            let route = self.resolve_ip_destination(snapshot, ip_addr, key.flow);
+            route_cache.push(route.clone());
+            route
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn dispatch_hybrid_recipient_sets<F>(
+        &self,
+        packet: ZCPacket,
+        sets: HybridRecipientSets,
+        suppress_local_delivery: bool,
+        origin_auth_snapshot: &crate::peers::peer_map::OriginAuthSnapshot,
+        snapshot: &ForwardingDecisionSnapshotHandle,
+        compact_batches: &mut OrderedPeerBatches,
+        full_batches: &mut OrderedPeerBatches,
+        errors: &mut Vec<Error>,
+        build_full_packet: F,
+    ) -> Result<(), Error>
+    where
+        F: FnOnce(ZCPacket, &[PeerId]) -> Result<ZCPacket, Error>,
+    {
+        let mut full_peers = Vec::with_capacity(sets.full_peers.len());
+        let mut unauthorized_full = false;
+        for peer_id in sets.full_peers.iter().copied() {
+            if Self::snapshot_and_current_full_ethernet_destination_is_authorized_from_snapshot(
+                origin_auth_snapshot,
+                snapshot,
+                peer_id,
+                self.my_peer_id,
+                &self.global_ctx,
+            ) {
+                full_peers.push(peer_id);
+            } else {
+                unauthorized_full = true;
+            }
+        }
+        if unauthorized_full {
+            errors.push(Error::RouteError(Some(
+                "complete Ethernet destination is not an authorized bridge".to_string(),
+            )));
+        }
+        let compact_peers = sets.compact_peers;
+        if compact_peers.is_empty() && full_peers.is_empty() {
+            return Ok(());
+        }
+
+        let mut pending_packet = Some(packet);
+        let mut full_packet = None;
+        if !full_peers.is_empty() {
+            let source_packet = if compact_peers.is_empty() {
+                pending_packet
+                    .take()
+                    .expect("the full-only branch owns the accepted packet")
+            } else {
+                pending_packet
+                    .as_ref()
+                    .expect("the compact branch retains the accepted packet")
+                    .clone()
+            };
+            full_packet = Some(build_full_packet(source_packet, &full_peers)?);
+        }
+
+        let recipient_count = compact_peers.len().saturating_add(full_peers.len());
+        let compact_bytes = pending_packet.as_ref().map_or(0, |packet| {
+            packet.buf_len().saturating_mul(compact_peers.len())
+        });
+        let full_bytes = full_packet.as_ref().map_or(0, |packet| {
+            packet.buf_len().saturating_mul(full_peers.len())
+        });
+        if Self::hybrid_delivery_requires_fanout_budget(
+            sets.is_multicast,
+            sets.is_broadcast,
+            sets.bridge_fallback,
+            compact_peers.len(),
+            full_peers.len(),
+        ) && !self.reserve_fanout_output_bytes(
+            compact_bytes.saturating_add(full_bytes),
+            recipient_count,
+        ) {
+            errors.push(Error::L2FloodRateLimited);
+            return Ok(());
+        }
+        let mark_recent = !sets.is_multicast && !sets.is_broadcast && !sets.bridge_fallback;
+        if !compact_peers.is_empty() {
+            let compact_packet = pending_packet
+                .take()
+                .expect("the compact branch owns the accepted packet");
+            if let Err(error) = self.append_hybrid_ordered_peer_packets(
+                compact_batches,
+                compact_packet,
+                &compact_peers,
+                sets.is_exit_node,
+                suppress_local_delivery,
+                snapshot,
+                mark_recent,
+            ) {
+                errors.push(error);
+            }
+        }
+        if let Some(full_packet) = full_packet
+            && let Err(error) = self.append_hybrid_ordered_peer_packets(
+                full_batches,
+                full_packet,
+                &full_peers,
+                sets.is_exit_node,
+                suppress_local_delivery,
+                snapshot,
+                mark_recent,
+            )
+        {
+            errors.push(error);
+        }
+        Ok(())
+    }
+
+    async fn finish_hybrid_batch_delivery(
+        &self,
+        compact_batches: OrderedPeerBatches,
+        full_batches: OrderedPeerBatches,
+        descriptor: &crate::peers::peer_map::PeerMapDataPlaneDescriptor,
+        mut errors: Vec<Error>,
+        context: &'static str,
+    ) -> Result<(), Error> {
+        if !compact_batches.batches.is_empty() {
+            self.send_ordered_peer_batches(compact_batches, &mut errors, None)
+                .await?;
+        }
+        if !full_batches.batches.is_empty() {
+            self.send_ordered_peer_batches(full_batches, &mut errors, Some(descriptor))
+                .await?;
+        }
+        match errors.len() {
+            0 => Ok(()),
+            1 => Err(errors.pop().expect("one hybrid delivery error exists")),
+            _ => Err(anyhow::anyhow!("{context}: {errors:?}").into()),
+        }
+    }
+
+    #[cfg(test)]
+    fn hybrid_destination_from_packet_snapshot(
+        &self,
+        packet: &ZCPacket,
+        snapshot: &ForwardingDecisionSnapshotHandle,
+        ip_addr: IpAddr,
+    ) -> HybridBatchRoute {
+        let mut route_cache = SmallVec::new();
+        let mut route_inline_indexes = SmallVec::new();
+        let mut route_spill_indexes = None;
+        self.hybrid_destination_from_packet_cached(
+            packet,
+            snapshot,
+            ip_addr,
+            &mut route_cache,
+            &mut route_inline_indexes,
+            &mut route_spill_indexes,
+        )
     }
 
     /// Service routes belong to the same published forwarding snapshot.
@@ -5748,8 +5918,9 @@ impl PeerManager {
                 continue;
             }
             #[cfg(feature = "tun")]
-            if crate::instance::virtual_nic::NicCtx::handle_hybrid_control_frame(&packet, self)
-                .await
+            if crate::instance::l2_tun::frame_may_need_hybrid_control(frame)
+                && crate::instance::virtual_nic::NicCtx::handle_hybrid_control_frame(&packet, self)
+                    .await
             {
                 continue;
             }
@@ -5814,6 +5985,9 @@ impl PeerManager {
 
         // Run ACL and all NIC transforms once before any route or representation decision.
         let accepted_batch = self.run_nic_packet_process_pipeline_batch(nic_batch).await;
+        let mut route_cache = SmallVec::<[HybridBatchRoute; 4]>::new();
+        let mut route_inline_indexes = SmallVec::<[(HybridBatchRouteKey, usize); 4]>::new();
+        let mut route_spill_indexes = None;
         let mut compact_batches = OrderedPeerBatches::new();
         let mut full_batches = OrderedPeerBatches::new();
         let fdb_batch_time = std::time::Instant::now();
@@ -5865,7 +6039,14 @@ impl PeerManager {
                 _ => None,
             };
             let (candidate_peers, is_exit_node, path_rule) =
-                match self.hybrid_destination_from_packet_snapshot(&ip_packet, snapshot, ip_addr) {
+                match self.hybrid_destination_from_packet_cached(
+                    &ip_packet,
+                    snapshot,
+                    ip_addr,
+                    &mut route_cache,
+                    &mut route_inline_indexes,
+                    &mut route_spill_indexes,
+                ) {
                     HybridBatchRoute::Forward {
                         peers,
                         is_exit_node,
@@ -5885,11 +6066,11 @@ impl PeerManager {
             } else {
                 (candidate_peers, is_exit_node)
             };
+            let suppress_local_delivery =
+                source_is_local && !self.global_ctx.is_ip_local_virtual_ip(&ip_addr);
             if let Some(peer_id) =
                 self.hybrid_compact_unicast_peer(&candidate_peers, ip_addr, snapshot)
             {
-                let suppress_local_delivery =
-                    source_is_local && !self.global_ctx.is_ip_local_virtual_ip(&ip_addr);
                 if let Err(error) = self.append_hybrid_ordered_peer_packets(
                     &mut compact_batches,
                     ip_packet,
@@ -5924,109 +6105,29 @@ impl PeerManager {
                 fdb_destination,
                 true,
             );
-            let mut full_peers = Vec::with_capacity(sets.full_peers.len());
-            let mut unauthorized_full = false;
-            for peer_id in sets.full_peers.iter().copied() {
-                if Self::snapshot_and_current_full_ethernet_destination_is_authorized_from_snapshot(
-                    origin_auth_snapshot,
-                    snapshot,
-                    peer_id,
-                    self.my_peer_id,
-                    &self.global_ctx,
-                ) {
-                    full_peers.push(peer_id);
-                } else {
-                    unauthorized_full = true;
-                }
-            }
-            if unauthorized_full {
-                errors.push(Error::RouteError(Some(
-                    "complete Ethernet destination is not an authorized bridge".to_string(),
-                )));
-            }
-            let compact_peers = sets.compact_peers;
-            if compact_peers.is_empty() && full_peers.is_empty() {
-                continue;
-            }
-
-            let mut pending_packet = Some(ip_packet);
-            let mut full_packet = None;
-            if !full_peers.is_empty() {
-                let source_packet = if compact_peers.is_empty() {
-                    pending_packet
-                        .take()
-                        .expect("the full-only branch owns the accepted packet")
-                } else {
-                    pending_packet
-                        .as_ref()
-                        .expect("the compact branch retains the accepted packet")
-                        .clone()
-                };
-                let mut packet = Self::rebuild_ethernet_from_accepted_ip_owned(
-                    source_packet,
-                    &metadata.ethernet_header,
-                )?;
-                // TAP supplied the destination MAC. Preserve this header for LAN hosts.
-                packet.fill_peer_manager_hdr(self.my_peer_id, 0, PacketType::Ethernet as u8);
-                packet
-                    .mut_peer_manager_header()
-                    .unwrap()
-                    .set_hybrid_ip_ethernet(true);
-                full_packet = Some(packet);
-            }
-
-            let recipient_count = compact_peers.len().saturating_add(full_peers.len());
-            let compact_bytes = pending_packet.as_ref().map_or(0, |packet| {
-                packet.buf_len().saturating_mul(compact_peers.len())
-            });
-            let full_bytes = full_packet.as_ref().map_or(0, |packet| {
-                packet.buf_len().saturating_mul(full_peers.len())
-            });
-            if Self::hybrid_delivery_requires_fanout_budget(
-                sets.is_multicast,
-                sets.is_broadcast,
-                sets.bridge_fallback,
-                compact_peers.len(),
-                full_peers.len(),
-            ) && !self.reserve_fanout_output_bytes(
-                compact_bytes.saturating_add(full_bytes),
-                recipient_count,
-            ) {
-                errors.push(Error::L2FloodRateLimited);
-                continue;
-            }
-            let mark_recent = !sets.is_multicast && !sets.is_broadcast && !sets.bridge_fallback;
-            let suppress_local_delivery =
-                source_is_local && !self.global_ctx.is_ip_local_virtual_ip(&ip_addr);
-            if !compact_peers.is_empty() {
-                let compact_packet = pending_packet
-                    .take()
-                    .expect("the compact branch owns the accepted packet");
-                if let Err(error) = self.append_hybrid_ordered_peer_packets(
-                    &mut compact_batches,
-                    compact_packet,
-                    &compact_peers,
-                    sets.is_exit_node,
-                    suppress_local_delivery,
-                    snapshot,
-                    mark_recent,
-                ) {
-                    errors.push(error);
-                }
-            }
-            if let Some(full_packet) = full_packet
-                && let Err(error) = self.append_hybrid_ordered_peer_packets(
-                    &mut full_batches,
-                    full_packet,
-                    &full_peers,
-                    sets.is_exit_node,
-                    suppress_local_delivery,
-                    snapshot,
-                    mark_recent,
-                )
-            {
-                errors.push(error);
-            }
+            self.dispatch_hybrid_recipient_sets(
+                ip_packet,
+                sets,
+                suppress_local_delivery,
+                origin_auth_snapshot,
+                snapshot,
+                &mut compact_batches,
+                &mut full_batches,
+                &mut errors,
+                |source_packet, _full_peers| {
+                    let mut packet = Self::rebuild_ethernet_from_accepted_ip_owned(
+                        source_packet,
+                        &metadata.ethernet_header,
+                    )?;
+                    // TAP supplied the destination MAC. Preserve this header for LAN hosts.
+                    packet.fill_peer_manager_hdr(self.my_peer_id, 0, PacketType::Ethernet as u8);
+                    packet
+                        .mut_peer_manager_header()
+                        .unwrap()
+                        .set_hybrid_ip_ethernet(true);
+                    Ok(packet)
+                },
+            )?;
         }
 
         if !exceptional_inputs.is_empty()
@@ -6036,21 +6137,14 @@ impl PeerManager {
         {
             errors.push(error);
         }
-        if !compact_batches.batches.is_empty() {
-            self.send_ordered_peer_batches(compact_batches, &mut errors, None)
-                .await?;
-        }
-        if !full_batches.batches.is_empty() {
-            self.send_ordered_peer_batches(full_batches, &mut errors, Some(&descriptor))
-                .await?;
-        }
-        match errors.len() {
-            0 => Ok(()),
-            1 => Err(errors
-                .pop()
-                .expect("one hybrid Ethernet delivery error exists")),
-            _ => Err(anyhow::anyhow!("hybrid Ethernet batch delivery failed: {errors:?}").into()),
-        }
+        self.finish_hybrid_batch_delivery(
+            compact_batches,
+            full_batches,
+            &descriptor,
+            errors,
+            "hybrid Ethernet batch delivery failed",
+        )
+        .await
     }
 
     pub async fn send_msg_by_hybrid_ip_batch(&self, batch: PacketBatch) -> Result<(), Error> {
@@ -6087,33 +6181,14 @@ impl PeerManager {
             let Some((ip_addr, not_send_to_self)) = self.routed_packet_destination(&packet) else {
                 continue;
             };
-            let overridden_peer = packet
-                .peer_manager_header()
-                .map(|header| header.to_peer_id.get())
-                .unwrap_or_default();
-            let route = if overridden_peer != 0 {
-                let is_exit_node = packet
-                    .peer_manager_header()
-                    .is_some_and(|header| header.is_exit_node());
-                HybridBatchRoute::peer(overridden_peer, is_exit_node, None)
-            } else {
-                let key = HybridBatchRouteKey {
-                    address: ip_addr,
-                    flow: packet.flow_hash().unwrap_or_default(),
-                };
-                if let Some(index) = lazy_batch_group_index(
-                    key,
-                    route_cache.len(),
-                    &mut route_inline_indexes,
-                    &mut route_spill_indexes,
-                ) {
-                    route_cache[index].clone()
-                } else {
-                    let route = self.resolve_ip_destination(snapshot, ip_addr, key.flow);
-                    route_cache.push(route.clone());
-                    route
-                }
-            };
+            let route = self.hybrid_destination_from_packet_cached(
+                &packet,
+                snapshot,
+                ip_addr,
+                &mut route_cache,
+                &mut route_inline_indexes,
+                &mut route_spill_indexes,
+            );
             let (candidate_peers, is_exit_node, path_rule) = match route {
                 HybridBatchRoute::Forward {
                     peers,
@@ -6124,6 +6199,8 @@ impl PeerManager {
                 HybridBatchRoute::Unresolved => (HybridRoutePeers::new(), false, None),
             };
             packet.path_rule = path_rule;
+            let suppress_local_delivery =
+                not_send_to_self && !self.global_ctx.is_ip_local_virtual_ip(&ip_addr);
             if let Some(peer_id) =
                 self.hybrid_compact_unicast_peer(&candidate_peers, ip_addr, snapshot)
             {
@@ -6132,7 +6209,7 @@ impl PeerManager {
                     packet,
                     &[peer_id],
                     is_exit_node,
-                    not_send_to_self && !self.global_ctx.is_ip_local_virtual_ip(&ip_addr),
+                    suppress_local_delivery,
                     snapshot,
                     true,
                 ) {
@@ -6148,125 +6225,44 @@ impl PeerManager {
                 None,
                 false,
             );
-            let mut full_peers = Vec::with_capacity(sets.full_peers.len());
-            let mut unauthorized_full = false;
-            for peer_id in sets.full_peers.iter().copied() {
-                if Self::snapshot_and_current_full_ethernet_destination_is_authorized_from_snapshot(
-                    origin_auth_snapshot,
-                    snapshot,
-                    peer_id,
-                    self.my_peer_id,
-                    &self.global_ctx,
-                ) {
-                    full_peers.push(peer_id);
-                } else {
-                    unauthorized_full = true;
-                }
-            }
-            if unauthorized_full {
-                errors.push(Error::RouteError(Some(
-                    "complete Ethernet destination is not an authorized bridge".to_string(),
-                )));
-            }
-            let compact_peers = sets.compact_peers;
-            if compact_peers.is_empty() && full_peers.is_empty() {
-                continue;
-            }
-
-            let mut pending_packet = Some(packet);
-            let mut full_packet = None;
-            if !full_peers.is_empty() {
-                let direct_full_peer =
-                    if full_peers.len() == 1 && !sets.is_multicast && !sets.is_broadcast {
-                        Some(full_peers[0])
-                    } else {
-                        None
-                    };
-                let source_packet = if compact_peers.is_empty() {
-                    pending_packet
-                        .take()
-                        .expect("the full-only branch owns the accepted IP packet")
-                } else {
-                    pending_packet
-                        .as_ref()
-                        .expect("the compact branch retains the accepted IP packet")
-                        .clone()
-                };
-                let mut frame = source_packet;
-                Self::ensure_ethernet_headroom(&mut frame)?;
-                self.prepare_hybrid_full_ethernet_frame(&mut frame, direct_full_peer)?;
-                frame.fill_peer_manager_hdr(self.my_peer_id, 0, PacketType::Ethernet as u8);
-                frame
-                    .mut_peer_manager_header()
-                    .unwrap()
-                    .set_hybrid_ip_ethernet(true);
-                full_packet = Some(frame);
-            }
-            let recipient_count = compact_peers.len().saturating_add(full_peers.len());
-            let compact_bytes = pending_packet.as_ref().map_or(0, |packet| {
-                packet.buf_len().saturating_mul(compact_peers.len())
-            });
-            let full_bytes = full_packet.as_ref().map_or(0, |packet| {
-                packet.buf_len().saturating_mul(full_peers.len())
-            });
-            if Self::hybrid_delivery_requires_fanout_budget(
-                sets.is_multicast,
-                sets.is_broadcast,
-                sets.bridge_fallback,
-                compact_peers.len(),
-                full_peers.len(),
-            ) && !self.reserve_fanout_output_bytes(
-                compact_bytes.saturating_add(full_bytes),
-                recipient_count,
-            ) {
-                errors.push(Error::L2FloodRateLimited);
-                continue;
-            }
-            let mark_recent = !sets.is_multicast && !sets.is_broadcast && !sets.bridge_fallback;
-            if !compact_peers.is_empty() {
-                let compact_packet = pending_packet
-                    .take()
-                    .expect("the compact branch owns the accepted IP packet");
-                if let Err(error) = self.append_hybrid_ordered_peer_packets(
-                    &mut compact_batches,
-                    compact_packet,
-                    &compact_peers,
-                    sets.is_exit_node,
-                    not_send_to_self && !self.global_ctx.is_ip_local_virtual_ip(&ip_addr),
-                    snapshot,
-                    mark_recent,
-                ) {
-                    errors.push(error);
-                }
-            }
-            if let Some(full_packet) = full_packet
-                && let Err(error) = self.append_hybrid_ordered_peer_packets(
-                    &mut full_batches,
-                    full_packet,
-                    &full_peers,
-                    sets.is_exit_node,
-                    not_send_to_self && !self.global_ctx.is_ip_local_virtual_ip(&ip_addr),
-                    snapshot,
-                    mark_recent,
-                )
-            {
-                errors.push(error);
-            }
+            let is_multicast = sets.is_multicast;
+            let is_broadcast = sets.is_broadcast;
+            self.dispatch_hybrid_recipient_sets(
+                packet,
+                sets,
+                suppress_local_delivery,
+                origin_auth_snapshot,
+                snapshot,
+                &mut compact_batches,
+                &mut full_batches,
+                &mut errors,
+                |mut frame, full_peers| {
+                    let direct_full_peer =
+                        if full_peers.len() == 1 && !is_multicast && !is_broadcast {
+                            Some(full_peers[0])
+                        } else {
+                            None
+                        };
+                    Self::ensure_ethernet_headroom(&mut frame)?;
+                    self.prepare_hybrid_full_ethernet_frame(&mut frame, direct_full_peer)?;
+                    frame.fill_peer_manager_hdr(self.my_peer_id, 0, PacketType::Ethernet as u8);
+                    frame
+                        .mut_peer_manager_header()
+                        .unwrap()
+                        .set_hybrid_ip_ethernet(true);
+                    Ok(frame)
+                },
+            )?;
         }
 
-        if !compact_batches.batches.is_empty() {
-            self.send_ordered_peer_batches(compact_batches, &mut errors, None)
-                .await?;
-        }
-        if !full_batches.batches.is_empty() {
-            self.send_ordered_peer_batches(full_batches, &mut errors, Some(&descriptor))
-                .await?;
-        }
-        match errors.len() {
-            0 => Ok(()),
-            1 => Err(errors.pop().expect("one hybrid IP delivery error exists")),
-            _ => Err(anyhow::anyhow!("hybrid IP batch delivery failed: {errors:?}").into()),
-        }
+        self.finish_hybrid_batch_delivery(
+            compact_batches,
+            full_batches,
+            &descriptor,
+            errors,
+            "hybrid IP batch delivery failed",
+        )
+        .await
     }
 
     async fn run_clean_peer_without_conn_routine(&self) {

@@ -91,7 +91,7 @@ fn select_stun_bind_addrs<'a>(
     ranked.into_iter().map(|(_, addr)| addr).collect()
 }
 
-fn stun_bind_addrs(
+async fn stun_bind_addrs(
     policy: &UnderlayPolicy,
     ipv6: bool,
     port: u16,
@@ -105,7 +105,10 @@ fn stun_bind_addrs(
         return Ok(vec![SocketAddr::new(ip, port)]);
     }
 
-    let interfaces = NetworkInterface::show().map_err(|error| anyhow::anyhow!(error))?;
+    let interfaces = tokio::task::spawn_blocking(NetworkInterface::show)
+        .await
+        .map_err(|error| anyhow::anyhow!(error))?
+        .map_err(|error| anyhow::anyhow!(error))?;
     let candidates = interfaces.iter().flat_map(|interface| {
         interface
             .addr
@@ -1244,7 +1247,7 @@ impl StunInfoCollectorTrait for StunInfoCollector {
 
     async fn get_udp_port_mapping(&self, local_port: u16) -> Result<SocketAddr, Error> {
         let policy = self.underlay_policy.load_full();
-        for bind_addr in stun_bind_addrs(&policy, false, local_port)? {
+        for bind_addr in stun_bind_addrs(&policy, false, local_port).await? {
             let Ok(udp) = UdpSocket::bind(bind_addr).await else {
                 continue;
             };
@@ -1384,7 +1387,7 @@ impl StunInfoCollectorTrait for StunInfoCollector {
         }
 
         let policy = self.underlay_policy.load_full();
-        let bind_addrs = stun_bind_addrs(&policy, false, local_port)?;
+        let bind_addrs = stun_bind_addrs(&policy, false, local_port).await?;
         for server in stun_servers.iter() {
             if !policy.allows_remote(server.ip()) {
                 continue;
@@ -1507,7 +1510,7 @@ impl StunInfoCollector {
         } else {
             servers.to_vec()
         };
-        let Ok(bind_addrs) = stun_bind_addrs(&underlay_policy, true, 0) else {
+        let Ok(bind_addrs) = stun_bind_addrs(&underlay_policy, true, 0).await else {
             return None;
         };
         let mut ips = HostResolverIter::new(hosts, 10, true);
@@ -1558,7 +1561,7 @@ impl StunInfoCollector {
                     let udp_detector = UdpNatTypeDetector::new(udp_servers, 1)
                         .with_underlay_policy(policy.clone());
                     let mut udp_ret = Err(Error::NotFound);
-                    if let Ok(bind_addrs) = stun_bind_addrs(&policy, false, 0) {
+                    if let Ok(bind_addrs) = stun_bind_addrs(&policy, false, 0).await {
                         for bind_addr in bind_addrs {
                             let Ok(socket) = UdpSocket::bind(bind_addr).await else {
                                 continue;
@@ -1637,7 +1640,7 @@ impl StunInfoCollector {
                     let policy = underlay_policy.load_full();
                     let tcp_detector = TcpNatTypeDetector::new(tcp_servers, 1)
                         .with_underlay_policy(policy.clone());
-                    let tcp_ret = match stun_bind_addrs(&policy, false, 0) {
+                    let tcp_ret = match stun_bind_addrs(&policy, false, 0).await {
                         Ok(bind_addrs) => {
                             tcp_detector
                                 .detect_nat_type_with_bind_addrs(0, &bind_addrs)

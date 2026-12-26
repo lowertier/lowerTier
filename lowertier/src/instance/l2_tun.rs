@@ -416,6 +416,40 @@ pub(crate) fn prepare_ip_frame(
     prepare_ip_frame_with_ipv4_prefix(frame, source_peer_id, destination_peer_id, None)
 }
 
+/// Encode a 14-byte Ethernet II header (`dst`, `src`, big-endian `ether_type`).
+#[inline]
+pub(crate) fn encode_ethernet_header(
+    destination_mac: [u8; 6],
+    source_mac: [u8; 6],
+    ether_type: u16,
+) -> [u8; ETHERNET_HEADER_LEN] {
+    let mut header = [0_u8; ETHERNET_HEADER_LEN];
+    header[..6].copy_from_slice(&destination_mac);
+    header[6..12].copy_from_slice(&source_mac);
+    header[12..14].copy_from_slice(&ether_type.to_be_bytes());
+    header
+}
+
+/// Fast synchronous precheck for Linux TAP frames: returns `false` for plain untagged
+/// IPv4/IPv6 data traffic (TCP/UDP/etc.) that can never be ARP, NDP, IGMP, or MLD.
+#[inline]
+pub(crate) fn frame_may_need_hybrid_control(frame: &[u8]) -> bool {
+    if frame.len() < ETHERNET_HEADER_LEN {
+        return false;
+    }
+    match [frame[12], frame[13]] {
+        // IPv4: only IGMP (protocol 2) updates hybrid multicast membership.
+        [0x08, 0x00] => frame.get(ETHERNET_HEADER_LEN + 9) == Some(&2),
+        // IPv6: only ICMPv6 (58) or extension headers that can carry MLD/NDP (0, 43, 60).
+        [0x86, 0xdd] => matches!(
+            frame.get(ETHERNET_HEADER_LEN + 6).copied(),
+            Some(0 | 43 | 58 | 60)
+        ),
+        // ARP, VLAN-tagged (0x8100/0x88a8), or any other frame goes through full inspection.
+        _ => true,
+    }
+}
+
 pub(crate) fn prepare_ip_frame_with_ipv4_prefix(
     frame: &mut [u8],
     source_peer_id: u32,
@@ -440,9 +474,8 @@ pub(crate) fn prepare_ip_frame_with_ipv4_prefix(
         ipv4_prefix,
     )
     .ok_or(L2TunError::FrameTooShort)?;
-    frame[..6].copy_from_slice(&destination);
-    frame[6..12].copy_from_slice(&encode_peer_mac(source_peer_id));
-    frame[12..14].copy_from_slice(&(ether_type as u16).to_be_bytes());
+    let header = encode_ethernet_header(destination, encode_peer_mac(source_peer_id), ether_type as u16);
+    frame[..ETHERNET_HEADER_LEN].copy_from_slice(&header);
     Ok(())
 }
 
