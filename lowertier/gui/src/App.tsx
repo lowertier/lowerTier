@@ -1,4 +1,4 @@
-import { For, Match, Show, Switch, createEffect, createSignal, on } from "solid-js";
+import { For, Match, Show, Switch, createEffect, createSignal, onSettled } from "solid-js";
 import { hasKey, saveKey } from "./api";
 import { Dialog, Segmented } from "./components/controls";
 import { Mark } from "./components/icons";
@@ -66,21 +66,17 @@ function RemoteDialog(props: {
   defaultTarget: string;
   onClose: () => void;
 }) {
-  const [target, setTarget] = createSignal(selection().remote ?? "");
-  const [secret, setSecret] = createSignal(remoteSecret());
-  let close: () => void = props.onClose;
+  const [target, setTarget] = createSignal(() => selection().remote ?? "");
+  const [secret, setSecret] = createSignal(() => remoteSecret());
   const aliases = () => Object.entries(props.keys).sort(([a], [b]) => a.localeCompare(b));
   const choose = (nextTarget?: string, label?: string) => {
     selectRemote(nextTarget, label, secret());
-    close();
+    props.onClose();
   };
   return (
     <Dialog title="Manage another node" onClose={props.onClose}>
       <form
         class="edit-form"
-        ref={(form) => {
-          close = () => (form.closest("dialog") as HTMLDialogElement | null)?.close();
-        }}
         onSubmit={(event) => {
           event.preventDefault();
           choose(target().trim(), target().trim());
@@ -167,13 +163,13 @@ function RemoteDialog(props: {
               type="button"
               onClick={() => {
                 updateRemoteSecret(secret());
-                close();
+                props.onClose();
               }}
             >
               Update phrase only
             </button>
           </Show>
-          <button type="button" class="link" onClick={() => close()}>
+          <button type="button" class="link" onClick={props.onClose}>
             Cancel
           </button>
         </div>
@@ -201,23 +197,31 @@ export default function App() {
 
   // Configuration belongs to the selected daemon: reload it when the daemon or instance changes.
   createEffect(
-    on(
-      () => [selection(), snapshot()?.instance, snapshot() != null],
-      () => {
-        if (snapshot()) loadConfig();
-      },
-      { defer: false },
-    ),
+    () => [selection(), snapshot()?.instance, snapshot() != null] as const,
+    ([, , hasSnap]) => {
+      if (hasSnap) loadConfig();
+    },
   );
-  createEffect(on(selection, () => setSelected(undefined), { defer: true }));
-  createEffect(() => {
-    if (!selection().remote && config()) {
+  createEffect(() => selection(), () => setSelected(undefined), { defer: true });
+  createEffect(
+    () => {
+      if (selection().remote || !config()) return null;
       const keys = configured("control.keys");
-      setLocalControlKeys(keys && typeof keys === "object" ? { ...(keys as Record<string, string>) } : {});
-      setLocalControlDefault((configured("control.default") as string | undefined) ?? "");
-    }
+      return {
+        keys: keys && typeof keys === "object" ? { ...(keys as Record<string, string>) } : {},
+        defaultTarget: (configured("control.default") as string | undefined) ?? "",
+      };
+    },
+    (local) => {
+      if (local) {
+        setLocalControlKeys(local.keys);
+        setLocalControlDefault(local.defaultTarget);
+      }
+    },
+  );
+  onSettled(() => {
+    if (hasKey) loadSchema();
   });
-  if (hasKey) loadSchema();
 
   const node = () => snapshot()?.node?.node;
   const current = () => nodes().find((item) => (selection().node ? item.portal === selection().node : item.default));
@@ -226,7 +230,7 @@ export default function App() {
 
   return (
     <Show when={hasKey} fallback={<Lock />}>
-      <div class="shell" classList={{ "sheet-open": place().view === "machines" && selected() != null }}>
+      <div class={["shell", { "sheet-open": place().view === "machines" && selected() != null }]}>
         <header class="top">
           <div class="top-row">
             <a
@@ -265,7 +269,7 @@ export default function App() {
               </button>
               <span class="where">
                 <b>{node()?.hostname || selection().remoteLabel || current()?.name || "No node"}</b>
-                <span class="live" classList={{ down: error() != null }}>
+                <span class={["live", { down: error() != null }]}>
                   <Show when={!error()} fallback={"disconnected"}>
                     {sampledAt() ? `${selection().remote ? "remote · " : ""}updated ${ago(now() - sampledAt())} ago` : "connecting"}
                   </Show>
@@ -392,7 +396,7 @@ export default function App() {
         </Show>
         <Show when={notice()}>
           {(message) => (
-            <div class="notice" classList={{ bad: message().error }} role="status">
+            <div class={["notice", { bad: message().error }]} role="status">
               {message().text}
             </div>
           )}

@@ -1,15 +1,14 @@
 import { For, Show, createSignal } from "solid-js";
 import { busy, configured, linkCosts, pathsConfigured, savePaths, setLinkCost, type PathConfig, type PathStageConfig } from "../config";
 import { LayersEditor, PathStatusView } from "../components/paths";
-import { Segmented } from "../components/controls";
+import { Copy, Segmented, Sheet, Spark } from "../components/controls";
 import Chart from "../components/Chart";
 import { ago, bytes, latency, loss, rate, NONE } from "../format";
 import { noteFor } from "../notes";
 import { sanitizeHops } from "../routeLoops";
 import { history, machines, now, peerName, selectRemote, selfId, snapshot, tick, type PeerRow } from "../store";
 import { retentionLabel } from "../retention";
-import { Copy, Spark } from "../components/controls";
-import { Arrow, CloseGlyph } from "../components/icons";
+import { Arrow } from "../components/icons";
 import { SELF, bareAddress } from "./Machines";
 import type { Doc } from "../api";
 
@@ -195,25 +194,23 @@ export default function PeerDetail(props: { id: number; onClose: () => void; onE
   const address = () => bareAddress(props.id === SELF ? node().ipv4_addr ?? "" : row()?.address ?? "");
 
   return (
-    <aside class="sheet" aria-label={`${title()} details`}>
-      <header class="sheet-head">
-        <div>
-          <h2>{title()}</h2>
-          <p class="sub">
-            <Show when={props.id !== SELF && row() && row()!.name !== row()!.hostname}>{row()!.hostname} · </Show>
-            <Show when={address()} fallback={"no address"}>
-              <span class="mono">{address()}</span>
-            </Show>
-            <Show when={props.id === SELF ? node().ipv6_addr : row()?.addressV6}>
-              {" · "}
-              <span class="mono">{props.id === SELF ? node().ipv6_addr : row()?.addressV6}</span>
-            </Show>
-          </p>
-        </div>
-        <button type="button" class="icon-button" aria-label="Close details" onClick={props.onClose}>
-          <CloseGlyph />
-        </button>
-      </header>
+    <Sheet
+      title={title()}
+      label={`${title()} details`}
+      onClose={props.onClose}
+      subtitle={
+        <p class="sub">
+          <Show when={props.id !== SELF && row() && row()!.name !== row()!.hostname}>{row()!.hostname} · </Show>
+          <Show when={address()} fallback={"no address"}>
+            <span class="mono">{address()}</span>
+          </Show>
+          <Show when={props.id === SELF ? node().ipv6_addr : row()?.addressV6}>
+            {" · "}
+            <span class="mono">{props.id === SELF ? node().ipv6_addr : row()?.addressV6}</span>
+          </Show>
+        </p>
+      }
+    >
       <Show when={props.id !== SELF} fallback={<SelfDetail />}>
         <Show when={row()} fallback={<p class="empty">This machine left the network.</p>}>
           {(peer) => (
@@ -265,7 +262,7 @@ export default function PeerDetail(props: { id: number; onClose: () => void; onE
                 </div>
                 <div>
                   <dt>Loss</dt>
-                  <dd classList={{ bad: (peer().loss ?? 0) >= 10_000 }}>{loss(peer().loss)}</dd>
+                  <dd class={{ bad: (peer().loss ?? 0) >= 10_000 }}>{loss(peer().loss)}</dd>
                 </div>
                 <div>
                   <dt>In</dt>
@@ -322,7 +319,7 @@ export default function PeerDetail(props: { id: number; onClose: () => void; onE
                   <ul class="conns">
                     <For each={(peer().raw.conns ?? []) as Doc[]}>
                       {(conn) => (
-                        <li classList={{ closed: conn.is_closed }}>
+                        <li class={{ closed: !!conn.is_closed }}>
                           <b>{conn.tunnel?.tunnel_type ?? "?"}</b>
                           <span class="mono">{conn.tunnel?.remote_addr?.url ?? NONE}</span>
                           <span class="sub">
@@ -345,6 +342,8 @@ export default function PeerDetail(props: { id: number; onClose: () => void; onE
                   <dd>{peer().nat || "unknown"}</dd>
                   <dt>Version</dt>
                   <dd>{peer().version || "unknown"}</dd>
+                  <dt>Retention</dt>
+                  <dd>{retentionLabel(peer().retention)}</dd>
                   <dt>Session</dt>
                   <dd>{peer().secure ? "end-to-end session ready" : "no end-to-end session"}</dd>
                 </dl>
@@ -354,6 +353,6 @@ export default function PeerDetail(props: { id: number; onClose: () => void; onE
           )}
         </Show>
       </Show>
-    </aside>
+    </Sheet>
   );
 }

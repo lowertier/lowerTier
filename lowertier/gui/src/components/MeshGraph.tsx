@@ -124,22 +124,22 @@ export default function MeshGraph(props: Props) {
       <Show when={props.peers.length > 0} fallback={<p class="empty">No peers in the mesh yet.</p>}>
         <svg viewBox="0 0 760 360" class="mesh-svg" role="img" aria-label="Mesh topology graph">
           <g class="mesh-edges">
-            <For each={layout().edges}>
+            <For each={layout().edges} keyed={(edge) => edge.peerId}>
               {(edge) => {
-                const isActive = () => active() === edge.peerId;
-                const mx = (edge.fromX + edge.toX) / 2;
-                const my = (edge.fromY + edge.toY) / 2;
+                const isActive = () => active() === edge().peerId;
+                const mx = () => (edge().fromX + edge().toX) / 2;
+                const my = () => (edge().fromY + edge().toY) / 2;
                 return (
-                  <g classList={{ "mesh-edge-active": isActive() }}>
+                  <g class={{ "mesh-edge-active": isActive() }}>
                     <line
-                      x1={edge.fromX}
-                      y1={edge.fromY}
-                      x2={edge.toX}
-                      y2={edge.toY}
-                      class={edge.relayed ? "edge-relayed" : "edge-direct"}
+                      x1={edge().fromX}
+                      y1={edge().fromY}
+                      x2={edge().toX}
+                      y2={edge().toY}
+                      class={edge().relayed ? "edge-relayed" : "edge-direct"}
                     />
-                    <Show when={edge.label && (isActive() || props.peers.length <= 8)}>
-                      <text x={mx} y={my - 4} class="edge-label">{edge.label}</text>
+                    <Show when={edge().label && (isActive() || props.peers.length <= 8)}>
+                      <text x={mx()} y={my() - 4} class="edge-label">{edge().label}</text>
                     </Show>
                   </g>
                 );
@@ -147,32 +147,38 @@ export default function MeshGraph(props: Props) {
             </For>
           </g>
           <g class="mesh-nodes">
-            <For each={layout().nodes}>
-              {([id, node]) => (
-                <g
-                  class="mesh-node"
-                  classList={{
-                    "node-self": node.isSelf,
-                    "node-direct": !node.isSelf && node.direct,
-                    "node-relayed": !node.isSelf && !node.direct,
-                    "node-hub": node.isRelayHub,
-                    "node-hover": active() === id,
-                  }}
-                  transform={`translate(${node.x}, ${node.y})`}
-                  onMouseEnter={() => setHovered(id)}
-                  onMouseLeave={() => setHovered(null)}
-                  onClick={() => node.row && props.onOpenPeer(node.row.id)}
-                >
-                  <circle r={node.isSelf ? 18 : node.isRelayHub ? 15 : 12} />
-                  <text y={node.isSelf ? -24 : -18} class="node-title">{node.label}</text>
-                  <text y={node.isSelf ? 30 : 24} class="node-sub">{node.sublabel}</text>
-                  <Show when={node.subnets.length > 0}>
-                    <text y={node.isSelf ? 42 : 36} class="node-subnets">
-                      {node.subnets.slice(0, 2).join(", ")}{node.subnets.length > 2 ? ` +${node.subnets.length - 2}` : ""}
-                    </text>
-                  </Show>
-                </g>
-              )}
+            <For each={layout().nodes} keyed={([id]) => id}>
+              {(entry) => {
+                const id = () => entry()[0];
+                const node = () => entry()[1];
+                return (
+                  <g
+                    class={[
+                      "mesh-node",
+                      {
+                        "node-self": node().isSelf,
+                        "node-direct": !node().isSelf && node().direct,
+                        "node-relayed": !node().isSelf && !node().direct,
+                        "node-hub": node().isRelayHub,
+                        "node-hover": active() === id(),
+                      },
+                    ]}
+                    transform={`translate(${node().x}, ${node().y})`}
+                    onMouseEnter={() => setHovered(id())}
+                    onMouseLeave={() => setHovered(null)}
+                    onClick={() => node().row && props.onOpenPeer(node().row!.id)}
+                  >
+                    <circle r={node().isSelf ? 18 : node().isRelayHub ? 15 : 12} />
+                    <text y={node().isSelf ? -24 : -18} class="node-title">{node().label}</text>
+                    <text y={node().isSelf ? 30 : 24} class="node-sub">{node().sublabel}</text>
+                    <Show when={node().subnets.length > 0}>
+                      <text y={node().isSelf ? 42 : 36} class="node-subnets">
+                        {node().subnets.slice(0, 2).join(", ")}{node().subnets.length > 2 ? ` +${node().subnets.length - 2}` : ""}
+                      </text>
+                    </Show>
+                  </g>
+                );
+              }}
             </For>
           </g>
         </svg>

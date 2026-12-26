@@ -1,4 +1,4 @@
-import { Index, Show, createMemo, createSignal } from "solid-js";
+import { For, Show, createMemo, createSignal } from "solid-js";
 import { Copy, Menu, Segmented, Spark, copyText } from "../components/controls";
 import { LinkGlyph, MoreGlyph } from "../components/icons";
 import { configured, say } from "../config";
@@ -59,13 +59,14 @@ export default function Machines(props: {
     return filter() === "all" && (!text || `${node().hostname ?? ""} ${node().ipv4_addr ?? ""}`.toLowerCase().includes(text));
   };
   const direct = () => peers().filter((row) => row.direct).length;
+  const offlineCount = () => machines().filter((row) => !row.online).length;
   const needing = () => machines().filter(attention).length;
   const totalIn = () => peers().reduce((sum, row) => sum + row.rx, 0);
   const totalOut = () => peers().reduce((sum, row) => sum + row.tx, 0);
   const mid = () => median(peers().flatMap((row) => (row.rtt != null ? [row.rtt] : [])));
 
   const sortHeader = (key: Sort, label: string, numeric = false) => (
-    <th scope="col" classList={{ num: numeric }} aria-sort={sort() === key ? (key === "traffic" ? "descending" : "ascending") : "none"}>
+    <th scope="col" class={{ num: numeric }} aria-sort={sort() === key ? (key === "traffic" ? "descending" : "ascending") : "none"}>
       <button type="button" class="sort" onClick={() => setSort(key)}>
         {label}
       </button>
@@ -98,7 +99,12 @@ export default function Machines(props: {
       <dl class="summary" aria-label="Network summary">
         <div>
           <dt>Machines</dt>
-          <dd>{snapshot() ? machines().length + 1 : NONE}<span class="of"> · {machines().filter((row) => !row.online).length} offline</span></dd>
+          <dd>
+            {snapshot() ? machines().length + 1 : NONE}
+            <Show when={offlineCount() > 0}>
+              <span class="of"> · {offlineCount()} offline</span>
+            </Show>
+          </dd>
         </div>
         <div>
           <dt>Direct</dt>
@@ -108,7 +114,7 @@ export default function Machines(props: {
           </dd>
         </div>
         <div>
-          <dt>Median round trip</dt>
+          <dt>Median RTT</dt>
           <dd>{latency(mid())}</dd>
         </div>
         <div>
@@ -117,20 +123,20 @@ export default function Machines(props: {
             {rate(totalIn())} <span class="of">in</span> · {rate(totalOut())} <span class="of">out</span>
           </dd>
         </div>
-        <div classList={{ warn: needing() > 0 }}>
-          <dt>Needs attention</dt>
-          <dd>
-            <Show when={needing()} fallback={"None"}>
+        <Show when={needing() > 0}>
+          <div class="warn">
+            <dt>Needs attention</dt>
+            <dd>
               <button type="button" class="link" onClick={() => setFilter("attention")}>
                 {needing()} {needing() === 1 ? "machine" : "machines"}
               </button>
-            </Show>
-          </dd>
-        </div>
+            </dd>
+          </div>
+        </Show>
       </dl>
 
       <div class="toolbar">
-        <input type="search" class="search" placeholder="Search by name, address, note, version" aria-label="Search machines" value={query()} onInput={(event) => setQuery(event.currentTarget.value)} />
+        <input type="search" class="search" placeholder="Search machines…" aria-label="Search machines" value={query()} onInput={(event) => setQuery(event.currentTarget.value)} />
         <Segmented label="Show" values={FILTERS.map((value) => FILTER_LABEL[value])} value={FILTER_LABEL[filter()]} onChange={(label) => setFilter(FILTERS.find((value) => FILTER_LABEL[value] === label) ?? "all")} />
         <span class="spacer" />
         <button type="button" class="primary" onClick={props.onAdd}>
@@ -148,7 +154,6 @@ export default function Machines(props: {
               {sortHeader("rtt", "Round trip", true)}
               {sortHeader("traffic", "Traffic", true)}
               <th scope="col">Version</th>
-              <th scope="col">Last online</th>
               <th scope="col">
                 <span class="sr-only">Actions</span>
               </th>
@@ -156,11 +161,13 @@ export default function Machines(props: {
           </thead>
           <tbody>
             <Show when={showSelf() && snapshot()}>
-              <tr class="self" classList={{ selected: props.selected === SELF }} tabindex="0" onClick={() => open(SELF)} onKeyDown={rowKeys(SELF)}>
+              <tr class={["self", { selected: props.selected === SELF }]} tabindex="0" onClick={() => open(SELF)} onKeyDown={rowKeys(SELF)}>
                 <td>
                   <div class="who">
-                    <b>{node().hostname || "This machine"}</b>
-                    <span class="sub">This machine</span>
+                    <span class="who-name">
+                      <b>{node().hostname || "This machine"}</b>
+                      <span class="pill local">This machine</span>
+                    </span>
                   </div>
                 </td>
                 <td>
@@ -178,14 +185,15 @@ export default function Machines(props: {
                 </td>
                 <td class="num sub">{NONE}</td>
                 <td class="num">
-                  <span class="traffic">
-                    {rate(totalIn())}
-                    <span class="sub">{rate(totalOut())}</span>
-                  </span>
+                  <Show when={totalIn() > 0 || totalOut() > 0} fallback={<span class="sub">{NONE}</span>}>
+                    <span class="traffic">
+                      {rate(totalIn())}
+                      <span class="sub">{rate(totalOut())}</span>
+                    </span>
+                  </Show>
                 </td>
-                <td class="mono-ish">{node().version || NONE}</td>
-                <td>Online</td>
-                <td class="actions">
+                <td class="mono-ish sub">{node().version || NONE}</td>
+                <td class="actions" onClick={(event) => event.stopPropagation()}>
                   <Menu
                     label="Actions for this machine"
                     items={[
@@ -200,18 +208,26 @@ export default function Machines(props: {
                 </td>
               </tr>
             </Show>
-            <Index each={rows()}>
+            <For each={rows()} keyed={false}>
               {(row) => {
                 const note = () => noteFor(row().key);
                 const older = () => olderVersion(row().version, localVersion());
+                const activeTraffic = () => row().online && (row().rx > 0 || row().tx > 0);
                 return (
-                  <tr classList={{ selected: props.selected === row().id, offline: !row().online }} tabindex="0" onClick={() => open(row().id)} onKeyDown={rowKeys(row().id)}>
+                  <tr
+                    class={{ selected: props.selected === row().id, offline: !row().online }}
+                    tabindex="0"
+                    onClick={() => open(row().id)}
+                    onKeyDown={(event) => rowKeys(row().id)(event)}
+                  >
                     <td>
                       <div class="who">
                         <b>{row().name}</b>
-                        <span class="sub">{retentionLabel(row().retention)}</span>
                         <Show when={row().name !== row().hostname}>
                           <span class="sub">{row().hostname}</span>
+                        </Show>
+                        <Show when={!row().online}>
+                          <span class="sub">{retentionLabel(row().retention)}</span>
                         </Show>
                         <Show when={note()?.text}>
                           <span class="note" title={note()!.text}>
@@ -228,43 +244,62 @@ export default function Machines(props: {
                       </Show>
                     </td>
                     <td>
-                      <span class="link-cell" classList={{ relayed: !row().direct }}>
+                      <span class={["link-cell", { relayed: row().online && !row().direct }]}>
                         <LinkGlyph kind={row().direct ? "direct" : row().via != null ? "relayed" : "down"} />
-                        <Show when={row().direct} fallback={<span>{!row().online ? "Offline" : row().via != null ? `via ${peerName(row().via!)}` : "no route"}</span>}>
-                          <span>
-                            direct <span class="sub">{row().transport}</span>
+                        <Show
+                          when={row().direct}
+                          fallback={
+                            <Show
+                              when={row().online}
+                              fallback={
+                                <span class="sub">
+                                  Offline ·{" "}
+                                  <time datetime={new Date(row().lastSeen ?? 0).toISOString()} title={new Date(row().lastSeen ?? 0).toLocaleString()}>
+                                    {ago(Math.max(0, now() - (row().lastSeen ?? now())))} ago
+                                  </time>
+                                </span>
+                              }
+                            >
+                              <span>{row().via != null ? `via ${peerName(row().via!)}` : "no route"}</span>
+                            </Show>
+                          }
+                        >
+                          <span class="conn-meta">
+                            <span>
+                              direct <span class="sub">{row().transport}</span>
+                            </span>
+                            <Show when={row().hasIpv6}>
+                              <span class="pill family-ipv6 compact">v6</span>
+                            </Show>
                           </span>
                         </Show>
                       </span>
                     </td>
                     <td class="num">
-                      <span class="rtt">
-                        <Spark values={(tick(), history.get(row().id)?.rtt ?? [])} />
-                        <span>{latency(row().rtt)}</span>
-                      </span>
-                      <Show when={(row().loss ?? 0) > 0}>
-                        <span class="sub" classList={{ bad: (row().loss ?? 0) >= LOSSY }}>
-                          {loss(row().loss)} loss
+                      <Show when={row().online} fallback={<span class="sub">{NONE}</span>}>
+                        <span class="rtt">
+                          <Spark values={(tick(), history.get(row().id)?.rtt ?? [])} />
+                          <span>{latency(row().rtt)}</span>
                         </span>
+                        <Show when={(row().loss ?? 0) > 0}>
+                          <span class={["sub", { bad: (row().loss ?? 0) >= LOSSY }]}>
+                            {loss(row().loss)} loss
+                          </span>
+                        </Show>
                       </Show>
                     </td>
                     <td class="num">
-                      <span class="traffic">
-                        {row().online ? rate(row().rx) : NONE}
-                        <span class="sub">{row().online ? rate(row().tx) : NONE}</span>
-                      </span>
-                    </td>
-                    <td classList={{ warn: older() }} title={older() ? "Older than this machine" : undefined}>
-                      {row().version || NONE}
-                    </td>
-                    <td>
-                      <Show when={!row().online} fallback="Online">
-                        <time dateTime={new Date(row().lastSeen ?? 0).toISOString()} title={new Date(row().lastSeen ?? 0).toLocaleString()}>
-                          {ago(Math.max(0, now() - (row().lastSeen ?? now())))} ago
-                        </time>
+                      <Show when={activeTraffic()} fallback={<span class="sub">{NONE}</span>}>
+                        <span class="traffic">
+                          {rate(row().rx)}
+                          <span class="sub">{rate(row().tx)}</span>
+                        </span>
                       </Show>
                     </td>
-                    <td class="actions">
+                    <td class={["mono-ish", { warn: older(), sub: !older() }]} title={older() ? "Older than this machine" : undefined}>
+                      {row().version || NONE}
+                    </td>
+                    <td class="actions" onClick={(event) => event.stopPropagation()}>
                       <Menu
                         label={`Actions for ${row().name}`}
                         items={[
@@ -284,7 +319,7 @@ export default function Machines(props: {
                   </tr>
                 );
               }}
-            </Index>
+            </For>
           </tbody>
         </table>
         <Show when={snapshot() && !rows().length && !showSelf()}>
@@ -302,9 +337,6 @@ export default function Machines(props: {
           <p class="empty">Connecting to the node…</p>
         </Show>
       </div>
-      <p class="table-foot">
-        Traffic shows received over sent. Offline records show the last time this node observed a route.
-      </p>
       <Show when={retention()}>{(row) => <MachineRetention row={row()} onClose={() => setRetention(undefined)} />}</Show>
     </div>
   );

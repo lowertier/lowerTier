@@ -118,7 +118,7 @@ function FamilyBindPanel(props: FamilyPanelProps) {
     <div class="bind-family-card">
       <div class="bind-family-head">
         <div class="bind-family-title">
-          <span class={`iface-badge family ${props.family}`}>{props.title}</span>
+          <span class={["pill", `family-${props.family}`]}>{props.title}</span>
           <span class="hint">
             {mode() === "automatic"
               ? "Automatic"
@@ -231,28 +231,28 @@ function FamilyBindPanel(props: FamilyPanelProps) {
         </div>
         <Show when={props.detected.length > 0}>
           <div class="iface-chips" role="group" aria-label={`Detected ${props.title} addresses`}>
-            <For each={props.detected}>
+            <For each={props.detected} keyed={(entry) => entry.ip}>
               {(entry) => {
-                const picked = () => selectedSet().has(entry.ip);
+                const picked = () => selectedSet().has(entry().ip);
                 return (
                   <button
                     type="button"
-                    class="quiet iface-chip bind-ip-chip"
-                    classList={{ selected: picked() }}
-                    aria-pressed={picked()}
+                    class={["quiet", "iface-chip", "bind-ip-chip", { selected: picked() }]}
+                    aria-pressed={picked() ? "true" : "false"}
                     onClick={() => {
-                      props.onToggle(entry.ip);
+                      const ip = entry().ip;
+                      props.onToggle(ip);
                       props.onAnnounce(
                         picked()
-                          ? `Removed ${entry.ip}.`
-                          : `Selected ${props.title} bind address ${entry.ip}.`,
+                          ? `Removed ${ip}.`
+                          : `Selected ${props.title} bind address ${ip}.`,
                       );
                     }}
                   >
                     <span class="bind-chip-mark" aria-hidden="true">{picked() ? "✓" : "+"}</span>
-                    <code class="bind-ip-code">{entry.ip}</code>
-                    <span class="iface-chip-ip">{entry.interfaceName}</span>
-                    <Show when={entry.isDefault}>
+                    <code class="bind-ip-code">{entry().ip}</code>
+                    <span class="iface-chip-ip">{entry().interfaceName}</span>
+                    <Show when={entry().isDefault}>
                       <span class="iface-badge default">default</span>
                     </Show>
                   </button>
@@ -282,7 +282,7 @@ function FamilyBindPanel(props: FamilyPanelProps) {
             value={draft()}
             aria-invalid={showError() ? "true" : "false"}
             aria-describedby={showError() ? `${hintId()} ${errorId()}` : hintId()}
-            classList={{ "input-invalid": showError() }}
+            class={{ "input-invalid": showError() }}
             onInput={(event) => {
               setDraft(event.currentTarget.value);
               if (submitted() && !event.currentTarget.value.trim()) {
@@ -339,7 +339,7 @@ export default function BindAddresses(props: Props) {
   };
 
   return (
-    <div class="row column-row" classList={{ edited: props.edited }}>
+    <div class={["row", "column-row", { edited: props.edited }]}>
       <div class="label">
         <b>Bind IP addresses</b>
         <code>underlay.addresses</code>
@@ -404,7 +404,7 @@ export default function BindAddresses(props: Props) {
         </span>
 
         <span class="row-meta">
-          <span class="applies" classList={{ pending: props.restartPending }}>
+          <span class={["applies", { pending: props.restartPending }]}>
             {props.restartPending ? "restart pending" : props.applyLabel}
           </span>
           <Show when={props.configured != null && !props.edited}>

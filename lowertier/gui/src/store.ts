@@ -27,6 +27,7 @@ export interface PeerRow {
   retention: number;
   direct: boolean;
   transport: string;
+  hasIpv6: boolean;
   /** First hop when traffic to the peer goes through another peer. */
   via?: number;
   hops: number[];
@@ -94,6 +95,7 @@ export const machines = createRoot(() => createMemo(() => {
       ...peer,
       address: ipv4(peer.raw.route?.ipv4_addr),
       addressV6: ipv6(peer.raw.route?.ipv6_addr),
+      hasIpv6: false,
       delegatedPools: ((peer.raw.route?.delegated_pools ?? []) as Doc[]),
       delegatedLeases: ((peer.raw.route?.delegated_leases ?? []) as Doc[]),
     })),
@@ -158,6 +160,20 @@ function ingest(doc: Doc, keepHistory = true) {
       .map((conn) => conn.tx_loss_ppm ?? (conn.loss_rate != null ? conn.loss_rate * 1e6 : undefined))
       .filter((value): value is number => value != null);
     const direct = conns.length > 0;
+    const protoRank = (t: string) => (t === "quic" ? 0 : t === "h2" ? 1 : t === "wss" ? 2 : 3);
+    const primaryConn = [...conns].sort((a, b) => {
+      const pa = protoRank(String(a.tunnel?.tunnel_type ?? ""));
+      const pb = protoRank(String(b.tunnel?.tunnel_type ?? ""));
+      if (pa !== pb) return pa - pb;
+      const la = Number(a.stats?.latency_us ?? Infinity);
+      const lb = Number(b.stats?.latency_us ?? Infinity);
+      return la - lb;
+    })[0];
+    const hasIpv6 = conns.some((conn) => {
+      const localUrl = String(conn.tunnel?.local_addr?.url ?? "");
+      const remoteUrl = String(conn.tunnel?.remote_addr?.url ?? "");
+      return localUrl.includes("]:") || remoteUrl.includes("]:");
+    });
     const hops = sanitizeHops((peer.path_peer_ids ?? []) as number[], selfPeerId, direct ? peer.peer_id : undefined);
     const via = selectViaPeerId({
       peerId: peer.peer_id,
@@ -183,10 +199,11 @@ function ingest(doc: Doc, keepHistory = true) {
       lastSeen: at,
       retention: Number(route.offline_retention ?? DEFAULT_RETENTION),
       direct,
-      transport: conns[0]?.tunnel?.tunnel_type ?? "",
+      transport: primaryConn?.tunnel?.tunnel_type ?? "",
+      hasIpv6,
       via,
       hops,
-      rtt: numeric(peer.rtt_us ?? (direct ? conns[0]?.stats?.latency_us : undefined)),
+      rtt: numeric(peer.rtt_us ?? (direct ? primaryConn?.stats?.latency_us : undefined)),
       loss: peer.loss_ppm ?? (lossFromConns.length ? Math.max(...lossFromConns) : undefined),
       delivery: numeric(peer.delivery_bps),
       rx,

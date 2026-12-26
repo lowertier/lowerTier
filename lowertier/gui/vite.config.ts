@@ -1,11 +1,14 @@
 import { defineConfig } from "vite";
-import solid from "vite-plugin-solid";
+import solid from "@solidjs/vite-plugin";
 
 const mobileHost = process.env.TAURI_DEV_HOST;
 
 // Fixed file names: the lowertier binary embeds index.html, app.js and app.css.
 export default defineConfig({
   plugins: [solid()],
+  optimizeDeps: {
+    exclude: ["@ui-sdk/core"],
+  },
   build: {
     target: "es2022",
     outDir: "dist",

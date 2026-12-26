@@ -1,4 +1,4 @@
-import { For, Match, Show, Switch, createMemo, createSignal, onCleanup, onMount } from "solid-js";
+import { For, Match, Show, Switch, createMemo, createSignal, onSettled } from "solid-js";
 import { parse, stringify } from "smol-toml";
 import { rpc, type Doc } from "./api";
 import { Mark } from "./components/icons";
@@ -107,10 +107,10 @@ function NetworkForm(props: { onSave: (name: string, config: string) => Promise<
 
 function MachineCard(props: { peer: PeerRow; expanded?: boolean; onClick: () => void }) {
   return <article class="device-peer">
-    <button type="button" class="device-peer-main" onClick={props.onClick} aria-expanded={props.expanded}>
+    <button type="button" class="device-peer-main" onClick={props.onClick} aria-expanded={props.expanded ? "true" : "false"}>
       <span class="device-machine-icon"><Glyph name="machines" /></span>
       <span class="device-peer-label"><b>{props.peer.name}</b><span>{props.peer.address || "No overlay address"}</span></span>
-      <span class="device-peer-state"><span classList={{ "device-direct": props.peer.direct }}>{props.peer.direct ? "Direct" : "Relayed"}</span><small>{latency(props.peer.rtt)}</small></span>
+      <span class="device-peer-state"><span class={{ "device-direct": props.peer.direct }}>{props.peer.direct ? "Direct" : "Relayed"}</span><small>{latency(props.peer.rtt)}</small></span>
     </button>
     <Show when={props.expanded}><dl class="device-detail">
       <div><dt>Transport</dt><dd>{props.peer.transport || "Relay"}</dd></div>
@@ -217,7 +217,7 @@ export default function DeviceApp() {
       if (!disposed && mine === revision && connection === status().connectionGeneration) setFailure(String(caught));
     }
   };
-  onMount(() => {
+  onSettled(() => {
     document.body.classList.add("device-mode-active");
     refresh();
     const visibility = () => {
@@ -226,14 +226,14 @@ export default function DeviceApp() {
       if (!document.hidden) void refresh();
     };
     document.addEventListener("visibilitychange", visibility);
-    onCleanup(() => {
+    return () => {
       disposed = true;
       revision++;
       window.clearTimeout(timer);
       clearSnapshot();
       document.removeEventListener("visibilitychange", visibility);
       document.body.classList.remove("device-mode-active");
-    });
+    };
   });
 
   return <div class="device-shell">
@@ -252,8 +252,8 @@ export default function DeviceApp() {
       <Switch>
         <Match when={tab() === "connect"}>
           <div class="device-overview">
-            <section class="device-connection" classList={{ online: connected() }} aria-label="VPN connection">
-              <div class="device-connection-top"><span class="device-status" classList={{ online: connected() }}><span />{labels[status().state]}</span><Glyph name="shield" /></div>
+            <section class={["device-connection", { online: connected() }]} aria-label="VPN connection">
+              <div class="device-connection-top"><span class={["device-status", { online: connected() }]}><span />{labels[status().state]}</span><Glyph name="shield" /></div>
               <button type="button" class="device-power" aria-label={running() ? "Disconnect VPN" : status().profile ? "Connect VPN" : "Add a network"} disabled={changing()} onClick={toggle}><Glyph name="connect" size={46} /></button>
               <div class="device-connection-title"><h2>{status().profile?.name || "Connect this iPhone"}</h2><p>{connected() ? visiblePeers().length ? `${visiblePeers().length} machines available` : "Looking for network members…" : status().profile ? "Ready to connect this iPhone." : "Connect your iPhone to your machines."}</p></div>
               <button type="button" class="device-connect-button" disabled={changing()} onClick={toggle}>{changing() ? `${labels[status().state]}…` : running() ? "Disconnect" : status().profile ? "Connect" : "Add a network"}<Glyph name={running() ? "connect" : "arrow"} size={18} /></button>

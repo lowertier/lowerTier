@@ -1,4 +1,5 @@
 import { For, Show, createMemo, createSignal } from "solid-js";
+import { Tabs, TabsIndicator, TabsList, TabsPanel, TabsTab } from "@ui-sdk/solid/tabs";
 import { Segmented, Switch } from "../components/controls";
 import MeshGraph from "../components/MeshGraph";
 import { LayersEditor, PathStatusView, RefSelect, isGroup, refLabel } from "../components/paths";
@@ -39,7 +40,7 @@ const TRANSIT: Record<string, string> = {
 
 function Applies(props: { path: string }) {
   return (
-    <span class="applies" classList={{ pending: restartPending(props.path) }}>
+    <span class={["applies", { pending: restartPending(props.path) }]}>
       {restartPending(props.path) ? "restart pending" : spec(props.path)?.apply ?? ""}
     </span>
   );
@@ -367,27 +368,6 @@ export default function Routing(props: { onOpenPeer: (id: number) => void }) {
     setActiveTab("routes");
   };
 
-  const selectTab = (tab: PerspectiveTab, focusEl?: HTMLElement | null) => {
-    setActiveTab(tab);
-    focusEl?.scrollIntoView({ block: "nearest", inline: "nearest" });
-  };
-
-  const onTabKeyDown = (event: KeyboardEvent) => {
-    const idx = PERSPECTIVE_TABS.findIndex((t) => t.id === activeTab());
-    if (idx < 0) return;
-    let next = idx;
-    if (event.key === "ArrowRight") next = (idx + 1) % PERSPECTIVE_TABS.length;
-    else if (event.key === "ArrowLeft") next = (idx - 1 + PERSPECTIVE_TABS.length) % PERSPECTIVE_TABS.length;
-    else if (event.key === "Home") next = 0;
-    else if (event.key === "End") next = PERSPECTIVE_TABS.length - 1;
-    else return;
-    event.preventDefault();
-    const targetTab = PERSPECTIVE_TABS[next].id;
-    const btn = document.getElementById(`routing-tab-${targetTab}`);
-    btn?.focus();
-    selectTab(targetTab, btn);
-  };
-
   interface UnifiedRouteRow {
     destination: string;
     secondary?: string;
@@ -539,38 +519,30 @@ export default function Routing(props: { onOpenPeer: (id: number) => void }) {
 
   return (
     <div class="stack">
-      <div class="perspective-tabs">
-        <div
-          class="perspective-tablist"
-          role="tablist"
-          aria-label="Routing perspectives"
-          {...({ focusgroup: "tablist nomemory" } as any)}
-          onKeyDown={onTabKeyDown}
-        >
+      <Tabs
+        class="perspective-tabs"
+        value={activeTab()}
+        onValueChange={(next) => {
+          if (next) setActiveTab(next as PerspectiveTab);
+        }}
+      >
+        <TabsList class="perspective-tablist" aria-label="Routing perspectives">
           <For each={PERSPECTIVE_TABS}>
             {(tab) => (
-              <button
-                type="button"
-                role="tab"
+              <TabsTab
+                value={tab.id}
                 id={`routing-tab-${tab.id}`}
-                aria-selected={activeTab() === tab.id ? "true" : "false"}
-                {...(activeTab() === tab.id ? { focusgroupstart: "" } : {})}
-                onClick={(event) => selectTab(tab.id, event.currentTarget)}
+                onClick={(event) => event.currentTarget.scrollIntoView({ block: "nearest", inline: "center" })}
               >
                 {tab.label}
-              </button>
+              </TabsTab>
             )}
           </For>
-        </div>
+          <TabsIndicator class="perspective-indicator" />
+        </TabsList>
 
-        <div class="perspective-panels">
-          <div
-            role="tabpanel"
-            aria-labelledby="routing-tab-overview"
-            hidden={activeTab() !== "overview" ? ("until-found" as any) : undefined}
-            on:beforematch={() => setActiveTab("overview")}
-          >
-            <div class="perspective-panel-body stack">
+        <TabsPanel value="overview" class="perspective-panel">
+          <div class="perspective-panel-body stack">
               <section class="panel">
                 <header class="panel-head">
                   <h2>Mesh topology</h2>
@@ -692,38 +664,23 @@ export default function Routing(props: { onOpenPeer: (id: number) => void }) {
                   </div>
                 </form>
               </section>
-            </div>
           </div>
+        </TabsPanel>
 
-          <div
-            role="tabpanel"
-            aria-labelledby="routing-tab-subnets"
-            hidden={activeTab() !== "subnets" ? ("until-found" as any) : undefined}
-            on:beforematch={() => setActiveTab("subnets")}
-          >
-            <div class="perspective-panel-body">
-              <SubnetsExportsPanel onSteerSubnet={steerSubnet} onOpenPeer={props.onOpenPeer} />
-            </div>
+        <TabsPanel value="subnets" class="perspective-panel">
+          <div class="perspective-panel-body">
+            <SubnetsExportsPanel onSteerSubnet={steerSubnet} onOpenPeer={props.onOpenPeer} />
           </div>
+        </TabsPanel>
 
-          <div
-            role="tabpanel"
-            aria-labelledby="routing-tab-delegation"
-            hidden={activeTab() !== "delegation" ? ("until-found" as any) : undefined}
-            on:beforematch={() => setActiveTab("delegation")}
-          >
-            <div class="perspective-panel-body">
-              <DelegationPoolsPanel onOpenPeer={props.onOpenPeer} />
-            </div>
+        <TabsPanel value="delegation" class="perspective-panel">
+          <div class="perspective-panel-body">
+            <DelegationPoolsPanel onOpenPeer={props.onOpenPeer} />
           </div>
+        </TabsPanel>
 
-          <div
-            role="tabpanel"
-            aria-labelledby="routing-tab-routes"
-            hidden={activeTab() !== "routes" ? ("until-found" as any) : undefined}
-            on:beforematch={() => setActiveTab("routes")}
-          >
-            <div class="perspective-panel-body stack">
+        <TabsPanel value="routes" class="perspective-panel">
+          <div class="perspective-panel-body stack">
               <section class="panel">
                 <header class="panel-head">
                   <h2>Paths</h2>
@@ -762,7 +719,7 @@ export default function Routing(props: { onOpenPeer: (id: number) => void }) {
                                       return (
                                         <>
                                           <Arrow />
-                                          <span class="hop" classList={{ group: singleGroup || nodes.length > 1 }}>
+                                          <span class={["hop", { group: singleGroup || nodes.length > 1 }]}>
                                             {stageLabel(stage)}
                                           </span>
                                         </>
@@ -859,37 +816,35 @@ export default function Routing(props: { onOpenPeer: (id: number) => void }) {
 
               <section class="panel">
                 <header class="panel-head">
-                  <h2>Effective routing perspective</h2>
-                  <div class="toolbar">
-                    <input
-                      type="search"
-                      class="search"
-                      placeholder="Filter CIDR, IP, or peer…"
-                      aria-label="Filter routing table"
-                      value={routeQuery()}
-                      onInput={(e) => setRouteQuery(e.currentTarget.value)}
-                    />
-                    <select
-                      aria-label="Filter by IP family"
-                      value={routeFamily()}
-                      onChange={(e) => setRouteFamily(e.currentTarget.value as "all" | "ipv4" | "ipv6")}
-                    >
-                      <option value="all">IPv4 & IPv6</option>
-                      <option value="ipv4">IPv4</option>
-                      <option value="ipv6">IPv6</option>
-                    </select>
-                    <select
-                      aria-label="Filter by route type"
-                      value={routeKind()}
-                      onChange={(e) => setRouteKind(e.currentTarget.value as "all" | "peer" | "subnet" | "delegated")}
-                    >
-                      <option value="all">All types</option>
-                      <option value="peer">Peers</option>
-                      <option value="subnet">Exported subnets</option>
-                      <option value="delegated">Delegated IPs</option>
-                    </select>
-                  </div>
+                  <h2>Routing table</h2>
+                  <span class="sub">{unifiedRoutes().length} {unifiedRoutes().length === 1 ? "route" : "routes"}</span>
                 </header>
+                <div class="toolbar panel-toolbar">
+                  <input
+                    type="search"
+                    class="search"
+                    placeholder="Filter CIDR, IP, or peer…"
+                    aria-label="Filter routing table"
+                    value={routeQuery()}
+                    onInput={(e) => setRouteQuery(e.currentTarget.value)}
+                  />
+                  <Segmented
+                    label="Filter by IP family"
+                    values={["All", "IPv4", "IPv6"]}
+                    value={routeFamily() === "all" ? "All" : routeFamily().toUpperCase()}
+                    onChange={(label) => setRouteFamily(label === "All" ? "all" : (label.toLowerCase() as "ipv4" | "ipv6"))}
+                  />
+                  <select
+                    aria-label="Filter by route type"
+                    value={routeKind()}
+                    onChange={(e) => setRouteKind(e.currentTarget.value as "all" | "peer" | "subnet" | "delegated")}
+                  >
+                    <option value="all">All types</option>
+                    <option value="peer">Peers</option>
+                    <option value="subnet">Exported subnets</option>
+                    <option value="delegated">Delegated IPs</option>
+                  </select>
+                </div>
                 <div tabindex="0" role="region" aria-labelledby="routing-perspective-caption" class="table-wrapper">
                   <table class="responsive-table routes-perspective-table">
                     <caption id="routing-perspective-caption" class="sr-only">
@@ -900,24 +855,28 @@ export default function Routing(props: { onOpenPeer: (id: number) => void }) {
                         <th scope="col">Destination</th>
                         <th scope="col">Type</th>
                         <th scope="col">Owner / Gateway</th>
-                        <th scope="col">Effective Hops</th>
+                        <th scope="col">Effective hops</th>
                         <th scope="col" class="num">Cost</th>
-                        <th scope="col">Policy / Action</th>
+                        <th scope="col">Policy</th>
                       </tr>
                     </thead>
                     <tbody>
                       <For each={unifiedRoutes()}>
                         {(item) => (
                           <tr>
-                            <th scope="row" class="mono">
-                              {item.destination}
-                              <Show when={item.secondary}>
-                                <span class="sub">{item.secondary}</span>
-                              </Show>
+                            <th scope="row">
+                              <div class="cell-stack">
+                                <span class="mono">{item.destination}</span>
+                                <Show when={item.secondary}>
+                                  <span class="sub">{item.secondary}</span>
+                                </Show>
+                              </div>
                             </th>
                             <td>
-                              <span class={`pill family-${item.family}`}>{item.family.toUpperCase()}</span>{" "}
-                              <span class="pill">{item.kind}</span>
+                              <span class="pill-group">
+                                <span class={["pill", `family-${item.family}`]}>{item.family.toUpperCase()}</span>
+                                <span class="pill">{item.kind}</span>
+                              </span>
                             </td>
                             <td>
                               <Show when={item.ownerId} fallback={<span>{item.ownerName}</span>}>
@@ -953,7 +912,7 @@ export default function Routing(props: { onOpenPeer: (id: number) => void }) {
                                   </Show>
                                 }
                               >
-                                <span classList={{ status: true, [pathStatus(item.pathIndex)?.state ?? ""]: true }}>
+                                <span class={["status", pathStatus(item.pathIndex)?.state ?? ""]}>
                                   through {(pathsConfigured()[item.pathIndex]?.layers ?? []).map(stageLabel).join(" → ") || "gateway"}
                                 </span>
                               </Show>
@@ -969,9 +928,8 @@ export default function Routing(props: { onOpenPeer: (id: number) => void }) {
                 </div>
               </section>
             </div>
-          </div>
-        </div>
-      </div>
+        </TabsPanel>
+      </Tabs>
     </div>
   );
 }

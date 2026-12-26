@@ -213,7 +213,7 @@ export function PathStatusView(props: { status?: Doc }) {
     <Show when={props.status}>
       {(status) => (
         <div class="path-status">
-          <p classList={{ state: true, [status().state]: true }}>
+          <p class={["state", status().state]}>
             {STATE_TEXT[status().state] ?? status().state}
             <Show when={status().reason}> · {status().reason}</Show>
           </p>
@@ -233,7 +233,7 @@ export function PathStatusView(props: { status?: Doc }) {
                     {(member, index) => {
                       const share = () => shares()[index()] ?? 0;
                       return (
-                        <div class="member" classList={{ unusable: !member.usable }} title={member.reason || undefined}>
+                        <div class={["member", { unusable: !member.usable }]} title={member.reason || undefined}>
                           <span class="member-name">{member.hostname || refLabel(member.ref)}</span>
                           <span class="bar" aria-hidden="true">
                             <span style={{ width: `${(share() * 100).toFixed(1)}%` }} />
@@ -253,7 +253,7 @@ export function PathStatusView(props: { status?: Doc }) {
               <ul class="chain-list">
                 <For each={chains()}>
                   {(chain) => (
-                    <li class="chain-item" classList={{ unusable: !chain.healthy }}>
+                    <li class={["chain-item", { unusable: !chain.healthy }]}>
                       <span>
                         {((chain.hops ?? []) as number[]).map(hopLabel).join(" → ")}
                       </span>

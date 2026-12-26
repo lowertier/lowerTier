@@ -1,4 +1,4 @@
-import { For, Show, createEffect, createMemo, createSignal, on, onCleanup, onMount } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, onSettled } from "solid-js";
 import { ApiError, rpc, type Doc } from "../api";
 import { Segmented } from "../components/controls";
 import { say } from "../config";
@@ -42,28 +42,26 @@ export default function Logs() {
 
   // Each daemon has its own log and cursor.
   createEffect(
-    on(
-      selection,
-      () => {
-        cursor = "";
-        setLines([]);
-        rpc("GetLogConfig")
-          .then((response) => setDaemonLevel(response.level))
-          .catch(() => setDaemonLevel(undefined));
-      },
-      { defer: true },
-    ),
+    () => selection(),
+    () => {
+      cursor = "";
+      setLines([]);
+      rpc("GetLogConfig")
+        .then((response) => setDaemonLevel(response.level))
+        .catch(() => setDaemonLevel(undefined));
+    },
+    { defer: true },
   );
 
-  onMount(() => {
+  onSettled(() => {
     read();
     rpc("GetLogConfig")
       .then((response) => setDaemonLevel(response.level))
       .catch(() => {});
-  });
-  onCleanup(() => {
-    stopped = true;
-    window.clearTimeout(timer);
+    return () => {
+      stopped = true;
+      window.clearTimeout(timer);
+    };
   });
 
   const shown = createMemo(() => {
@@ -128,7 +126,7 @@ export default function Logs() {
       <div class="panel log-box" ref={box} onWheel={() => box && setFollow(box.scrollTop + box.clientHeight >= box.scrollHeight - 4)}>
         <For each={shown()} fallback={<p class="empty">No log lines at this level.</p>}>
           {(line) => (
-            <div classList={{ line: true, [String(line.level).toLowerCase()]: true }}>
+            <div class={["line", String(line.level).toLowerCase()]}>
               <time>{clock(line.sampled_at_unix_ms)}</time>
               <span class="level">{String(line.level).toLowerCase()}</span>
               <span class="source">{line.target}</span>

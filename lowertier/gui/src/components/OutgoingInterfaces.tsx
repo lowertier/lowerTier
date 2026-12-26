@@ -375,7 +375,7 @@ export default function OutgoingInterfaces(props: Props) {
   };
 
   return (
-    <div class="row column-row" classList={{ edited: props.edited }}>
+    <div class={["row", "column-row", { edited: props.edited }]}>
       <div class="label">
         <b>Outgoing interfaces</b>
         <code>underlay.interfaces</code>
@@ -465,19 +465,21 @@ export default function OutgoingInterfaces(props: Props) {
                 const isGrabbed = () => grabbedName() === name;
                 return (
                   <li
-                    class="iface-item"
+                    class={[
+                      "iface-item",
+                      {
+                        dragging: isDragging(),
+                        grabbed: isGrabbed(),
+                      },
+                    ]}
                     data-iface={name}
-                    classList={{
-                      dragging: isDragging(),
-                      grabbed: isGrabbed(),
-                    }}
                     style={isDragging() ? { translate: `0 ${dragTranslateY()}px` } : undefined}
                   >
                     <button
                       type="button"
                       class="iface-handle"
                       aria-label={`Reorder ${name}`}
-                      aria-pressed={isGrabbed()}
+                      aria-pressed={isGrabbed() ? "true" : "false"}
                       disabled={selected().length < 2}
                       onPointerDown={(event) => startPointerDrag(event, name, index())}
                       onLostPointerCapture={() => {
@@ -623,7 +625,7 @@ export default function OutgoingInterfaces(props: Props) {
         </span>
 
         <span class="row-meta">
-          <span class="applies" classList={{ pending: props.restartPending }}>
+          <span class={["applies", { pending: props.restartPending }]}>
             {props.restartPending ? "restart pending" : props.applyLabel}
           </span>
           <Show when={props.configured != null && !props.edited}>

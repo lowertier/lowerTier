@@ -1,6 +1,6 @@
 import { For, Show, createEffect, createMemo, createSignal, createUniqueId } from "solid-js";
 import type { Doc } from "../api";
-import { Copy, Switch } from "./controls";
+import { Copy, ProgressBar, Segmented, Switch } from "./controls";
 import { RefSelect, refLabel } from "./paths";
 import {
   apply,
@@ -29,7 +29,7 @@ import { now, peerName, peers, snapshot } from "../store";
 
 function Applies(props: { path: string }) {
   return (
-    <span class="applies" classList={{ pending: restartPending(props.path) }}>
+    <span class={["applies", { pending: restartPending(props.path) }]}>
       {restartPending(props.path) ? "restart pending" : spec(props.path)?.apply ?? ""}
     </span>
   );
@@ -57,11 +57,14 @@ function ValidatedInput(props: {
   const hintId = `${props.id}-hint`;
   const errId = `${props.id}-error`;
 
-  createEffect(() => {
-    if (inputRef) {
-      inputRef.setCustomValidity(props.error);
-    }
-  });
+  createEffect(
+    () => props.error,
+    (err) => {
+      if (inputRef) {
+        inputRef.setCustomValidity(err);
+      }
+    },
+  );
 
   return (
     <div class="field-validated">
@@ -77,7 +80,10 @@ function ValidatedInput(props: {
         required={props.required}
         placeholder={props.placeholder}
         value={props.value}
-        classList={{ "user-invalid-fallback": showError(), "user-valid-fallback": touched() && props.error === "" && props.value.trim() !== "" }}
+        class={{
+          "user-invalid-fallback": showError(),
+          "user-valid-fallback": touched() && props.error === "" && props.value.trim() !== "",
+        }}
         aria-invalid={showError() ? "true" : "false"}
         aria-describedby={showError() ? `${hintId} ${errId}` : hintId}
         data-error={errId}
@@ -564,19 +570,16 @@ export function SubnetsExportsPanel(props: {
 
   return (
     <div class="stack">
-      <section class="panel settings-group">
+      <section class="panel">
         <header class="panel-head">
-          <h2>Exported & discovered subnets (IPv4 & IPv6)</h2>
+          <h2>Subnets</h2>
           <div class="row-actions">
-            <select
-              aria-label="Filter subnets by IP family"
-              value={familyFilter()}
-              onChange={(e) => setFamilyFilter(e.currentTarget.value as "all" | "ipv4" | "ipv6")}
-            >
-              <option value="all">All families</option>
-              <option value="ipv4">IPv4 only</option>
-              <option value="ipv6">IPv6 only</option>
-            </select>
+            <Segmented
+              label="Filter subnets by IP family"
+              values={["All", "IPv4", "IPv6"]}
+              value={familyFilter() === "all" ? "All" : familyFilter().toUpperCase()}
+              onChange={(label) => setFamilyFilter(label === "All" ? "all" : (label.toLowerCase() as "ipv4" | "ipv6"))}
+            />
             <Show when={editingExport() === null}>
               <button type="button" class="primary" onClick={() => setEditingExport("new")}>
                 Export subnet
@@ -587,12 +590,12 @@ export function SubnetsExportsPanel(props: {
         <p class="hint lead">
           Export local IPv4 or IPv6 LAN subnets to the mesh with optional NAT remapping and source filters. Overlapping CIDRs across peers are flagged automatically.
         </p>
-        <div class="row">
+        <div class="panel-inline-setting">
           <div class="label">
             <b>System router forwarding</b>
-            <p>Use kernel IP forwarding instead of userspace NAT proxy so LAN devices reach remote IPv4/IPv6 subnets two-way.</p>
+            <p class="hint">Use kernel IP forwarding instead of userspace NAT proxy so LAN devices reach remote IPv4/IPv6 subnets two-way.</p>
           </div>
-          <div class="control">
+          <div class="panel-head-control">
             <Switch
               label="System router forwarding"
               checked={configured("proxy.system_forward") ?? false}
@@ -646,24 +649,28 @@ export function SubnetsExportsPanel(props: {
                   const conflicts = () => ((item.conflicts ?? []) as string[]);
                   return (
                     <tr>
-                      <th scope="row" class="mono">
-                        {item.cidr}
-                        <Show when={item.mapped_cidr}>
-                          <span class="sub">→ {item.mapped_cidr}</span>
-                        </Show>
+                      <th scope="row">
+                        <div class="cell-stack">
+                          <span class="mono">{item.cidr}</span>
+                          <Show when={item.mapped_cidr}>
+                            <span class="mono sub">→ {item.mapped_cidr}</span>
+                          </Show>
+                        </div>
                       </th>
                       <td>
-                        <span class={`pill family-${item.family}`}>{String(item.family).toUpperCase()}</span>
+                        <span class={["pill", `family-${item.family}`]}>{String(item.family).toUpperCase()}</span>
                       </td>
                       <td>
                         <Show
                           when={!item.local}
                           fallback={<span class="pill local">This machine</span>}
                         >
-                          <button type="button" class="link" onClick={() => props.onOpenPeer(item.owner_peer_id)}>
-                            {peerName(item.owner_peer_id) || item.owner_hostname}
-                          </button>
-                          <span class="sub">{item.direct ? "direct" : "relayed"}</span>
+                          <div class="cell-stack">
+                            <button type="button" class="link" onClick={() => props.onOpenPeer(item.owner_peer_id)}>
+                              {peerName(item.owner_peer_id) || item.owner_hostname}
+                            </button>
+                            <span class="sub">{item.direct ? "direct" : "relayed"}</span>
+                          </div>
                         </Show>
                       </td>
                       <td>
@@ -671,7 +678,7 @@ export function SubnetsExportsPanel(props: {
                           <span class="mono sub">allow: {(item.allow as string[]).join(", ")}</span>
                         </Show>
                         <Show when={item.path_index != null}>
-                          <span class="sub"> · [[path]] #{Number(item.path_index) + 1}</span>
+                          <span class="sub"> · path #{Number(item.path_index) + 1}</span>
                         </Show>
                       </td>
                       <td>
@@ -728,9 +735,9 @@ export function SubnetsExportsPanel(props: {
         </div>
       </section>
 
-      <section class="panel settings-group">
+      <section class="panel">
         <header class="panel-head">
-          <h2>Manual route override (routes.manual)</h2>
+          <h2>Manual route filter</h2>
           <Show when={!editingManual()}>
             <button type="button" class="quiet" onClick={openManualEditor}>
               {manualRoutesConfigured().length ? "Edit manual routes" : "Restrict routes"}
@@ -839,10 +846,10 @@ export function DelegationPoolsPanel(props: {
 
   return (
     <div class="stack">
-      <section class="panel settings-group">
+      <section class="panel">
         <header class="panel-head">
-          <h2>Delegated addresses on this machine</h2>
-          <div class="control">
+          <h2>Delegated addresses</h2>
+          <div class="panel-head-control">
             <Switch
               label="Accept delegated IPs"
               checked={acceptDelegated()}
@@ -853,7 +860,7 @@ export function DelegationPoolsPanel(props: {
           </div>
         </header>
         <p class="hint lead">
-          When enabled, this machine automatically accepts IPv4/IPv6 addresses or sub-prefixes delegated to it by any providing peer (pinned static assignments or automatic pools) and installs return routes.
+          When enabled, this machine accepts IPv4/IPv6 addresses or sub-prefixes delegated by providing peers (pinned assignments or automatic pools) and installs return routes.
         </p>
         <Show
           when={myLeases().length > 0}
@@ -866,23 +873,23 @@ export function DelegationPoolsPanel(props: {
           }
         >
           <div class="lease-chips">
-            <For each={myLeases()}>
+            <For each={myLeases()} keyed={(lease) => `${lease.provider_peer_id}:${lease.pool_name}:${lease.cidr}`}>
               {(lease) => (
                 <div class="lease-card">
                   <div class="lease-card-head">
-                    <Copy text={lease.cidr} label={`Copy ${lease.cidr}`}>
-                      <span class="mono">{lease.cidr}</span>
+                    <Copy text={lease().cidr} label={`Copy ${lease().cidr}`}>
+                      <span class="mono">{lease().cidr}</span>
                     </Copy>
-                    <span class={`pill family-${lease.family}`}>{String(lease.family).toUpperCase()}</span>
-                    <span class="pill">{lease.is_static ? "Static pin" : "Dynamic"}</span>
-                    <Show when={lease.default_route}>
+                    <span class={["pill", `family-${lease().family}`]}>{String(lease().family).toUpperCase()}</span>
+                    <span class="pill">{lease().is_static ? "Static pin" : "Dynamic"}</span>
+                    <Show when={lease().default_route}>
                       <span class="pill">Default route</span>
                     </Show>
                   </div>
                   <span class="sub">
-                    Pool <b>{lease.pool_name}</b> ({lease.pool_cidr}) · Provider{" "}
-                    <button type="button" class="link" onClick={() => props.onOpenPeer(lease.provider_peer_id)}>
-                      {peerName(lease.provider_peer_id) || lease.provider_hostname}
+                    Pool <b>{lease().pool_name}</b> ({lease().pool_cidr}) · Provider{" "}
+                    <button type="button" class="link" onClick={() => props.onOpenPeer(lease().provider_peer_id)}>
+                      {peerName(lease().provider_peer_id) || lease().provider_hostname}
                     </button>
                   </span>
                 </div>
@@ -894,7 +901,7 @@ export function DelegationPoolsPanel(props: {
 
       <section class="panel">
         <header class="panel-head">
-          <h2>Local delegation pools ([[delegate]])</h2>
+          <h2>Delegation pools</h2>
           <Show when={editingPool() === null}>
             <button type="button" class="primary" onClick={() => setEditingPool("new")}>
               New delegation pool
@@ -961,7 +968,7 @@ export function DelegationPoolsPanel(props: {
                   .map((e) => e.cidr),
                 ...liveLeases().map((l) => String(l.cidr)),
               ];
-              const captionId = `pool-leases-${index()}`;
+              const captionId = () => `pool-leases-${index()}`;
 
               return (
                 <article class="pool-card">
@@ -1001,18 +1008,17 @@ export function DelegationPoolsPanel(props: {
                               <span class="sub">Excluded: {pool.exclude!.join(", ")}</span>
                             </Show>
                           </div>
-                          <progress
-                            class="pool-meter"
+                          <ProgressBar
                             value={meterVal()}
                             max={meterMax()}
-                            aria-label={`${effectiveName()} pool utilization: ${usedSlots()} of ${formatSlotCount(totalSlotsStr())} slots used`}
+                            label={`${effectiveName()} pool utilization: ${usedSlots()} of ${formatSlotCount(totalSlotsStr())} slots used`}
                           />
                         </div>
 
                         <Show when={liveLeases().length > 0}>
-                          <div tabindex="0" role="region" aria-labelledby={captionId} class="table-wrapper compact">
+                          <div tabindex="0" role="region" aria-labelledby={captionId()} class="table-wrapper compact">
                             <table class="responsive-table leases-table">
-                              <caption id={captionId} class="sr-only">
+                              <caption id={captionId()} class="sr-only">
                                 Active leases and static pins in pool {effectiveName()}
                               </caption>
                               <thead>

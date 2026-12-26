@@ -1,5 +1,5 @@
-import { For, Index, Match, Show, Switch as Pick, createEffect, createMemo, createResource, createSignal, on, onMount } from "solid-js";
-import { createStore, produce } from "solid-js/store";
+import { For, Match, Show, Switch as Pick, createEffect, createMemo, createSignal, createStore, onSettled } from "solid-js";
+import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@ui-sdk/solid/collapsible";
 import { fromToml, rpc, toToml, type Doc } from "../api";
 import { Segmented, Switch } from "../components/controls";
 import BindAddresses from "../components/BindAddresses";
@@ -132,7 +132,9 @@ function parsed(option: OptionSpec, input: string): unknown {
 }
 
 export default function Settings(props: { page: Page; onPage: (page: Page) => void; onRouting: () => void; onAddMachine: () => void }) {
-  onMount(loadSchema);
+  onSettled(() => {
+    loadSchema();
+  });
   const [filter, setFilter] = createSignal("");
   const [raw, setRaw] = createSignal(false);
   const [pending, setPending] = createStore<Record<string, any>>({});
@@ -142,11 +144,17 @@ export default function Settings(props: { page: Page; onPage: (page: Page) => vo
   const subnet = () => overlaySubnet(draft("address.ipv4") || snapshot()?.node?.node?.ipv4_addr);
   const accessRules = () => access() ?? guiRules(configured("gui.allow"), configured("gui.open"));
   const changed = () => Object.keys(pending).length + (access() ? 1 : 0);
-  const editMany = (changes: Changes) => setPending(produce((draft) => Object.assign(draft, changes)));
-  const undo = (paths: string[]) => setPending(produce((draft) => paths.forEach((path) => delete draft[path])));
+  const editMany = (changes: Changes) => setPending((state) => {
+    Object.assign(state, changes);
+  });
+  const undo = (paths: string[]) => setPending((state) => {
+    paths.forEach((path) => delete state[path]);
+  });
   const edit = (path: string, value: unknown) => {
     if (path === "network.credential") editMany(credentialChanges(String(value)));
-    else setPending(path, value);
+    else setPending((state) => {
+      state[path] = value;
+    });
   };
   const discard = () => {
     undo(Object.keys(pending));
@@ -154,7 +162,7 @@ export default function Settings(props: { page: Page; onPage: (page: Page) => vo
   };
   // Drafts belong to the selected daemon, instance, and remote target.
   const target = createMemo(() => JSON.stringify([selection().node, selection().instance, selection().remote, snapshot()?.instance]));
-  createEffect(on(target, discard, { defer: true }));
+  createEffect(() => target(), () => discard(), { defer: true });
 
   const matches = (paths: string[], extra = "") => {
     const query = filter().trim().toLowerCase();
@@ -209,7 +217,7 @@ export default function Settings(props: { page: Page; onPage: (page: Page) => vo
   };
 
   const Applies = (props: { paths: string[] }) => (
-    <span class="applies" classList={{ pending: props.paths.some(restartPending) }}>
+    <span class={["applies", { pending: props.paths.some(restartPending) }]}>
       {props.paths.some(restartPending) ? "restart pending" : schema().find((option) => option.path === props.paths[0])?.apply}
     </span>
   );
@@ -220,9 +228,9 @@ export default function Settings(props: { page: Page; onPage: (page: Page) => vo
     const edited = () => path in pending;
     const name = path.split(".").slice(1).join(".") || path;
     return (
-      <div class="row" classList={{ edited: edited() }}>
+      <div class={["row", { edited: edited() }]}>
         <div class="label"><b>{props.label ?? LABELS[path] ?? words(name)}</b><code>{path}</code><p>{props.help ?? props.option.doc}</p></div>
-        <div class="control" classList={{ column: ["list", "intlist", "tables", "table"].includes(props.option.kind) }}>
+        <div class={["control", { column: ["list", "intlist", "tables", "table"].includes(props.option.kind) }]}>
           <Pick fallback={
             <input type={props.option.secret ? "password" : "text"} autocomplete="off" spellcheck={false} aria-label={path}
               placeholder={props.option.secret ? (value() === REDACTED ? "Set, unchanged" : props.resetLabel ?? "Not set") : props.option.default || (props.option.type === "string" ? "Not set" : props.option.type)}
@@ -255,7 +263,7 @@ export default function Settings(props: { page: Page; onPage: (page: Page) => vo
       else editMany(secretChanges(props.path, next));
     };
     return (
-      <div class="row" classList={{ edited: paths.some((path) => path in pending) }}>
+      <div class={["row", { edited: paths.some((path) => path in pending) }]}>
         <div class="label"><b>{props.label}</b><p>{props.path === "identity.private_key" ? "The public key comes from this identity key." : "Choose one source for this secret."}</p></div>
         <div class="control column">
           <select aria-label={`${props.label} source`} value={source()} onChange={(event) => choose(event.currentTarget.value as SecretSource)}>
@@ -298,18 +306,18 @@ export default function Settings(props: { page: Page; onPage: (page: Page) => vo
 
   const Access = () => {
     const change = (index: number, value: Partial<GuiRule>) => setAccess(accessRules().map((rule, at) => at === index ? { ...rule, ...value } : { ...rule }));
-    return <div class="row" classList={{ edited: access() != null }}>
+    return <div class={["row", { edited: access() != null }]}>
       <div class="label"><b>Source networks</b><p>Each source network may require an access key. Any matching rule without a key takes priority.</p><code>gui.allow · gui.open</code></div>
       <div class="control column">
         <div class="access-rules">
           <div class="access-rule access-heading"><span>Source CIDR</span><span>Require key</span><span /></div>
-          <Index each={accessRules()}>{(rule, index) => <div class="access-rule">
+          <For each={accessRules()} keyed={false}>{(rule, index) => <div class="access-rule">
             <Show when={!rule().overlayDefault} fallback={<span>Overlay subnet {subnet() ? `(${subnet()})` : "(automatic)"}</span>}>
               <input type="text" aria-label={`Source CIDR ${index + 1}`} value={rule().cidr} placeholder="192.0.2.0/24" onInput={(event) => change(index, { cidr: event.currentTarget.value })} />
             </Show>
             <Switch label={`Require key for source ${index + 1}`} checked={rule().requireKey} onChange={(requireKey) => change(index, { requireKey })} />
             <button type="button" class="link" aria-label={`Remove source ${index + 1}`} onClick={() => setAccess(accessRules().filter((_, at) => at !== index).map((rule) => ({ ...rule })))}>Remove</button>
-          </div>}</Index>
+          </div>}</For>
         </div>
         <div class="row-meta"><button type="button" class="link" onClick={() => setAccess([...accessRules().map((rule) => ({ ...rule })), { cidr: "", requireKey: true }])}>Add source</button>
           <button type="button" class="link" onClick={() => setAccess(guiRules(undefined))}>Use default overlay access</button>
@@ -321,10 +329,13 @@ export default function Settings(props: { page: Page; onPage: (page: Page) => vo
 
   const BootstrapPeers = (optionProps: { option: OptionSpec }) => {
     const netName = () => String(draft("network.name") ?? "default").trim() || "default";
-    const [savedDefaults, setSavedDefaults] = createSignal<string[]>(readDefaultBootstrapPeers(netName()));
-    createEffect(() => {
-      setSavedDefaults(readDefaultBootstrapPeers(netName()));
-    });
+    const [savedDefaults, setSavedDefaults] = createSignal<string[]>(() => readDefaultBootstrapPeers(netName()));
+    createEffect(
+      () => netName(),
+      (name) => {
+        setSavedDefaults(readDefaultBootstrapPeers(name));
+      },
+    );
     const currentUris = () =>
       ((draft("peer") ?? []) as Doc[])
         .map((item) => (typeof item?.uri === "string" ? item.uri.trim() : ""))
@@ -340,10 +351,7 @@ export default function Settings(props: { page: Page; onPage: (page: Page) => vo
       edit("peer", defaults.map((uri) => ({ uri })));
     };
     return <div class="bootstrap-settings">
-      <details class="advanced-setting" open={currentUris().length <= 3 || filter().trim() !== ""}>
-        <summary>Bootstrap peers ({currentUris().length} configured)</summary>
-        <Row option={optionProps.option} />
-      </details>
+      <Row option={optionProps.option} label={`Configured peers (${currentUris().length})`} />
       <div class="row">
         <div class="label">
           <b>Default for network “{netName()}”</b>
@@ -396,7 +404,7 @@ export default function Settings(props: { page: Page; onPage: (page: Page) => vo
     </Match>
     <Match when={props.option.path === "identity.public_key"}>
       <div class="row"><div class="label"><b>Public key</b><p>Derived from the identity key. Use this value to pin this machine on another peer.</p></div>
-        <div class="control column"><input type="text" aria-label="identity.public_key" readOnly value={configured("identity.public_key") ?? ""} /><Show when={"identity.public_key" in pending}><p class="hint">The value updates after the identity change takes effect.</p></Show></div>
+        <div class="control column"><input type="text" aria-label="identity.public_key" readonly value={configured("identity.public_key") ?? ""} /><Show when={"identity.public_key" in pending}><p class="hint">The value updates after the identity change takes effect.</p></Show></div>
       </div>
     </Match>
     <Match when={props.option.path === "control.secret"}><Secret path="control.secret" label="Control secret" automatic="No shared secret" /></Match>
@@ -427,21 +435,39 @@ export default function Settings(props: { page: Page; onPage: (page: Page) => vo
           )}
         </For>
       </nav>
-      <div class="stack settings" classList={{ dirty: changed() > 0, curated: !advanced() }}>
+      <div class={["stack", "settings", { dirty: changed() > 0, curated: !advanced() }]}>
         <Show when={advanced()}>
           <div class="toolbar">
             <input type="search" class="search" placeholder="Find an option" aria-label="Find an option" value={filter()} onInput={(event) => setFilter(event.currentTarget.value)} />
-            <button type="button" class="quiet" aria-pressed={raw()} onClick={() => setRaw(!raw())}>{raw() ? "Show form" : "Show TOML"}</button>
+            <button type="button" class="quiet" aria-pressed={raw() ? "true" : "false"} onClick={() => setRaw(!raw())}>{raw() ? "Show form" : "Show TOML"}</button>
           </div>
         </Show>
         <Show when={props.page === "keys"}><JoinCodes onAddMachine={props.onAddMachine} /></Show>
         <Show when={!(advanced() && raw())} fallback={<section class="panel"><pre class="toml">{config() ? toToml(config()!.desired ?? config()!.active ?? {}) : "Loading…"}</pre></section>}>
           <Show when={config()} fallback={<p class="empty">Loading settings…</p>}>
             <Show when={advanced() && matches([...ROUTING_PATHS], "Routing paths groups exit")}><section class="panel routing-settings"><div><b>Routing</b><p class="hint">Paths, groups, route policy, relay use, transit, speed tests, and exit service live on the Routes page.</p></div><button type="button" class="quiet" disabled={changed() > 0} onClick={props.onRouting}>Open Routes</button></section></Show>
-            <For each={sections()}>{([title, options]) => advanced()
-              ? <details class="panel settings-group" open={filter().trim() !== "" || ["node", "network", "identity", "tun"].includes(title)}><summary><h2>{title}</h2></summary><For each={options}>{(option) => <Option option={option} />}</For></details>
-              : <section class="panel settings-group"><h2>{title}</h2><For each={options}>{(option) => <Option option={option} />}</For></section>
-            }</For>
+            <For each={sections()}>
+              {([title, options]) => (
+                <Show
+                  when={advanced()}
+                  fallback={
+                    <section class="panel settings-group">
+                      <h2>{title}</h2>
+                      <For each={options}>{(option) => <Option option={option} />}</For>
+                    </section>
+                  }
+                >
+                  <Collapsible class="panel settings-group" defaultOpen={filter().trim() !== "" || ["Node", "Network", "Identity", "Tun"].includes(title)}>
+                    <CollapsibleTrigger class="settings-collapse-trigger">
+                      <h2>{title}</h2>
+                    </CollapsibleTrigger>
+                    <CollapsiblePanel>
+                      <For each={options}>{(option) => <Option option={option} />}</For>
+                    </CollapsiblePanel>
+                  </Collapsible>
+                </Show>
+              )}
+            </For>
             <Show when={advanced() && schema().length && !sections().length && !matches([...ROUTING_PATHS], "Routing paths groups exit")}><p class="empty">No option matches.</p></Show>
           </Show>
         </Show>
@@ -457,10 +483,40 @@ export default function Settings(props: { page: Page; onPage: (page: Page) => vo
 /** Join codes and, on a credential issuer, the credentials it issued. */
 function JoinCodes(props: { onAddMachine: () => void }) {
   const issuer = () => configured("network.credential_file") != null;
-  const [credentials, { refetch }] = createResource(
-    () => (issuer() ? JSON.stringify([selection(), snapshot()?.instance]) : false),
-    async () => ((await rpc("ListCredentials", { page: { limit: 256 } })).credentials ?? []) as Doc[],
+  const [credentials, setCredentials] = createSignal<Doc[]>([]);
+  const [loading, setLoading] = createSignal(false);
+  const [loadError, setLoadError] = createSignal<string | null>(null);
+  let loadGen = 0;
+
+  const load = async () => {
+    if (!issuer()) {
+      setCredentials([]);
+      setLoadError(null);
+      return;
+    }
+    const mine = ++loadGen;
+    setLoading(true);
+    try {
+      const response = await rpc("ListCredentials", { page: { limit: 256 } });
+      if (mine !== loadGen) return;
+      setCredentials((response.credentials ?? []) as Doc[]);
+      setLoadError(null);
+    } catch (caught) {
+      if (mine !== loadGen) return;
+      setLoadError(caught instanceof Error ? caught.message : String(caught));
+    } finally {
+      if (mine === loadGen) setLoading(false);
+    }
+  };
+
+  createEffect(
+    () => (issuer() ? JSON.stringify([selection(), snapshot()?.instance]) : ""),
+    (key) => {
+      if (key) void load();
+      else setCredentials([]);
+    },
   );
+
   const revoke = async (id: string) => {
     if (!confirm(`Revoke credential ${id}? Machines using it lose admission.`)) return;
     try {
@@ -469,7 +525,7 @@ function JoinCodes(props: { onAddMachine: () => void }) {
     } catch (caught) {
       say(caught instanceof Error ? caught.message : String(caught), true);
     }
-    refetch();
+    void load();
   };
   return (
     <section class="panel settings-group">
@@ -481,8 +537,8 @@ function JoinCodes(props: { onAddMachine: () => void }) {
       <Show when={issuer()}>
         <div class="row column-row">
           <div class="label"><b>Issued credentials</b><p>Signed credentials issued by this machine. Revoking one removes the admission of machines that use it.</p></div>
-          <Show when={!credentials.error} fallback={<p class="hint bad">{String(credentials.error?.message ?? credentials.error)}</p>}>
-            <Show when={(credentials() ?? []).length} fallback={<p class="hint">{credentials.loading ? "Loading…" : "No credentials issued."}</p>}>
+          <Show when={!loadError()} fallback={<p class="hint bad">{loadError()}</p>}>
+            <Show when={credentials().length} fallback={<p class="hint">{loading() ? "Loading…" : "No credentials issued."}</p>}>
               <div class="table-wrap">
                 <table class="credentials">
                   <thead><tr><th scope="col">Credential</th><th scope="col">Groups</th><th scope="col">Expires</th><th scope="col">Use</th><th scope="col"><span class="sr-only">Actions</span></th></tr></thead>

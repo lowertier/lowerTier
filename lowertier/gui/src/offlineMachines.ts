@@ -34,6 +34,7 @@ export function offlineRows(
       retention: Number(record.offline_retention),
       direct: false,
       transport: "",
+      hasIpv6: false,
       hops: [],
       rx: 0,
       tx: 0,

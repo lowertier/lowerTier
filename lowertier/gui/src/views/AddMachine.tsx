@@ -100,26 +100,27 @@ export default function AddMachine(props: { onClose: () => void }) {
   const issuer = () => configured("network.credential_file") != null;
   const admission = () => configured("camouflage.admission_secret") != null;
   const canIssue = () => issuer() && admission();
-  const [mode, setMode] = createSignal<"secret" | "credential">(credentialNode() ? "credential" : "secret");
+  const [mode, setMode] = createSignal<"secret" | "credential">(() => (credentialNode() ? "credential" : "secret"));
   const [lifetime, setLifetime] = createSignal("1 day");
   const [reusable, setReusable] = createSignal(false);
   const [groups, setGroups] = createSignal("");
   const networkName = () => String(configured("network.name") ?? "default").trim() || "default";
-  const initialDefaults = readDefaultBootstrapPeers(networkName());
   const offered = createMemo(candidates);
-  const offeredSet = new Set(offered().map((item) => item.uri));
-  const [chosen, setChosen] = createSignal<Set<string>>(new Set(initialDefaults));
-  const [extra, setExtra] = createSignal<string[]>(initialDefaults.filter((uri) => !offeredSet.has(uri)));
+  const [chosen, setChosen] = createSignal<Set<string>>(() => new Set(readDefaultBootstrapPeers(networkName())));
+  const [extra, setExtra] = createSignal<string[]>(() => {
+    const offeredSet = new Set(offered().map((item) => item.uri));
+    return readDefaultBootstrapPeers(networkName()).filter((uri) => !offeredSet.has(uri));
+  });
   const [defaultSaved, setDefaultSaved] = createSignal("");
   const [custom, setCustom] = createSignal("");
-  const configuredTrackers = [
-    ...((configured("discovery.trackers") ?? []) as string[]),
-    ...((configured("discovery.private_trackers") ?? []) as string[]),
-  ];
-  const [useTrackers, setUseTrackers] = createSignal(!credentialNode());
-  const [trackerText, setTrackerText] = createSignal(
-    (configuredTrackers.length ? configuredTrackers : DEFAULT_TRACKERS).join("\n"),
-  );
+  const [useTrackers, setUseTrackers] = createSignal(() => !credentialNode());
+  const [trackerText, setTrackerText] = createSignal(() => {
+    const configuredTrackers = [
+      ...((configured("discovery.trackers") ?? []) as string[]),
+      ...((configured("discovery.private_trackers") ?? []) as string[]),
+    ];
+    return (configuredTrackers.length ? configuredTrackers : DEFAULT_TRACKERS).join("\n");
+  });
   const [system, setSystem] = createSignal<System>("Linux");
   const [result, setResult] = createSignal<Doc | null>(null);
   const [error, setError] = createSignal("");
