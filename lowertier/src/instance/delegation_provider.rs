@@ -272,15 +272,45 @@ struct NeighborProxyRuntime {
 
 #[cfg(target_os = "linux")]
 impl NeighborProxyRuntime {
-    fn reconcile(&mut self, global_ctx: &ArcGlobalCtx, pools: &[DelegatePoolConfig]) {
+    async fn reconcile(&mut self, global_ctx: &ArcGlobalCtx, pools: Vec<DelegatePoolConfig>) {
+        let has_proxy_pool = pools.iter().any(|p| {
+            p.proxy_arp
+                || p.proxy_ndp.unwrap_or(true)
+                    && (p.is_auto_ipv6() || p.parsed_cidr().is_some_and(|c| c.is_ipv6()))
+        });
+        if !has_proxy_pool && self.ndp_applied.is_empty() && self.arp_applied.is_empty() {
+            return;
+        }
         let Some(tun_iface) = global_ctx.get_tun_device_name() else {
             return;
         };
-        let _g = global_ctx.net_ns.guard();
-        let Ok(tun_ifindex) = get_interface_index(&tun_iface) else {
+        let net_ns = global_ctx.net_ns.clone();
+        let auto_v6 = global_ctx.get_resolved_auto_ipv6_prefix();
+        let mut state = std::mem::take(self);
+        match tokio::task::spawn_blocking(move || {
+            state.reconcile_blocking(&net_ns, &tun_iface, auto_v6, &pools);
+            state
+        })
+        .await
+        {
+            Ok(updated) => *self = updated,
+            Err(err) => {
+                tracing::warn!(?err, "delegation neighbor proxy reconcile task failed");
+            }
+        }
+    }
+
+    fn reconcile_blocking(
+        &mut self,
+        net_ns: &NetNS,
+        tun_iface: &str,
+        auto_v6: Option<Ipv6Cidr>,
+        pools: &[DelegatePoolConfig],
+    ) {
+        let _g = net_ns.guard();
+        let Ok(tun_ifindex) = get_interface_index(tun_iface) else {
             return;
         };
-        let auto_v6 = global_ctx.get_resolved_auto_ipv6_prefix();
 
         let mut wanted_ndp: BTreeMap<String, BTreeSet<Ipv6Addr>> = BTreeMap::new();
         let mut wanted_arp: BTreeMap<String, BTreeSet<Ipv4Addr>> = BTreeMap::new();
@@ -333,7 +363,7 @@ impl NeighborProxyRuntime {
                     let want_ndp = pool
                         .proxy_ndp
                         .unwrap_or_else(|| is_global_routable_ipv6(v6));
-                    if want_ndp && let Some(iface) = find_interface_for_v6_prefix(v6, &tun_iface) {
+                    if want_ndp && let Some(iface) = find_interface_for_v6_prefix(v6, tun_iface) {
                         let path = Path::new("/proc/sys/net/ipv6/conf")
                             .join(&iface)
                             .join("proxy_ndp");
@@ -347,7 +377,7 @@ impl NeighborProxyRuntime {
                     }
                 }
                 Some(IpCidr::V4(v4)) if pool.proxy_arp => {
-                    if let Some(iface) = find_interface_for_v4_prefix(v4, &tun_iface) {
+                    if let Some(iface) = find_interface_for_v4_prefix(v4, tun_iface) {
                         let path = Path::new("/proc/sys/net/ipv4/conf")
                             .join(&iface)
                             .join("proxy_arp");
@@ -429,18 +459,24 @@ impl NeighborProxyRuntime {
         self.arp_applied.retain(|_, set| !set.is_empty());
     }
 
-    fn cleanup(&mut self, net_ns: &NetNS) {
-        let _g = net_ns.guard();
-        for (iface, addrs) in std::mem::take(&mut self.ndp_applied) {
-            for addr in addrs {
-                let _ = remove_ipv6_ndp_proxy(&iface, addr);
-            }
+    async fn cleanup(self, net_ns: NetNS) {
+        if self.ndp_applied.is_empty() && self.arp_applied.is_empty() {
+            return;
         }
-        for (iface, addrs) in std::mem::take(&mut self.arp_applied) {
-            for addr in addrs {
-                let _ = remove_ipv4_arp_proxy(&iface, addr);
+        let _ = tokio::task::spawn_blocking(move || {
+            let _g = net_ns.guard();
+            for (iface, addrs) in self.ndp_applied {
+                for addr in addrs {
+                    let _ = remove_ipv6_ndp_proxy(&iface, addr);
+                }
             }
-        }
+            for (iface, addrs) in self.arp_applied {
+                for addr in addrs {
+                    let _ = remove_ipv4_arp_proxy(&iface, addr);
+                }
+            }
+        })
+        .await;
     }
 }
 
@@ -450,8 +486,8 @@ struct NeighborProxyRuntime;
 
 #[cfg(not(target_os = "linux"))]
 impl NeighborProxyRuntime {
-    fn reconcile(&mut self, _global_ctx: &ArcGlobalCtx, _pools: &[DelegatePoolConfig]) {}
-    fn cleanup(&mut self, _net_ns: &NetNS) {}
+    async fn reconcile(&mut self, _global_ctx: &ArcGlobalCtx, _pools: Vec<DelegatePoolConfig>) {}
+    async fn cleanup(self, _net_ns: NetNS) {}
 }
 
 fn pools_need_periodic_reconcile(pools: &[DelegatePoolConfig]) -> bool {
@@ -478,17 +514,8 @@ pub(super) async fn reconcile_delegation_provider_runtime(global_ctx: &ArcGlobal
     }
 
     #[cfg(target_os = "linux")]
-    let wants_auto_v6 = pools.iter().any(DelegatePoolConfig::is_auto_ipv6);
-    #[cfg(target_os = "linux")]
-    let mut resolved_auto = None;
-    #[cfg(not(target_os = "linux"))]
-    let resolved_auto = None;
-    #[cfg(target_os = "linux")]
-    let mut forwarding_error: Option<String> = None;
-
-    #[cfg(target_os = "linux")]
-    {
-        let _g = global_ctx.net_ns.guard();
+    let (resolved_auto, forwarding_error) = {
+        let wants_auto_v6 = pools.iter().any(DelegatePoolConfig::is_auto_ipv6);
         let has_v4 = pools
             .iter()
             .any(|p| p.parsed_cidr().is_some_and(|c| c.is_ipv4()));
@@ -496,15 +523,30 @@ pub(super) async fn reconcile_delegation_provider_runtime(global_ctx: &ArcGlobal
             || pools
                 .iter()
                 .any(|p| p.parsed_cidr().is_some_and(|c| c.is_ipv6()));
-        if let Err(err) = ensure_linux_forwarding(has_v4, has_v6) {
-            forwarding_error = Some(err.to_string());
+        if has_v4 || has_v6 || wants_auto_v6 {
+            let net_ns = global_ctx.net_ns.clone();
+            tokio::task::spawn_blocking(move || {
+                let _g = net_ns.guard();
+                let forwarding_error = ensure_linux_forwarding(has_v4, has_v6)
+                    .err()
+                    .map(|err| err.to_string());
+                let resolved_auto = if wants_auto_v6 {
+                    detect_ipv6_routes()
+                        .ok()
+                        .and_then(|routes| detect_auto_ipv6_prefix_linux(&routes))
+                } else {
+                    None
+                };
+                (resolved_auto, forwarding_error)
+            })
+            .await
+            .unwrap_or((None, None))
+        } else {
+            (None, None)
         }
-        if wants_auto_v6 {
-            if let Ok(routes) = detect_ipv6_routes() {
-                resolved_auto = detect_auto_ipv6_prefix_linux(&routes);
-            }
-        }
-    }
+    };
+    #[cfg(not(target_os = "linux"))]
+    let resolved_auto = None;
 
     let prefix_changed = global_ctx.set_resolved_auto_ipv6_prefix(resolved_auto);
     let mut any_active = false;
@@ -589,8 +631,8 @@ pub(super) fn run_delegation_provider_reconcile_task(
             };
             let _ = reconcile_delegation_provider_runtime(&ctx).await;
             let pools = ctx.config.get_delegate_pools();
-            proxy_runtime.reconcile(&ctx, &pools);
             let periodic = pools_need_periodic_reconcile(&pools);
+            proxy_runtime.reconcile(&ctx, pools).await;
             drop(ctx);
 
             if periodic {
@@ -609,7 +651,7 @@ pub(super) fn run_delegation_provider_reconcile_task(
                             | GlobalCtxEvent::TunDeviceError(_)
                             | GlobalCtxEvent::DelegatedRoutesUpdated(_, _),
                         ) => {}
-                        Ok(_) => {}
+                        Ok(_) => continue,
                         Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
                         Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                             events = events.resubscribe();
@@ -639,7 +681,7 @@ pub(super) fn run_delegation_provider_reconcile_task(
                 }
             }
         }
-        proxy_runtime.cleanup(&net_ns);
+        proxy_runtime.cleanup(net_ns).await;
     });
 
     DelegationProviderReconcileTask {

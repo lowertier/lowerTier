@@ -92,7 +92,11 @@ pub(super) async fn dispatch(
     match operation.method.as_str() {
         "SshOpen" => {
             ensure!(session.ssh.is_none(), "The SSH stream is already open");
-            let account = User::from_name(&user)?.context("The SSH account does not exist")?;
+            let lookup_user = user.clone();
+            let account = tokio::task::spawn_blocking(move || User::from_name(&lookup_user))
+                .await
+                .context("SSH account lookup task failed")??
+                .context("The SSH account does not exist")?;
             ensure!(
                 nix::unistd::geteuid().is_root() || account.uid == nix::unistd::geteuid(),
                 "The daemon cannot assume this SSH account"
@@ -208,12 +212,25 @@ impl Drop for ProcessGroup {
 }
 
 impl ShellHandler {
-    fn start(
+    async fn start(
         &mut self,
         id: ChannelId,
         command: Option<&[u8]>,
         session: &mut Session,
     ) -> anyhow::Result<()> {
+        if self
+            .channels
+            .get(&id)
+            .is_none_or(|state| state.channel.is_none())
+        {
+            anyhow::bail!("The SSH channel is not ready");
+        }
+        let user_name = self.user.name.clone();
+        let user_gid = self.user.gid;
+        let groups =
+            tokio::task::spawn_blocking(move || supplementary_groups(&user_name, user_gid))
+                .await
+                .context("SSH group lookup task failed")??;
         let state = self
             .channels
             .get_mut(&id)
@@ -245,7 +262,6 @@ impl ShellHandler {
             .kill_on_drop(true);
         let uid = self.user.uid.as_raw();
         let gid = self.user.gid.as_raw();
-        let groups = supplementary_groups(&self.user)?;
         let pty = state.pty.take();
         let is_pty = pty.is_some();
         let master = if let Some(pty) = pty {
@@ -424,14 +440,14 @@ impl server::Handler for ShellHandler {
         command: &[u8],
         session: &mut Session,
     ) -> anyhow::Result<()> {
-        if self.start(id, Some(command), session).is_err() {
+        if self.start(id, Some(command), session).await.is_err() {
             session.channel_failure(id)?;
         }
         Ok(())
     }
 
     async fn shell_request(&mut self, id: ChannelId, session: &mut Session) -> anyhow::Result<()> {
-        if self.start(id, None, session).is_err() {
+        if self.start(id, None, session).await.is_err() {
             session.channel_failure(id)?;
         }
         Ok(())
@@ -518,14 +534,14 @@ impl server::Handler for ShellHandler {
 }
 
 #[cfg(target_vendor = "apple")]
-fn supplementary_groups(user: &User) -> io::Result<Vec<libc::gid_t>> {
-    let name = std::ffi::CString::new(user.name.as_bytes())?;
+fn supplementary_groups(name: &str, gid: nix::unistd::Gid) -> io::Result<Vec<libc::gid_t>> {
+    let name = std::ffi::CString::new(name.as_bytes())?;
     let mut groups = vec![0i32; 64];
     let mut count = groups.len() as i32;
     let mut result = unsafe {
         libc::getgrouplist(
             name.as_ptr(),
-            user.gid.as_raw() as i32,
+            gid.as_raw() as i32,
             groups.as_mut_ptr(),
             &mut count,
         )
@@ -535,7 +551,7 @@ fn supplementary_groups(user: &User) -> io::Result<Vec<libc::gid_t>> {
         result = unsafe {
             libc::getgrouplist(
                 name.as_ptr(),
-                user.gid.as_raw() as i32,
+                gid.as_raw() as i32,
                 groups.as_mut_ptr(),
                 &mut count,
             )
@@ -552,9 +568,9 @@ fn supplementary_groups(user: &User) -> io::Result<Vec<libc::gid_t>> {
 }
 
 #[cfg(not(target_vendor = "apple"))]
-fn supplementary_groups(user: &User) -> io::Result<Vec<libc::gid_t>> {
+fn supplementary_groups(name: &str, gid: nix::unistd::Gid) -> io::Result<Vec<libc::gid_t>> {
     Ok(
-        nix::unistd::getgrouplist(&std::ffi::CString::new(user.name.as_bytes())?, user.gid)?
+        nix::unistd::getgrouplist(&std::ffi::CString::new(name.as_bytes())?, gid)?
             .into_iter()
             .map(|group| group.as_raw())
             .collect(),

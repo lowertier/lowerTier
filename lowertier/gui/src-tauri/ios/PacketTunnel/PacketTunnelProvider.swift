@@ -69,6 +69,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                                 fail: { [weak provider = self] error in provider?.fail(error, generation: generation) }
                             )
                             self.bridge = bridge
+                            // Enforce a single active LowTier core instance inside the iOS extension.
+                            _ = retain_network_instance(nil, 0)
                             guard config.withCString({ run_network_instance($0) }) == 0 else { throw self.coreError() }
                             self.instanceName = name
                             self.instanceID = id

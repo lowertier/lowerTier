@@ -1,7 +1,5 @@
 //! Outbound TLS for H2 and WSS. Same rustls provider as QUIC/H2/WSS servers.
 
-use std::sync::Arc;
-
 use rustls::pki_types::ServerName;
 use tokio_rustls::{TlsConnector, client::TlsStream};
 
@@ -17,7 +15,7 @@ where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
     let config = stealth_tls::rustls_client_config_for(alpn, verify_certificate)?;
-    let connector = TlsConnector::from(Arc::new(config));
+    let connector = TlsConnector::from(config);
     let name = ServerName::try_from(server_name.to_owned())
         .map_err(|_| TunnelError::InvalidProtocol("Invalid SNI".to_string()))?;
     connector

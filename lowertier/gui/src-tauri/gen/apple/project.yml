@@ -58,8 +58,8 @@ targets:
         - UIInterfaceOrientationPortraitUpsideDown
         - UIInterfaceOrientationLandscapeLeft
         - UIInterfaceOrientationLandscapeRight
-        CFBundleShortVersionString: 0.0.3
-        CFBundleVersion: 0.0.3
+        CFBundleShortVersionString: 0.0.5
+        CFBundleVersion: 0.0.5
         LowTierKeychainGroup: "$(AppIdentifierPrefix)$(LOWTIER_BUNDLE_ID).shared"
         LowTierAppGroup: group.$(LOWTIER_BUNDLE_ID)
         NSLocalNetworkUsageDescription: LowTier connects this device to members of
@@ -139,8 +139,8 @@ targets:
         NSLocalNetworkUsageDescription: LowTier connects this device to members of
           your private network.
         CFBundleDisplayName: LowTier VPN
-        CFBundleShortVersionString: 0.0.3
-        CFBundleVersion: 0.0.3
+        CFBundleShortVersionString: 0.0.5
+        CFBundleVersion: 0.0.5
         NSExtension:
           NSExtensionPointIdentifier: com.apple.networkextension.packet-tunnel
           NSExtensionPrincipalClass: "$(PRODUCT_MODULE_NAME).PacketTunnelProvider"

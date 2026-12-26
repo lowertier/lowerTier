@@ -100,7 +100,7 @@ use crate::platform::linux::checksum::{checksum, pseudo_header_checksum_no_fold}
 use byteorder::{BigEndian, ByteOrder};
 use bytes::BytesMut;
 use libc::{IPPROTO_TCP, IPPROTO_UDP};
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 use std::io;
 
 /// GSO type: Not a GSO frame (normal packet).
@@ -431,48 +431,15 @@ impl TcpFlowKey {
 }
 
 impl TcpGROTable {
-    /// lookupOrInsert looks up a flow for the provided packet and metadata,
-    /// returning the packets found for the flow, or inserting a new one if none
-    /// is found.
-    fn lookup_or_insert(
-        &mut self,
+    fn new_item(
+        key: TcpFlowKey,
         pkt: &[u8],
-        src_addr_offset: usize,
-        dst_addr_offset: usize,
         tcph_offset: usize,
         tcph_len: usize,
         l2_len: usize,
         bufs_index: usize,
-    ) -> Option<&mut Vec<TcpGROItem>> {
-        let key = TcpFlowKey::new(pkt, src_addr_offset, dst_addr_offset, tcph_offset);
-        if self.items_by_flow.contains_key(&key) {
-            return self.items_by_flow.get_mut(&key);
-        }
-        self.insert(
-            pkt,
-            src_addr_offset,
-            dst_addr_offset,
-            tcph_offset,
-            tcph_len,
-            l2_len,
-            bufs_index,
-        );
-        None
-    }
-
-    /// insert an item in the table for the provided packet and packet metadata.
-    fn insert(
-        &mut self,
-        pkt: &[u8],
-        src_addr_offset: usize,
-        dst_addr_offset: usize,
-        tcph_offset: usize,
-        tcph_len: usize,
-        l2_len: usize,
-        bufs_index: usize,
-    ) {
-        let key = TcpFlowKey::new(pkt, src_addr_offset, dst_addr_offset, tcph_offset);
-        let item = TcpGROItem {
+    ) -> TcpGROItem {
+        TcpGROItem {
             key,
             bufs_index: bufs_index.try_into().expect("bufs_index exceeds u16::MAX"),
             num_merged: 0,
@@ -485,13 +452,40 @@ impl TcpGROTable {
             l2_len: l2_len.try_into().expect("l2_len exceeds u8::MAX"),
             sent_seq: BigEndian::read_u32(&pkt[tcph_offset + 4..tcph_offset + 8]),
             psh_set: pkt[tcph_offset + TCP_FLAGS_OFFSET] & TCP_FLAG_PSH != 0,
-        };
+        }
+    }
 
-        let items = self
-            .items_by_flow
-            .entry(key)
-            .or_insert_with(|| self.items_pool.pop().unwrap_or_default());
-        items.push(item);
+    /// lookupOrInsert looks up a flow for the provided packet and metadata,
+    /// returning the flow key and packets found for the flow, or inserting a
+    /// new one if none is found.
+    #[allow(clippy::too_many_arguments)]
+    fn lookup_or_insert(
+        &mut self,
+        pkt: &[u8],
+        src_addr_offset: usize,
+        dst_addr_offset: usize,
+        tcph_offset: usize,
+        tcph_len: usize,
+        l2_len: usize,
+        bufs_index: usize,
+    ) -> Option<(TcpFlowKey, &mut Vec<TcpGROItem>)> {
+        let key = TcpFlowKey::new(pkt, src_addr_offset, dst_addr_offset, tcph_offset);
+        match self.items_by_flow.entry(key) {
+            Entry::Occupied(entry) => Some((key, entry.into_mut())),
+            Entry::Vacant(entry) => {
+                let mut items = self.items_pool.pop().unwrap_or_default();
+                items.push(Self::new_item(
+                    key,
+                    pkt,
+                    tcph_offset,
+                    tcph_len,
+                    l2_len,
+                    bufs_index,
+                ));
+                entry.insert(items);
+                None
+            }
+        }
     }
 }
 
@@ -575,48 +569,15 @@ impl UdpFlowKey {
 }
 
 impl UdpGROTable {
-    /// Looks up a flow for the provided packet and metadata.
-    /// Returns a reference to the packets found for the flow and a boolean indicating if the flow already existed.
-    /// If the flow is not found, inserts a new flow and returns `None` for the items.
-    fn lookup_or_insert(
-        &mut self,
+    fn new_item(
+        key: UdpFlowKey,
         pkt: &[u8],
-        src_addr_offset: usize,
-        dst_addr_offset: usize,
-        udph_offset: usize,
-        l2_len: usize,
-        bufs_index: usize,
-    ) -> Option<&mut Vec<UdpGROItem>> {
-        let key = UdpFlowKey::new(pkt, src_addr_offset, dst_addr_offset, udph_offset);
-        if self.items_by_flow.contains_key(&key) {
-            self.items_by_flow.get_mut(&key)
-        } else {
-            self.insert(
-                pkt,
-                src_addr_offset,
-                dst_addr_offset,
-                udph_offset,
-                l2_len,
-                bufs_index,
-                false,
-            );
-            None
-        }
-    }
-
-    /// Inserts an item in the table for the provided packet and its metadata.
-    fn insert(
-        &mut self,
-        pkt: &[u8],
-        src_addr_offset: usize,
-        dst_addr_offset: usize,
         udph_offset: usize,
         l2_len: usize,
         bufs_index: usize,
         c_sum_known_invalid: bool,
-    ) {
-        let key = UdpFlowKey::new(pkt, src_addr_offset, dst_addr_offset, udph_offset);
-        let item = UdpGROItem {
+    ) -> UdpGROItem {
+        UdpGROItem {
             key,
             bufs_index: bufs_index.try_into().expect("bufs_index exceeds u16::MAX"),
             num_merged: 0,
@@ -626,12 +587,38 @@ impl UdpGROTable {
             iph_len: udph_offset.try_into().expect("iph_len exceeds u8::MAX"),
             l2_len: l2_len.try_into().expect("l2_len exceeds u8::MAX"),
             c_sum_known_invalid,
-        };
-        let items = self
-            .items_by_flow
-            .entry(key)
-            .or_insert_with(|| self.items_pool.pop().unwrap_or_default());
-        items.push(item);
+        }
+    }
+
+    /// Looks up a flow for the provided packet and metadata.
+    /// Returns the flow key and packets found for the flow, or inserts a new
+    /// flow and returns `None` if the flow did not exist.
+    fn lookup_or_insert(
+        &mut self,
+        pkt: &[u8],
+        src_addr_offset: usize,
+        dst_addr_offset: usize,
+        udph_offset: usize,
+        l2_len: usize,
+        bufs_index: usize,
+    ) -> Option<(UdpFlowKey, &mut Vec<UdpGROItem>)> {
+        let key = UdpFlowKey::new(pkt, src_addr_offset, dst_addr_offset, udph_offset);
+        match self.items_by_flow.entry(key) {
+            Entry::Occupied(entry) => Some((key, entry.into_mut())),
+            Entry::Vacant(entry) => {
+                let mut items = self.items_pool.pop().unwrap_or_default();
+                items.push(Self::new_item(
+                    key,
+                    pkt,
+                    udph_offset,
+                    l2_len,
+                    bufs_index,
+                    false,
+                ));
+                entry.insert(items);
+                None
+            }
+        }
     }
 }
 
@@ -932,11 +919,9 @@ fn coalesce_tcp_packets<B: ExpandBuffer>(
         }
         item.sent_seq = seq;
         let extend_by = coalesced_len - pkt_len;
-        let len = bufs[pkt_bufs_index].as_ref().len();
-        bufs[pkt_bufs_index].buf_resize(len + extend_by, 0);
         let target_index = item.bufs_index as usize;
         let (packet, target) = two_buffers_mut(bufs, pkt_bufs_index, target_index);
-        packet.as_mut()[bufs_offset + pkt_len..bufs_offset + pkt_len + extend_by].copy_from_slice(
+        packet.buf_extend_from_slice(
             &target.as_ref()[bufs_offset + headers_len..bufs_offset + headers_len + extend_by],
         );
         bufs.swap(item.bufs_index as usize, pkt_bufs_index);
@@ -1071,7 +1056,7 @@ fn tcp_gro<B: ExpandBuffer>(
         addr_len = 16;
     }
 
-    let items = if let Some(items) = table.lookup_or_insert(
+    let (flow_key, items) = if let Some(existing) = table.lookup_or_insert(
         pkt,
         src_addr_offset,
         src_addr_offset + addr_len,
@@ -1080,7 +1065,7 @@ fn tcp_gro<B: ExpandBuffer>(
         offset - frame_offset,
         pkt_i,
     ) {
-        items
+        existing
     } else {
         return GroResult::TableInsert;
     };
@@ -1147,15 +1132,14 @@ fn tcp_gro<B: ExpandBuffer>(
 
     // failed to coalesce with any other packets; store the item in the flow
     let pkt = &bufs[pkt_i].as_ref()[offset..];
-    table.insert(
+    items.push(TcpGROTable::new_item(
+        flow_key,
         pkt,
-        src_addr_offset,
-        src_addr_offset + addr_len,
         iph_len,
         tcph_len,
         offset - frame_offset,
         pkt_i,
-    );
+    ));
     GroResult::TableInsert
 }
 
@@ -1452,17 +1436,15 @@ fn udp_gro<B: ExpandBuffer>(
         (IPV4_SRC_ADDR_OFFSET, 4)
     };
 
-    let items = table.lookup_or_insert(
+    let (flow_key, items) = if let Some(existing) = table.lookup_or_insert(
         pkt,
         src_addr_offset,
         src_addr_offset + addr_len,
         iph_len,
         offset - frame_offset,
         pkt_i,
-    );
-
-    let items = if let Some(items) = items {
-        items
+    ) {
+        existing
     } else {
         return GroResult::TableInsert;
     };
@@ -1508,15 +1490,14 @@ fn udp_gro<B: ExpandBuffer>(
     }
     let pkt = &bufs[pkt_i].as_ref()[offset..];
     // Failed to coalesce; store the packet in the flow.
-    table.insert(
+    items.push(UdpGROTable::new_item(
+        flow_key,
         pkt,
-        src_addr_offset,
-        src_addr_offset + addr_len,
         iph_len,
         offset - frame_offset,
         pkt_i,
         pkt_csum_known_invalid,
-    );
+    ));
     GroResult::TableInsert
 }
 

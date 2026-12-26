@@ -1383,12 +1383,13 @@ impl StunInfoCollectorTrait for StunInfoCollector {
             return Err(Error::NotFound);
         }
 
+        let policy = self.underlay_policy.load_full();
+        let bind_addrs = stun_bind_addrs(&policy, false, local_port)?;
         for server in stun_servers.iter() {
-            let policy = self.underlay_policy.load_full();
             if !policy.allows_remote(server.ip()) {
                 continue;
             }
-            for bind_addr in stun_bind_addrs(&policy, false, local_port)? {
+            for bind_addr in &bind_addrs {
                 let Ok(ret) = TcpStunClient::new(*server, local_port)
                     .with_source_ip(bind_addr.ip())
                     .bind_request()
@@ -1506,15 +1507,15 @@ impl StunInfoCollector {
         } else {
             servers.to_vec()
         };
+        let Ok(bind_addrs) = stun_bind_addrs(&underlay_policy, true, 0) else {
+            return None;
+        };
         let mut ips = HostResolverIter::new(hosts, 10, true);
         while let Some(ip) = ips.next().await {
             if !underlay_policy.allows_remote(ip.ip()) {
                 continue;
             }
-            let Ok(bind_addrs) = stun_bind_addrs(&underlay_policy, true, 0) else {
-                return None;
-            };
-            for bind_addr in bind_addrs {
+            for &bind_addr in &bind_addrs {
                 let Ok(udp_socket) = UdpSocket::bind(bind_addr).await else {
                     continue;
                 };

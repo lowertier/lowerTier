@@ -6,7 +6,7 @@ use std::{
     task::{Context, Poll, ready},
 };
 
-use bytes::{Buf, Bytes};
+use bytes::{Buf, Bytes, BytesMut};
 use futures::{Sink, Stream};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio_websockets::{Message, WebSocketStream};
@@ -18,19 +18,52 @@ pub(super) const SUBPROTOCOL: &str = "lowertier-tls-v1";
 const ALPN: &[u8] = b"lowertier-wss-cdn/1";
 // TLS records fit in this bound. Writes can stop at any byte boundary.
 const WRITE_CHUNK_BYTES: usize = 32 * 1024;
+const WRITE_SLAB_BYTES: usize = WRITE_CHUNK_BYTES * 2;
 
 struct WebSocketIo<S> {
     socket: WebSocketStream<S>,
     buffered: Bytes,
+    write_slab: BytesMut,
+    // Client frames are masked in-place inside tokio-websockets, which clones
+    // shared slab slices; pass uniquely-owned buffers on the client side and
+    // reuse a rolling slab on the unmasked server side.
+    reuse_write_slab: bool,
     closed: bool,
 }
 
 impl<S> WebSocketIo<S> {
-    fn new(socket: WebSocketStream<S>) -> Self {
+    fn new(socket: WebSocketStream<S>, reuse_write_slab: bool) -> Self {
         Self {
             socket,
             buffered: Bytes::new(),
+            write_slab: if reuse_write_slab {
+                BytesMut::with_capacity(WRITE_SLAB_BYTES)
+            } else {
+                BytesMut::new()
+            },
+            reuse_write_slab,
             closed: false,
+        }
+    }
+
+    fn prepare_write_buf(&mut self, len: usize) -> BytesMut {
+        if !self.reuse_write_slab {
+            return BytesMut::with_capacity(len);
+        }
+        debug_assert!(self.write_slab.is_empty());
+        if self.write_slab.capacity() < len && !self.write_slab.try_reclaim(len) {
+            self.write_slab = BytesMut::with_capacity(WRITE_SLAB_BYTES.max(len));
+        }
+        std::mem::take(&mut self.write_slab)
+    }
+
+    fn finish_write_buf(&mut self, mut buf: BytesMut) -> Bytes {
+        if self.reuse_write_slab {
+            let payload = buf.split().freeze();
+            self.write_slab = buf;
+            payload
+        } else {
+            buf.freeze()
         }
     }
 }
@@ -84,8 +117,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WebSocketIo<S> {
         }
         ready!(Pin::new(&mut self.socket).poll_ready(cx)).map_err(io::Error::other)?;
         let count = data.len().min(WRITE_CHUNK_BYTES);
+        let mut buf = self.prepare_write_buf(count);
+        buf.extend_from_slice(&data[..count]);
+        let payload = self.finish_write_buf(buf);
         Pin::new(&mut self.socket)
-            .start_send(Message::binary(bytes::BytesMut::from(&data[..count])))
+            .start_send(Message::binary(payload))
             .map_err(io::Error::other)?;
         Poll::Ready(Ok(count))
     }
@@ -107,7 +143,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WebSocketIo<S> {
             return Poll::Ready(Ok(0));
         }
         ready!(Pin::new(&mut self.socket).poll_ready(cx)).map_err(io::Error::other)?;
-        let mut buf = bytes::BytesMut::with_capacity(total);
+        let mut buf = self.prepare_write_buf(total);
         let mut remaining = total;
         for slice in bufs {
             if remaining == 0 {
@@ -119,8 +155,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> AsyncWrite for WebSocketIo<S> {
                 remaining -= take;
             }
         }
+        let payload = self.finish_write_buf(buf);
         Pin::new(&mut self.socket)
-            .start_send(Message::binary(buf))
+            .start_send(Message::binary(payload))
             .map_err(io::Error::other)?;
         Poll::Ready(Ok(total))
     }
@@ -161,15 +198,24 @@ fn wrap<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     Box::new(tunnel)
 }
 
+fn cdn_tls_acceptor() -> Result<&'static TlsAcceptor, TunnelError> {
+    static ACCEPTOR: std::sync::OnceLock<TlsAcceptor> = std::sync::OnceLock::new();
+    if let Some(acceptor) = ACCEPTOR.get() {
+        return Ok(acceptor);
+    }
+    let mut config = wss_server_config(&crate::common::config::gen_default_flags())?;
+    config.alpn_protocols = vec![ALPN.to_vec()];
+    let acceptor = TlsAcceptor::from(Arc::new(config));
+    Ok(ACCEPTOR.get_or_init(|| acceptor))
+}
+
 pub(super) async fn accept<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     socket: WebSocketStream<S>,
     info: TunnelInfo,
     guard: Arc<super::super::ProbeGuard>,
 ) -> Result<Box<dyn Tunnel>, TunnelError> {
-    let mut config = wss_server_config(&crate::common::config::gen_default_flags())?;
-    config.alpn_protocols = vec![ALPN.to_vec()];
-    let stream = TlsAcceptor::from(Arc::new(config))
-        .accept(WebSocketIo::new(socket))
+    let stream = cdn_tls_acceptor()?
+        .accept(WebSocketIo::new(socket, true))
         .await?;
     let binding = derive_wss_binding(|output| {
         stream
@@ -192,7 +238,7 @@ pub(super) async fn connect<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     // Noise authenticates this endpoint and binds its transcript to inner TLS.
     // The outer CDN TLS connection still requires a valid public certificate.
     let stream = super::super::browser_tls::connect(
-        WebSocketIo::new(socket),
+        WebSocketIo::new(socket, false),
         "challenges.cloudflare.com",
         &[ALPN],
         false,

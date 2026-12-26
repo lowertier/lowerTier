@@ -39,7 +39,7 @@ const TUN_BUFFER_BATCHES_PER_QUEUE: usize = 2;
 
 fn tun_segment_capacity(mtu: usize) -> (usize, usize) {
     let payload_offset = ZCPacketType::NIC.get_packet_offsets().payload_offset;
-    let segment_capacity = payload_offset + mtu.max(1500) + 256 + TAIL_RESERVED_SIZE;
+    let segment_capacity = payload_offset + mtu.max(1500) + 64 + TAIL_RESERVED_SIZE;
     (payload_offset, segment_capacity)
 }
 

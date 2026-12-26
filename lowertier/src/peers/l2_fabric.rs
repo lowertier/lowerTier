@@ -772,19 +772,22 @@ impl L2Fabric {
             return EthernetDestination::Known(entry.peer_id);
         }
         drop(entry);
-        let _maintenance = self.maintenance.lock().unwrap();
-        if self
-            .fdb
-            .remove_if(&key, |_, entry| {
-                if now.saturating_duration_since(entry.last_seen) <= self.age {
-                    return false;
-                }
-                self.release_peer_entry(entry.peer_id);
-                true
-            })
-            .is_some()
-        {
-            self.entry_count.fetch_sub(1, Ordering::AcqRel);
+        // Avoid stalling hot-path L2 forwarding behind periodic FDB maintenance;
+        // if maintenance is already active, let it reclaim this expired entry.
+        if let Ok(_maintenance) = self.maintenance.try_lock() {
+            if self
+                .fdb
+                .remove_if(&key, |_, entry| {
+                    if now.saturating_duration_since(entry.last_seen) <= self.age {
+                        return false;
+                    }
+                    self.release_peer_entry(entry.peer_id);
+                    true
+                })
+                .is_some()
+            {
+                self.entry_count.fetch_sub(1, Ordering::AcqRel);
+            }
         }
         EthernetDestination::Flood
     }

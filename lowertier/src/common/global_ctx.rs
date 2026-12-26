@@ -1851,6 +1851,13 @@ impl GlobalCtx {
 
     #[tracing::instrument(ret, skip(self))]
     pub fn should_deny_proxy(&self, dst_addr: &SocketAddr, is_udp: bool) -> bool {
+        let port = dst_addr.port();
+        if !self.is_port_in_running_listeners(port, is_udp)
+            && (is_udp || !protected_port::is_protected_tcp_port(port))
+        {
+            return false;
+        }
+
         let _g = self.net_ns.guard();
         let ip = dst_addr.ip();
         let dst_is_local_et_ip = self.is_ip_local_virtual_ip(&ip);
@@ -1866,13 +1873,7 @@ impl GlobalCtx {
             is_udp
         );
 
-        if dst_is_local_et_ip || dst_is_local_phy_ip {
-            // if is local ip, make sure the port is not one of the listening ports
-            self.is_port_in_running_listeners(dst_addr.port(), is_udp)
-                || (!is_udp && protected_port::is_protected_tcp_port(dst_addr.port()))
-        } else {
-            false
-        }
+        dst_is_local_et_ip || dst_is_local_phy_ip
     }
 }
 

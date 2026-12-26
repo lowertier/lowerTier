@@ -1,7 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     future::Future,
-    net::IpAddr,
     sync::{Arc, Weak},
     time::Duration,
 };
@@ -11,9 +10,9 @@ use quanta::Instant;
 use tokio::{task::JoinSet, time::timeout};
 
 use crate::{
-    common::{dns::socket_addrs, join_joinset_background},
+    common::join_joinset_background,
     proto::api::instance::{Connector, ConnectorStatus},
-    tunnel::IpVersion,
+    tunnel::{IpVersion, TunnelError},
 };
 
 use crate::{
@@ -40,6 +39,8 @@ struct ConnectorManagerData {
     failures: DashMap<url::Url, u32>,
     /// Supplied seed URLs own effective transport URLs. Flag changes do not change ownership keys.
     seeds: std::sync::Mutex<BTreeMap<url::Url, BTreeSet<url::Url>>>,
+    /// Temporary trackerless fallback seeds learned from verified public-IP mesh peers.
+    learned_seeds: std::sync::Mutex<BTreeSet<url::Url>>,
     peer_manager: Weak<PeerManager>,
     global_ctx: ArcGlobalCtx,
 }
@@ -87,6 +88,7 @@ impl ManualConnectorManager {
                 cold_until: DashMap::new(),
                 failures: DashMap::new(),
                 seeds: std::sync::Mutex::new(BTreeMap::new()),
+                learned_seeds: std::sync::Mutex::new(BTreeSet::new()),
                 peer_manager: Arc::downgrade(&peer_manager),
                 global_ctx,
             }),
@@ -104,15 +106,41 @@ impl ManualConnectorManager {
         Duration::from_secs(20)
     }
 
-    fn strict_reconnect_ip_versions(dead_url: &url::Url) -> Vec<IpVersion> {
-        match dead_url
-            .host_str()
-            .and_then(|host| host.parse::<IpAddr>().ok())
-        {
-            Some(IpAddr::V4(_)) => vec![IpVersion::V4],
-            Some(IpAddr::V6(_)) => vec![IpVersion::V6],
-            None => vec![IpVersion::Both],
+    fn reconnect_ip_versions(
+        dead_url: &url::Url,
+        enable_ipv6: bool,
+        strict_deny: bool,
+    ) -> Vec<IpVersion> {
+        match dead_url.host() {
+            Some(url::Host::Ipv4(_)) => vec![IpVersion::V4],
+            Some(url::Host::Ipv6(_)) => {
+                if enable_ipv6 {
+                    vec![IpVersion::V6]
+                } else {
+                    vec![]
+                }
+            }
+            Some(url::Host::Domain(_)) | None => {
+                if strict_deny {
+                    vec![IpVersion::Both]
+                } else if enable_ipv6 {
+                    vec![IpVersion::V4, IpVersion::V6]
+                } else {
+                    vec![IpVersion::V4]
+                }
+            }
         }
+    }
+
+    fn is_non_family_reconnect_error(error: &Error) -> bool {
+        matches!(
+            error,
+            Error::TunnelError(
+                TunnelError::InvalidAddr(_)
+                    | TunnelError::InvalidProtocol(_)
+                    | TunnelError::UnderlayPolicyDenied(_)
+            ) | Error::SecretKeyError(_)
+        ) || matches!(error, Error::AnyhowError(err) if err.to_string().starts_with("resolve timeout"))
     }
 
     fn remaining_budget(started_at: Instant, total_timeout: Duration) -> Option<Duration> {
@@ -155,6 +183,63 @@ impl ManualConnectorManager {
 }
 
 impl ManualConnectorManager {
+    /// Register or refresh temporary camouflaged public-IP fallback seeds learned from
+    /// previous authenticated mesh peers without modifying user-configured static peers.
+    pub(crate) fn sync_learned_seeds(&self, urls: &[url::Url]) {
+        let configured: BTreeSet<url::Url> = self
+            .data
+            .global_ctx
+            .config
+            .get_peers()
+            .into_iter()
+            .map(|peer| peer.uri)
+            .collect();
+        let desired: BTreeSet<url::Url> = urls
+            .iter()
+            .filter(|url| !configured.contains(*url))
+            .cloned()
+            .collect();
+        let (to_remove, to_add) = {
+            let mut learned = self.data.learned_seeds.lock().unwrap();
+            let to_remove: Vec<url::Url> = learned.difference(&desired).cloned().collect();
+            let to_add: Vec<url::Url> = desired.difference(&learned).cloned().collect();
+            *learned = desired;
+            (to_remove, to_add)
+        };
+        for url in to_remove {
+            if !configured.contains(&url) {
+                let _ = self.remove_connector(url);
+            }
+        }
+        for url in to_add {
+            self.add_single_connector_by_url(url);
+        }
+    }
+
+    /// Release temporary learned fallback seeds once live mesh connectivity is established.
+    pub(crate) fn clear_learned_seeds(&self) {
+        let to_remove: Vec<url::Url> = {
+            let mut learned = self.data.learned_seeds.lock().unwrap();
+            if learned.is_empty() {
+                return;
+            }
+            std::mem::take(&mut *learned).into_iter().collect()
+        };
+        let configured: BTreeSet<url::Url> = self
+            .data
+            .global_ctx
+            .config
+            .get_peers()
+            .into_iter()
+            .map(|peer| peer.uri)
+            .collect();
+        for url in to_remove {
+            if !configured.contains(&url) {
+                let _ = self.remove_connector(url);
+            }
+        }
+    }
+
     /// Register one transport URL without creating alternatives.
     ///
     /// Existing alternatives for the same seed remain registered.
@@ -524,63 +609,16 @@ impl ManualConnectorManager {
     ) -> Result<(), Error> {
         tracing::info!("reconnect: {}", dead_url);
 
-        let mut ip_versions = if data.global_ctx.get_underlay_policy().strict_deny_active() {
-            Self::strict_reconnect_ip_versions(&dead_url)
-        } else {
-            vec![]
-        };
-        if !ip_versions.is_empty() {
-            tracing::debug!(
-                ?dead_url,
-                "strict reconnect skipped preflight DNS resolution"
-            );
-        } else {
-            let converted_dead_url =
-                match crate::common::idn::convert_idn_to_ascii(dead_url.clone()) {
-                    Ok(url) => url,
-                    Err(error) => {
-                        let error: Error = error.into();
-                        Self::emit_connect_error(&data, &dead_url, IpVersion::Both, &error);
-                        return Err(error);
-                    }
-                };
-            let addrs = match Self::with_reconnect_timeout(
-                "resolve",
-                Instant::now(),
-                Self::reconnect_timeout(&dead_url),
-                socket_addrs(&converted_dead_url, || Some(1000)),
-            )
-            .await
-            {
-                Ok(addrs) => addrs,
-                Err(error) => {
-                    Self::emit_connect_error(&data, &dead_url, IpVersion::Both, &error);
-                    return Err(error);
-                }
-            };
-            tracing::info!(?addrs, ?dead_url, "get ip from url done");
-            let enable_ipv6 = data.global_ctx.get_flags().enable_ipv6;
-            let mut has_ipv4 = false;
-            let mut has_ipv6 = false;
-            for addr in addrs {
-                if addr.is_ipv4() {
-                    if !has_ipv4 {
-                        ip_versions.insert(0, IpVersion::V4);
-                    }
-                    has_ipv4 = true;
-                } else if addr.is_ipv6() && enable_ipv6 {
-                    if !has_ipv6 {
-                        ip_versions.push(IpVersion::V6);
-                    }
-                    has_ipv6 = true;
-                }
-            }
-        }
+        let enable_ipv6 = data.global_ctx.get_flags().enable_ipv6;
+        let strict_deny = data.global_ctx.get_underlay_policy().strict_deny_active();
+        let ip_versions = Self::reconnect_ip_versions(&dead_url, enable_ipv6, strict_deny);
 
         let mut reconn_ret = Err(Error::AnyhowError(anyhow::anyhow!(
             "cannot get ip from url"
         )));
-        for ip_version in ip_versions {
+        let mut had_family_attempt = false;
+        let last_idx = ip_versions.len().saturating_sub(1);
+        for (idx, ip_version) in ip_versions.into_iter().enumerate() {
             let started_at = Instant::now();
             let ret = Self::conn_reconnect_with_ip_version(
                 data.clone(),
@@ -595,8 +633,21 @@ impl ManualConnectorManager {
             match ret {
                 Ok(result) => return Ok(result),
                 Err(error) => {
+                    let is_no_dns_for_family =
+                        matches!(error, Error::TunnelError(TunnelError::NoDnsRecordFound(_)));
+                    if is_no_dns_for_family && (idx < last_idx || had_family_attempt) {
+                        if !had_family_attempt {
+                            reconn_ret = Err(error);
+                        }
+                        continue;
+                    }
+                    let stop = Self::is_non_family_reconnect_error(&error);
                     Self::emit_connect_error(&data, &dead_url, ip_version, &error);
                     reconn_ret = Err(error);
+                    had_family_attempt = true;
+                    if stop {
+                        break;
+                    }
                 }
             }
         }
@@ -989,6 +1040,42 @@ mod tests {
             )
             .unwrap()
                 > Duration::from_secs(8)
+        );
+    }
+
+    #[test]
+    fn reconnect_ip_versions_avoids_preflight_dns() {
+        let v4: url::Url = "quic://198.51.100.1:443".parse().unwrap();
+        let v6: url::Url = "quic://[2001:db8::1]:443".parse().unwrap();
+        let host: url::Url = "quic://peer.example.invalid:443".parse().unwrap();
+
+        assert_eq!(
+            ManualConnectorManager::reconnect_ip_versions(&v4, false, false),
+            vec![IpVersion::V4]
+        );
+        assert_eq!(
+            ManualConnectorManager::reconnect_ip_versions(&v6, false, false),
+            vec![]
+        );
+        assert_eq!(
+            ManualConnectorManager::reconnect_ip_versions(&v6, true, false),
+            vec![IpVersion::V6]
+        );
+        assert_eq!(
+            ManualConnectorManager::reconnect_ip_versions(&v6, true, true),
+            vec![IpVersion::V6]
+        );
+        assert_eq!(
+            ManualConnectorManager::reconnect_ip_versions(&host, false, false),
+            vec![IpVersion::V4]
+        );
+        assert_eq!(
+            ManualConnectorManager::reconnect_ip_versions(&host, true, false),
+            vec![IpVersion::V4, IpVersion::V6]
+        );
+        assert_eq!(
+            ManualConnectorManager::reconnect_ip_versions(&host, true, true),
+            vec![IpVersion::Both]
         );
     }
 }

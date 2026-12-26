@@ -468,18 +468,22 @@ impl<S: AsyncRead + Unpin> AsyncRead for ProbeIo<S> {
         let Some(guard) = this.guard.clone() else {
             return Pin::new(&mut this.inner).poll_read(cx, out);
         };
-        // Keep the owner stable while a lane joins the shared session.
-        let owner = guard.session.lock();
-        if this.authenticated(&owner, cx)? {
-            return Pin::new(&mut this.inner).poll_read(cx, out);
-        }
-        let mut session = owner.lock();
-        let count = out.remaining().min(session.remaining);
-        let mut limited = ReadBuf::new(out.initialize_unfilled_to(count));
+        // Snapshot the remaining budget and release both locks before polling
+        // inner TLS/socket I/O so crypto and syscalls never run under a mutex.
+        let (owner, limit) = {
+            let owner = guard.session.lock().clone();
+            if this.authenticated(&owner, cx)? {
+                return Pin::new(&mut this.inner).poll_read(cx, out);
+            }
+            let remaining = owner.lock().remaining;
+            (owner, out.remaining().min(remaining))
+        };
+        let mut limited = ReadBuf::new(out.initialize_unfilled_to(limit));
         let result = Pin::new(&mut this.inner).poll_read(cx, &mut limited);
         let count = limited.filled().len();
-        session.remaining -= count;
         if count != 0 {
+            let mut session = owner.lock();
+            session.remaining = session.remaining.saturating_sub(count);
             session.activity = Instant::now();
         }
         out.advance(count);
@@ -500,22 +504,27 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ProbeIo<S> {
         let Some(guard) = this.guard.clone() else {
             return Pin::new(&mut this.inner).poll_write(cx, bytes);
         };
-        let owner = guard.session.lock();
-        if this.authenticated(&owner, cx)? {
-            return Pin::new(&mut this.inner).poll_write(cx, bytes);
-        }
-        let mut session = owner.lock();
-        if session.enforce_admission && session.permit.is_none() {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "probe session limit",
-            )));
-        }
-        let count = bytes.len().min(session.remaining);
-        let result = Pin::new(&mut this.inner).poll_write(cx, &bytes[..count]);
+        let (owner, limit) = {
+            let owner = guard.session.lock().clone();
+            if this.authenticated(&owner, cx)? {
+                return Pin::new(&mut this.inner).poll_write(cx, bytes);
+            }
+            let session = owner.lock();
+            if session.enforce_admission && session.permit.is_none() {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "probe session limit",
+                )));
+            }
+            let limit = bytes.len().min(session.remaining);
+            drop(session);
+            (owner, limit)
+        };
+        let result = Pin::new(&mut this.inner).poll_write(cx, &bytes[..limit]);
         if let Poll::Ready(Ok(count)) = result {
-            session.remaining -= count;
             if count != 0 {
+                let mut session = owner.lock();
+                session.remaining = session.remaining.saturating_sub(count);
                 session.activity = Instant::now();
             }
         }
@@ -531,30 +540,36 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for ProbeIo<S> {
         let Some(guard) = this.guard.clone() else {
             return Pin::new(&mut this.inner).poll_write_vectored(cx, bytes);
         };
-        let owner = guard.session.lock();
-        if this.authenticated(&owner, cx)? {
-            return Pin::new(&mut this.inner).poll_write_vectored(cx, bytes);
-        }
-        let mut session = owner.lock();
-        if session.enforce_admission && session.permit.is_none() {
-            return Poll::Ready(Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "probe session limit",
-            )));
-        }
+        let (owner, remaining) = {
+            let owner = guard.session.lock().clone();
+            if this.authenticated(&owner, cx)? {
+                return Pin::new(&mut this.inner).poll_write_vectored(cx, bytes);
+            }
+            let session = owner.lock();
+            if session.enforce_admission && session.permit.is_none() {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "probe session limit",
+                )));
+            }
+            let remaining = session.remaining;
+            drop(session);
+            (owner, remaining)
+        };
         let total = bytes.iter().map(|bytes| bytes.len()).sum::<usize>();
-        let result = if total <= session.remaining {
+        let result = if total <= remaining {
             Pin::new(&mut this.inner).poll_write_vectored(cx, bytes)
         } else {
             let first = bytes
                 .iter()
                 .find(|bytes| !bytes.is_empty())
                 .map_or(&[][..], |bytes| &bytes[..]);
-            Pin::new(&mut this.inner).poll_write(cx, &first[..first.len().min(session.remaining)])
+            Pin::new(&mut this.inner).poll_write(cx, &first[..first.len().min(remaining)])
         };
         if let Poll::Ready(Ok(count)) = result {
-            session.remaining -= count;
             if count != 0 {
+                let mut session = owner.lock();
+                session.remaining = session.remaining.saturating_sub(count);
                 session.activity = Instant::now();
             }
         }

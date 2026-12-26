@@ -31,6 +31,7 @@ pub(crate) const RECEIVE_CAPABILITY: u64 = 1;
 pub(crate) const LOCAL_DESTINATION_CAPABILITY: u64 = 1 << 1;
 const SOURCE_HEADER: &str = "lowertier-proxy-v1";
 const COPY_BYTES: usize = 32 * 1024;
+const UPLOAD_SLAB_BYTES: usize = COPY_BYTES * 2;
 pub(super) const MAX_STREAMS: usize = 32;
 type H3Requests = h3::client::SendRequest<fast_h3::OpenStreams, Bytes>;
 #[derive(Clone)]
@@ -688,16 +689,22 @@ impl ProxyStream {
             let endpoint = self.endpoint.clone();
             let upload = async move {
                 let mut total = 0;
+                let mut slab = BytesMut::with_capacity(UPLOAD_SLAB_BYTES);
                 loop {
                     endpoint.check()?;
-                    let mut bytes = BytesMut::with_capacity(COPY_BYTES);
-                    let length = read.read_buf(&mut bytes).await?;
+                    if slab.capacity() < COPY_BYTES && !slab.try_reclaim(COPY_BYTES) {
+                        slab = BytesMut::with_capacity(UPLOAD_SLAB_BYTES);
+                    }
+                    let length = (&mut read)
+                        .take(COPY_BYTES as u64)
+                        .read_buf(&mut slab)
+                        .await?;
                     endpoint.check()?;
                     if length == 0 {
                         send.finish().await?;
                         return Ok::<_, io::Error>(total);
                     }
-                    send.data(bytes.freeze()).await?;
+                    send.data(slab.split().freeze()).await?;
                     total += length as u64;
                     endpoint.metrics.get().unwrap().tx_bytes.add(length as u64);
                 }

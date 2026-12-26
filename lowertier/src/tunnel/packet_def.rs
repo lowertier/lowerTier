@@ -414,6 +414,22 @@ pub(crate) fn bounded_owned_buffer(bytes: Bytes) -> BytesMut {
     if !bytes.is_unique() {
         return BytesMut::from(bytes.as_ref());
     }
+    // For multi-packet coalesced slabs (e.g. HTTP/2 DATA chunks with a small
+    // frame header prefix), convert directly via try_into_mut() to avoid
+    // memmoving the entire slab left through Vec and churning Box<Shared>.
+    // Small slices still normalize via Vec so a tiny tail slice cannot pin an
+    // oversized 64 KiB receive slab.
+    if bytes.len() > 2048 {
+        return match bytes.try_into_mut() {
+            Ok(mut_buf)
+                if mut_buf.capacity().saturating_sub(mut_buf.len()) <= COMPACT_SPARE_THRESHOLD =>
+            {
+                mut_buf
+            }
+            Ok(mut_buf) => BytesMut::from(mut_buf.as_ref()),
+            Err(bytes) => BytesMut::from(bytes.as_ref()),
+        };
+    }
     let storage: Vec<u8> = bytes.into();
     if storage.capacity().saturating_sub(storage.len()) > COMPACT_SPARE_THRESHOLD {
         BytesMut::from(storage.as_slice())
@@ -1472,6 +1488,12 @@ impl ZCPacket {
     }
 
     fn should_release_spare_capacity(&self) -> bool {
+        // Normal pool-sized TUN slabs return directly to ReusableBufferPool on
+        // drop; only compact oversized (e.g. GRO/poison) or non-pooled slabs so
+        // 1280 B MTU frames and TCP ACKs stay zero-copy.
+        if self.reusable_pool.is_some() && self.retained_buffer_capacity() <= 2048 {
+            return false;
+        }
         self.retained_buffer_capacity()
             .saturating_sub(self.inner.len())
             > COMPACT_SPARE_THRESHOLD

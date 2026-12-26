@@ -292,8 +292,9 @@ impl IcmpProxy {
             async move {
                 loop {
                     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-                    nat_table.retain(|_, v| v.start_time.elapsed().as_secs() < 20);
-                    nat_table.shrink_to_fit();
+                    if !nat_table.is_empty() {
+                        nat_table.retain(|_, v| v.start_time.elapsed().as_secs() < 20);
+                    }
                 }
             }
             .instrument(tracing::info_span!("icmp proxy nat table cleaner")),
@@ -349,12 +350,25 @@ impl IcmpProxy {
         dst_ip: Ipv4Addr,
         icmp_packet: &icmp::echo_request::EchoRequestPacket,
     ) -> Result<(), Error> {
-        self.socket
+        let socket = self
+            .socket
             .lock()
             .unwrap()
             .as_ref()
-            .with_context(|| "icmp socket not created")?
-            .send_to(icmp_packet.packet(), &SocketAddrV4::new(dst_ip, 0).into())?;
+            .cloned()
+            .with_context(|| "icmp socket not created")?;
+        #[cfg(unix)]
+        {
+            socket.send_to_with_flags(
+                icmp_packet.packet(),
+                &SocketAddrV4::new(dst_ip, 0).into(),
+                nix::libc::MSG_DONTWAIT,
+            )?;
+        }
+        #[cfg(not(unix))]
+        {
+            socket.send_to(icmp_packet.packet(), &SocketAddrV4::new(dst_ip, 0).into())?;
+        }
 
         Ok(())
     }

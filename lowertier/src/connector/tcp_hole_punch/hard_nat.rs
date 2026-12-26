@@ -24,6 +24,7 @@ pub(super) fn mapping_varies(mapping: &TcpPortMappings) -> bool {
         .any(|address| mapping.addresses.first() != Some(address))
 }
 
+#[cfg(all(unix, test))]
 fn connection_limit(mode: Strategy) -> Result<usize> {
     let per_connection = if mode == Strategy::SocketPool { 2 } else { 1 };
     crate::connector::traversal_resources::capacity(
@@ -33,13 +34,23 @@ fn connection_limit(mode: Strategy) -> Result<usize> {
     )
 }
 
+async fn connection_limit_async(mode: Strategy) -> Result<usize> {
+    let per_connection = if mode == Strategy::SocketPool { 2 } else { 1 };
+    crate::connector::traversal_resources::capacity_async(
+        per_connection,
+        STREAM_RESERVE,
+        EXPANDED_SOCKET_LIMIT,
+    )
+    .await
+}
+
 pub(super) struct Prepared {
     mode: Strategy,
     local: SocketAddr,
     candidates: Vec<SocketAddr>,
     listeners: Vec<Arc<TcpListener>>,
     ports: Vec<u16>,
-    connection_limit: usize,
+    connection_limit: Option<usize>,
     // Drop owned listeners before releasing this permit.
     permit: Option<Arc<tokio::sync::SemaphorePermit<'static>>>,
 }
@@ -57,11 +68,10 @@ impl Prepared {
         } else {
             Vec::new()
         };
-        Self::with_ports(ctx, local, candidates, mode, ports)
+        Self::validate_and_build(local, candidates, mode, ports)
     }
 
-    fn with_ports(
-        ctx: &ArcGlobalCtx,
+    fn validate_and_build(
         local: SocketAddr,
         candidates: Vec<SocketAddr>,
         mode: Strategy,
@@ -76,23 +86,48 @@ impl Prepared {
             ports.len() <= PORT_SEARCH_LIMIT,
             "TCP search port limit exceeded"
         );
-        let connection_limit = connection_limit(mode)?;
-        let mut listeners = Vec::new();
-        if mode == Strategy::SocketPool {
-            for _ in 0..connection_limit {
-                listeners.push(Arc::new(listen(ctx, SocketAddr::new(local.ip(), 0))?));
-            }
-        }
-        tracing::debug!(?mode, connection_limit, "TCP traversal descriptor capacity");
         Ok(Self {
             mode,
             local,
             candidates,
-            listeners,
+            listeners: Vec::new(),
             ports,
-            connection_limit,
+            connection_limit: None,
             permit: None,
         })
+    }
+
+    async fn initialize(&mut self, ctx: &ArcGlobalCtx) -> Result<usize> {
+        if let Some(limit) = self.connection_limit {
+            return Ok(limit);
+        }
+        let connection_limit = connection_limit_async(self.mode).await?;
+        if self.mode == Strategy::SocketPool {
+            for _ in 0..connection_limit {
+                self.listeners
+                    .push(Arc::new(listen(ctx, SocketAddr::new(self.local.ip(), 0))?));
+            }
+        }
+        self.connection_limit = Some(connection_limit);
+        tracing::debug!(
+            mode = ?self.mode,
+            connection_limit,
+            "TCP traversal descriptor capacity"
+        );
+        Ok(connection_limit)
+    }
+
+    #[cfg(test)]
+    async fn with_ports(
+        ctx: &ArcGlobalCtx,
+        local: SocketAddr,
+        candidates: Vec<SocketAddr>,
+        mode: Strategy,
+        ports: Vec<u16>,
+    ) -> Result<Self> {
+        let mut prepared = Self::validate_and_build(local, candidates, mode, ports)?;
+        prepared.initialize(ctx).await?;
+        Ok(prepared)
     }
 
     pub(super) fn with_permit(mut self, permit: tokio::sync::SemaphorePermit<'static>) -> Self {
@@ -108,7 +143,12 @@ impl Prepared {
         self.run_inner(ctx, streams).await
     }
 
-    async fn run_inner(self, ctx: ArcGlobalCtx, streams: mpsc::Sender<TcpStream>) -> Result<()> {
+    async fn run_inner(
+        mut self,
+        ctx: ArcGlobalCtx,
+        streams: mpsc::Sender<TcpStream>,
+    ) -> Result<()> {
+        let connection_limit = self.initialize(&ctx).await?;
         let mut accepts = futures::stream::FuturesUnordered::new();
         let mut locals = Vec::new();
         for listener in &self.listeners {
@@ -125,7 +165,7 @@ impl Prepared {
         loop {
             tokio::select! {
                 _ = streams.closed() => return Ok(()),
-                _ = tick.tick(), if connects.len() < self.connection_limit => {
+                _ = tick.tick(), if connects.len() < connection_limit => {
                     let attempt = match self.mode {
                         Strategy::SocketPool => {
                             let index = next % locals.len();
@@ -203,6 +243,7 @@ mod tests {
             let listener = listen(&ctx, "127.0.0.1:0".parse().unwrap()).unwrap();
             let local = listener.local_addr().unwrap();
             let prepared = Prepared::with_ports(&ctx, local, vec![local], mode, vec![local.port()])
+                .await
                 .unwrap()
                 .with_permit(PERMIT.acquire().await.unwrap());
             let ownership = Arc::downgrade(prepared.permit.as_ref().unwrap());
@@ -249,8 +290,9 @@ mod tests {
                         Strategy::SocketPool,
                         vec![],
                     )
+                    .await
                     .unwrap();
-                    assert_eq!(pool.listeners.len(), pool.connection_limit);
+                    assert_eq!(pool.listeners.len(), pool.connection_limit.unwrap());
                     let target = pool.listeners.last().unwrap().local_addr().unwrap();
                     let search = Prepared::with_ports(
                         &ctx,
@@ -259,6 +301,7 @@ mod tests {
                         Strategy::PortSearch,
                         vec![stale.port(), target.port()],
                     )
+                    .await
                     .unwrap();
                     assert_ne!(target, stale);
                     drop(closed);
@@ -354,13 +397,16 @@ mod tests {
             let local = "127.0.0.1:0".parse().unwrap();
             for mode in [Strategy::SocketPool, Strategy::PortSearch] {
                 let available = 256 - open_descriptors().unwrap();
-                let pool = Prepared::with_ports(&ctx, local, vec![local], mode, vec![1]).unwrap();
+                let pool = Prepared::with_ports(&ctx, local, vec![local], mode, vec![1])
+                    .await
+                    .unwrap();
                 let listeners = pool.listeners.len();
+                let limit = pool.connection_limit.unwrap();
                 // Own the full connection and handoff capacity, including sockets awaiting TLS.
-                let _pending = (0..pool.connection_limit + STREAM_RESERVE)
+                let _pending = (0..limit + STREAM_RESERVE)
                     .map(|_| TcpSocket::new_v4().unwrap())
                     .collect::<Vec<_>>();
-                assert!(listeners + pool.connection_limit + STREAM_RESERVE <= available / 2);
+                assert!(listeners + limit + STREAM_RESERVE <= available / 2);
                 let control = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
                 let client = std::net::TcpStream::connect(control.local_addr().unwrap()).unwrap();
                 let (server, _) = control.accept().unwrap();

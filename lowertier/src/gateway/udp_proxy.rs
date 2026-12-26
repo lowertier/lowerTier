@@ -129,25 +129,23 @@ fn sockaddr_storage_to_v4(
 }
 
 #[cfg(unix)]
-fn try_recv_udp_reply(
+fn recvmsg_udp_reply(
     socket: &UdpSocket,
-    pool_buf: &mut [u8],
-    payload_start: usize,
-    jumbo_scratch: &mut [u8],
+    head: &mut [u8],
+    tail_ptr: *mut u8,
+    tail_len: usize,
 ) -> std::io::Result<(usize, Option<SocketAddrV4>)> {
     let fd = socket.as_raw_fd();
-    let head_slice = &mut pool_buf[payload_start..payload_start + UDP_POOL_PAYLOAD_CAPACITY];
-    let tail_slice = &mut jumbo_scratch[IP_UDP_HEADER_LEN + UDP_POOL_PAYLOAD_CAPACITY..];
     socket.try_io(Interest::READABLE, || {
         let mut addr: nix::libc::sockaddr_storage = unsafe { std::mem::zeroed() };
         let mut iovs = [
             nix::libc::iovec {
-                iov_base: head_slice.as_mut_ptr().cast(),
-                iov_len: head_slice.len(),
+                iov_base: head.as_mut_ptr().cast(),
+                iov_len: head.len(),
             },
             nix::libc::iovec {
-                iov_base: tail_slice.as_mut_ptr().cast(),
-                iov_len: tail_slice.len(),
+                iov_base: tail_ptr.cast(),
+                iov_len: tail_len,
             },
         ];
         let mut msg: nix::libc::msghdr = unsafe { std::mem::zeroed() };
@@ -171,23 +169,106 @@ fn try_recv_udp_reply(
     })
 }
 
+#[cfg(unix)]
+fn try_recv_udp_reply(
+    socket: &UdpSocket,
+    pool_buf: &mut [u8],
+    payload_start: usize,
+    jumbo_scratch: &mut Option<Vec<u8>>,
+) -> std::io::Result<(usize, Option<SocketAddrV4>)> {
+    use std::cell::RefCell;
+    use std::mem::MaybeUninit;
+
+    const JUMBO_TAIL_CAPACITY: usize = UDP_JUMBO_PAYLOAD_CAPACITY - UDP_POOL_PAYLOAD_CAPACITY;
+    thread_local! {
+        static TAIL_SCRATCH: RefCell<Box<[MaybeUninit<u8>]>> =
+            RefCell::new(Box::new_uninit_slice(JUMBO_TAIL_CAPACITY));
+    }
+
+    let head_slice = &mut pool_buf[payload_start..payload_start + UDP_POOL_PAYLOAD_CAPACITY];
+
+    if let Some(jumbo) = jumbo_scratch.as_mut() {
+        let tail_slice = &mut jumbo[IP_UDP_HEADER_LEN + UDP_POOL_PAYLOAD_CAPACITY..];
+        let (len, src_v4) =
+            recvmsg_udp_reply(socket, head_slice, tail_slice.as_mut_ptr(), tail_slice.len())?;
+        if len > UDP_POOL_PAYLOAD_CAPACITY && src_v4.is_some() {
+            jumbo[IP_UDP_HEADER_LEN..IP_UDP_HEADER_LEN + UDP_POOL_PAYLOAD_CAPACITY]
+                .copy_from_slice(head_slice);
+        }
+        Ok((len, src_v4))
+    } else {
+        TAIL_SCRATCH.with(|cell| {
+            let mut tail_buf = cell.borrow_mut();
+            let (len, src_v4) = recvmsg_udp_reply(
+                socket,
+                head_slice,
+                tail_buf.as_mut_ptr().cast(),
+                tail_buf.len(),
+            )?;
+            if len > UDP_POOL_PAYLOAD_CAPACITY && src_v4.is_some() {
+                let tail_len = (len - UDP_POOL_PAYLOAD_CAPACITY).min(tail_buf.len());
+                let jumbo = jumbo_scratch.get_or_insert_with(|| {
+                    vec![0u8; IP_UDP_HEADER_LEN + UDP_JUMBO_PAYLOAD_CAPACITY]
+                });
+                jumbo[IP_UDP_HEADER_LEN..IP_UDP_HEADER_LEN + UDP_POOL_PAYLOAD_CAPACITY]
+                    .copy_from_slice(head_slice);
+                // SAFETY: `recvmsg` wrote `len` bytes sequentially across `head_slice`
+                // (`UDP_POOL_PAYLOAD_CAPACITY` bytes) and `tail_buf[..tail_len]`.
+                let tail_init =
+                    unsafe { std::slice::from_raw_parts(tail_buf.as_ptr().cast::<u8>(), tail_len) };
+                jumbo[IP_UDP_HEADER_LEN + UDP_POOL_PAYLOAD_CAPACITY
+                    ..IP_UDP_HEADER_LEN + UDP_POOL_PAYLOAD_CAPACITY + tail_len]
+                    .copy_from_slice(tail_init);
+            }
+            Ok((len, src_v4))
+        })
+    }
+}
+
 #[cfg(not(unix))]
 fn try_recv_udp_reply(
     socket: &UdpSocket,
     pool_buf: &mut [u8],
     payload_start: usize,
-    jumbo_scratch: &mut [u8],
+    jumbo_scratch: &mut Option<Vec<u8>>,
 ) -> std::io::Result<(usize, Option<SocketAddrV4>)> {
-    let (len, src_socket) = socket.try_recv_from(&mut jumbo_scratch[IP_UDP_HEADER_LEN..])?;
-    let src_v4 = match src_socket {
-        SocketAddr::V4(v4) => Some(v4),
-        SocketAddr::V6(_) => None,
-    };
-    if len <= UDP_POOL_PAYLOAD_CAPACITY {
-        pool_buf[payload_start..payload_start + len]
-            .copy_from_slice(&jumbo_scratch[IP_UDP_HEADER_LEN..IP_UDP_HEADER_LEN + len]);
+    use std::cell::RefCell;
+
+    thread_local! {
+        static RECV_SCRATCH: RefCell<Vec<u8>> =
+            RefCell::new(vec![0u8; UDP_JUMBO_PAYLOAD_CAPACITY]);
     }
-    Ok((len, src_v4))
+
+    if let Some(jumbo) = jumbo_scratch.as_mut() {
+        let (len, src_socket) = socket.try_recv_from(&mut jumbo[IP_UDP_HEADER_LEN..])?;
+        let src_v4 = match src_socket {
+            SocketAddr::V4(v4) => Some(v4),
+            SocketAddr::V6(_) => None,
+        };
+        if len <= UDP_POOL_PAYLOAD_CAPACITY {
+            pool_buf[payload_start..payload_start + len]
+                .copy_from_slice(&jumbo[IP_UDP_HEADER_LEN..IP_UDP_HEADER_LEN + len]);
+        }
+        Ok((len, src_v4))
+    } else {
+        RECV_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            let (len, src_socket) = socket.try_recv_from(&mut scratch)?;
+            let src_v4 = match src_socket {
+                SocketAddr::V4(v4) => Some(v4),
+                SocketAddr::V6(_) => None,
+            };
+            if len <= UDP_POOL_PAYLOAD_CAPACITY {
+                pool_buf[payload_start..payload_start + len].copy_from_slice(&scratch[..len]);
+            } else if src_v4.is_some() {
+                let jumbo = jumbo_scratch.get_or_insert_with(|| {
+                    vec![0u8; IP_UDP_HEADER_LEN + UDP_JUMBO_PAYLOAD_CAPACITY]
+                });
+                jumbo[IP_UDP_HEADER_LEN..IP_UDP_HEADER_LEN + len].copy_from_slice(&scratch[..len]);
+            }
+            Ok((len, src_v4))
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -428,7 +509,7 @@ impl UdpNatEntry {
         let pool_buffer_len = payload_start + UDP_POOL_PAYLOAD_CAPACITY + TAIL_RESERVED_SIZE;
         let pool = UdpReplyBufferPool::new(pool_buffer_len, UDP_POOL_CAPACITY);
         let mut spare_buf: Option<BytesMut> = None;
-        let mut jumbo_scratch = vec![0u8; IP_UDP_HEADER_LEN + UDP_JUMBO_PAYLOAD_CAPACITY];
+        let mut jumbo_scratch: Option<Vec<u8>> = None;
         let has_mapped_dst = real_ipv4 != mapped_ipv4;
         let socket = self.socket.as_ref().unwrap();
         let mut ip_id: u16 = 1;
@@ -517,13 +598,12 @@ impl UdpNatEntry {
                     )
                     .await
                 } else {
-                    jumbo_scratch[IP_UDP_HEADER_LEN..IP_UDP_HEADER_LEN + UDP_POOL_PAYLOAD_CAPACITY]
-                        .copy_from_slice(
-                            &recv_buf[payload_start..payload_start + UDP_POOL_PAYLOAD_CAPACITY],
-                        );
+                    let jumbo = jumbo_scratch
+                        .as_mut()
+                        .expect("jumbo scratch allocated for oversized datagram");
                     self.compose_ipv4_packet(
                         &packet_sender,
-                        &mut jumbo_scratch[..IP_UDP_HEADER_LEN + len],
+                        &mut jumbo[..IP_UDP_HEADER_LEN + len],
                         &src_v4,
                         len,
                         UDP_REPLY_PAYLOAD_MTU,
@@ -623,11 +703,11 @@ impl UdpProxy {
             udp::UdpPacket::new(ipv4.payload())?
         };
 
-        // TODO: should it be async.
         let dst_socket = if self.global_ctx.is_ip_local_virtual_ip(&real_dst_ip.into()) {
-            format!("127.0.0.1:{}", udp_packet.get_destination())
-                .parse()
-                .unwrap()
+            SocketAddr::new(
+                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                udp_packet.get_destination(),
+            )
         } else {
             SocketAddr::new(real_dst_ip.into(), udp_packet.get_destination())
         };
@@ -645,25 +725,34 @@ impl UdpProxy {
             SocketAddr::new(ipv4.get_source().into(), udp_packet.get_source()),
             SocketAddr::new(ipv4.get_destination().into(), udp_packet.get_destination()),
         );
-        let nat_entry = self
-            .nat_table
-            .entry(nat_key)
-            .or_try_insert_with::<Error>(|| {
-                tracing::info!(?packet, ?ipv4, ?udp_packet, "udp nat table entry created");
-                let denied = self.global_ctx.should_deny_proxy(
-                    &SocketAddr::new(real_dst_ip.into(), udp_packet.get_destination()),
-                    true,
-                );
+        let nat_entry = if let Some(entry) = self.nat_table.get(&nat_key) {
+            entry.clone()
+        } else {
+            let denied = self.global_ctx.should_deny_proxy(
+                &SocketAddr::new(real_dst_ip.into(), udp_packet.get_destination()),
+                true,
+            );
+            let candidate = {
                 let _g = self.global_ctx.net_ns.guard();
-                Ok(Arc::new(UdpNatEntry::new(
-                    hdr.from_peer_id.get(),
-                    hdr.to_peer_id.get(),
-                    nat_key.src_socket,
-                    denied,
-                )?))
-            })
-            .ok()?
-            .clone();
+                Arc::new(
+                    UdpNatEntry::new(
+                        hdr.from_peer_id.get(),
+                        hdr.to_peer_id.get(),
+                        nat_key.src_socket,
+                        denied,
+                    )
+                    .ok()?,
+                )
+            };
+            match self.nat_table.entry(nat_key) {
+                dashmap::mapref::entry::Entry::Occupied(occupied) => occupied.get().clone(),
+                dashmap::mapref::entry::Entry::Vacant(vacant) => {
+                    tracing::info!(?packet, ?ipv4, ?udp_packet, "udp nat table entry created");
+                    vacant.insert(candidate.clone());
+                    candidate
+                }
+            }
+        };
 
         if nat_entry.denied {
             tracing::debug!(
@@ -689,15 +778,14 @@ impl UdpProxy {
 
         nat_entry.mark_active();
 
-        let send_ret = {
-            let _g = self.global_ctx.net_ns.guard();
-            nat_entry
-                .socket
-                .as_ref()
-                .unwrap()
-                .send_to(udp_packet.payload(), dst_socket)
-                .await
-        };
+        // Bound UDP sockets inherit their creation network namespace; avoid
+        // opening /proc/self/ns/net + setns on every packet and across `.await`.
+        let send_ret = nat_entry
+            .socket
+            .as_ref()
+            .unwrap()
+            .send_to(udp_packet.payload(), dst_socket)
+            .await;
 
         if let Err(send_err) = send_ret {
             tracing::error!(
@@ -797,6 +885,9 @@ impl UdpProxy {
         self.tasks.lock().await.spawn(async move {
             loop {
                 tokio::time::sleep(Duration::from_secs(15)).await;
+                if nat_table.is_empty() {
+                    continue;
+                }
                 nat_table.retain(|_, v| {
                     if !v.is_active() {
                         tracing::info!(?v, "udp nat table entry removed");
@@ -806,7 +897,6 @@ impl UdpProxy {
                         true
                     }
                 });
-                nat_table.shrink_to_fit();
             }
         });
 

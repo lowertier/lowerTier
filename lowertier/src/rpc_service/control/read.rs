@@ -512,11 +512,24 @@ impl ControlPlaneService {
         let identities = peers.get_peer_map().origin_auth_snapshot();
         let route_by_peer: BTreeMap<u32, instance::Route> =
             routes.iter().map(|r| (r.peer_id, r.clone())).collect();
-        let (_, _, control_routes) = peers.control_routes(&[]).await;
-        let path_by_peer: BTreeMap<u32, Vec<u32>> = control_routes
-            .into_iter()
-            .filter_map(|row| Some((row.route.as_ref()?.peer_id, row.path_peer_ids)))
+        let indirect_export_owners: Vec<u32> = routes
+            .iter()
+            .filter(|r| {
+                r.peer_id != my_peer_id
+                    && !direct_peers.contains(&r.peer_id)
+                    && (!r.proxy_cidrs.is_empty() || !r.delegated_pools.is_empty())
+            })
+            .map(|r| r.peer_id)
             .collect();
+        let path_by_peer: BTreeMap<u32, Vec<u32>> = if indirect_export_owners.is_empty() {
+            BTreeMap::new()
+        } else {
+            let (_, _, control_routes) = peers.control_routes(&indirect_export_owners).await;
+            control_routes
+                .into_iter()
+                .filter_map(|row| Some((row.route.as_ref()?.peer_id, row.path_peer_ids)))
+                .collect()
+        };
 
         let peer_key_for = |peer_id: u32| -> Vec<u8> {
             if peer_id == my_peer_id {
@@ -737,20 +750,23 @@ impl ControlPlaneService {
             });
         }
 
-        // Collect all remote advertised pools and mesh-wide delegated leases from peer routes.
+        // Collect all mesh-wide delegated leases from peer routes and index them by
+        // (provider_peer_id, pool_name) so remote advertised pools resolve in O(1).
+        let mut leases_by_pool: std::collections::HashMap<(u32, &str), Vec<DelegatedLeaseRecord>> =
+            std::collections::HashMap::new();
         for route in &routes {
-            if route.peer_id == my_peer_id {
+            if route.delegated_leases.is_empty() {
                 continue;
             }
-            let owner_name = hostname_for(route.peer_id);
-            let owner_key = peer_key_for(route.peer_id);
+            let assignee_name = hostname_for(route.peer_id);
+            let assignee_key = peer_key_for(route.peer_id);
             for lease in &route.delegated_leases {
                 let family = lease
                     .cidr
                     .parse::<cidr::IpCidr>()
                     .map(|c| if c.is_ipv4() { "ipv4" } else { "ipv6" })
                     .unwrap_or("ipv6");
-                mesh_leases.push(DelegatedLeaseRecord {
+                let record = DelegatedLeaseRecord {
                     pool_name: lease.pool_name.clone(),
                     pool_cidr: lease.pool_cidr.clone(),
                     cidr: lease.cidr.clone(),
@@ -758,15 +774,30 @@ impl ControlPlaneService {
                     provider_peer_id: lease.provider_peer_id,
                     provider_hostname: hostname_for(lease.provider_peer_id),
                     assignee_peer_id: route.peer_id,
-                    assignee_hostname: owner_name.clone(),
-                    assignee_peer_key: owner_key.clone(),
+                    assignee_hostname: assignee_name.clone(),
+                    assignee_peer_key: assignee_key.clone(),
                     assignee_ref: String::new(),
                     is_static: lease.is_static,
                     active: true,
                     default_route: lease.default_route,
                     valid_until_unix_ms: 0,
-                });
+                };
+                if route.peer_id != my_peer_id {
+                    mesh_leases.push(record.clone());
+                }
+                leases_by_pool
+                    .entry((lease.provider_peer_id, lease.pool_name.as_str()))
+                    .or_default()
+                    .push(record);
             }
+        }
+
+        // Collect all remote advertised pools and attach their indexed leases.
+        for route in &routes {
+            if route.peer_id == my_peer_id || route.delegated_pools.is_empty() {
+                continue;
+            }
+            let owner_name = hostname_for(route.peer_id);
             for adv in &route.delegated_pools {
                 let parsed = adv.cidr.parse::<cidr::IpCidr>().ok();
                 let family = parsed
@@ -795,32 +826,13 @@ impl ControlPlaneService {
                         }
                     })
                     .unwrap_or(0);
-                let matching_leases: Vec<DelegatedLeaseRecord> = routes
-                    .iter()
-                    .flat_map(|r| {
-                        r.delegated_leases
-                            .iter()
-                            .filter(|l| {
-                                l.provider_peer_id == route.peer_id && l.pool_name == adv.pool_name
-                            })
-                            .map(|l| DelegatedLeaseRecord {
-                                pool_name: l.pool_name.clone(),
-                                pool_cidr: l.pool_cidr.clone(),
-                                cidr: l.cidr.clone(),
-                                family: family.into(),
-                                provider_peer_id: route.peer_id,
-                                provider_hostname: owner_name.clone(),
-                                assignee_peer_id: r.peer_id,
-                                assignee_hostname: hostname_for(r.peer_id),
-                                assignee_peer_key: peer_key_for(r.peer_id),
-                                assignee_ref: String::new(),
-                                is_static: l.is_static,
-                                active: true,
-                                default_route: l.default_route,
-                                valid_until_unix_ms: 0,
-                            })
-                    })
-                    .collect();
+                let mut matching_leases = leases_by_pool
+                    .get(&(route.peer_id, adv.pool_name.as_str()))
+                    .cloned()
+                    .unwrap_or_default();
+                for lease in &mut matching_leases {
+                    lease.family = family.into();
+                }
                 let static_slots = matching_leases.iter().filter(|l| l.is_static).count() as u64;
                 let dynamic_slots = matching_leases.iter().filter(|l| !l.is_static).count() as u64;
                 pools.push(DelegationPoolStatus {
@@ -1222,7 +1234,9 @@ impl ControlPlaneService {
         _: BaseController,
         _: ClearLogsRequest,
     ) -> anyhow::Result<ClearLogsResponse> {
-        logs::clear()?;
+        tokio::task::spawn_blocking(logs::clear)
+            .await
+            .map_err(|error| failure("INTERNAL", &format!("Clear logs task failed: {error}"), ""))??;
         Ok(ClearLogsResponse::default())
     }
 

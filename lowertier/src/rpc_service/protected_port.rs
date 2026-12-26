@@ -1,18 +1,20 @@
-use std::collections::HashMap;
-use std::sync::Mutex;
+use std::collections::{HashMap, HashSet};
+use std::sync::RwLock;
 
 use once_cell::sync::Lazy;
 
-static PROTECTED_TCP_PORTS: Lazy<Mutex<HashMap<u16, usize>>> =
-    Lazy::new(|| Mutex::new(HashMap::new()));
+static PROTECTED_TCP_PORTS: Lazy<RwLock<HashMap<u16, usize>>> =
+    Lazy::new(|| RwLock::new(HashMap::new()));
+
+static PROTECTED_GUI_PORTS: Lazy<RwLock<HashSet<u16>>> = Lazy::new(|| RwLock::new(HashSet::new()));
 
 pub fn register_protected_tcp_port(port: u16) {
-    let mut ports = PROTECTED_TCP_PORTS.lock().unwrap();
+    let mut ports = PROTECTED_TCP_PORTS.write().unwrap();
     *ports.entry(port).or_default() += 1;
 }
 
 pub fn unregister_protected_tcp_port(port: u16) {
-    let mut ports = PROTECTED_TCP_PORTS.lock().unwrap();
+    let mut ports = PROTECTED_TCP_PORTS.write().unwrap();
     if let Some(ref_count) = ports.get_mut(&port) {
         *ref_count -= 1;
         if *ref_count == 0 {
@@ -22,7 +24,9 @@ pub fn unregister_protected_tcp_port(port: u16) {
 }
 
 pub fn is_protected_tcp_port(port: u16) -> bool {
-    if PROTECTED_TCP_PORTS.lock().unwrap().contains_key(&port) {
+    if PROTECTED_TCP_PORTS.read().unwrap().contains_key(&port)
+        || PROTECTED_GUI_PORTS.read().unwrap().contains(&port)
+    {
         return true;
     }
     match open_gui_port_file(port, false) {
@@ -34,6 +38,17 @@ pub fn is_protected_tcp_port(port: u16) -> bool {
 /// The file lock protects a loopback GUI across independent daemon processes.
 pub struct GuiPortGuard {
     _file: std::fs::File,
+    protected_gui_port: Option<u16>,
+}
+
+impl Drop for GuiPortGuard {
+    fn drop(&mut self) {
+        // Remove the in-process entry before `_file` releases the OS exclusive lock,
+        // so another caller cannot acquire the lock and have its entry removed here.
+        if let Some(port) = self.protected_gui_port {
+            PROTECTED_GUI_PORTS.write().unwrap().remove(&port);
+        }
+    }
 }
 
 fn open_gui_port_file(port: u16, create: bool) -> std::io::Result<std::fs::File> {
@@ -86,15 +101,22 @@ fn open_gui_port_file(port: u16, create: bool) -> std::io::Result<std::fs::File>
 pub fn protect_gui_port(port: u16) -> std::io::Result<GuiPortGuard> {
     let file = open_gui_port_file(port, true)?;
     file.try_lock()?;
+    PROTECTED_GUI_PORTS.write().unwrap().insert(port);
     // Keep the empty file. Unlinking it would let another daemon bypass a live lock.
-    Ok(GuiPortGuard { _file: file })
+    Ok(GuiPortGuard {
+        _file: file,
+        protected_gui_port: Some(port),
+    })
 }
 
 /// Hold this shared lock until the proxy finishes its operating system TCP connect.
 pub fn allow_loopback_proxy(port: u16) -> std::io::Result<GuiPortGuard> {
     let file = open_gui_port_file(port, true)?;
     file.try_lock_shared()?;
-    Ok(GuiPortGuard { _file: file })
+    Ok(GuiPortGuard {
+        _file: file,
+        protected_gui_port: None,
+    })
 }
 
 #[cfg(test)]

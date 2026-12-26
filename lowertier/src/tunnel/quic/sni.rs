@@ -233,7 +233,7 @@ fn collect_crypto_segments(frames: &[u8]) -> Option<Vec<(usize, Vec<u8>)>> {
     (!segments.is_empty()).then_some(segments)
 }
 
-fn tls_client_hello_sni(crypto: &[u8]) -> Option<String> {
+pub(crate) fn tls_client_hello_sni(crypto: &[u8]) -> Option<String> {
     if crypto.first().copied() != Some(0x01) || crypto.len() < 4 {
         return None;
     }

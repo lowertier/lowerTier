@@ -212,6 +212,17 @@ message RelayConfig {
 }
 
 message DecoyUpstream { string tcp = 1; string udp = 2; }
+message PassthroughConfig {
+  // SNI passthrough mode: "off" (default), "whitelist", or "all".
+  string mode = 1;
+  // Real local TCP/TLS server address (host:port, e.g. 127.0.0.1:8443).
+  string tcp = 2;
+  // Real local UDP/QUIC server address (host:port, e.g. 127.0.0.1:8443).
+  string udp = 3;
+  // Allowed SNI patterns when mode = "whitelist" (exact hostnames or *.domain wildcards).
+  // Defaults to challenge.cloudflare.com, cloudflare.com, paypal.com, visa.com, mastercard.com.
+  repeated string whitelist = 4;
+}
 message LimitsConfig {
   optional uint64 receive_bps = 1;
   optional uint64 memory_bytes = 2;
@@ -229,6 +240,7 @@ message CamouflageConfig {
   string wss_path = 8;
   string http_host = 9;
   repeated string trusted_proxy_cidrs = 10;
+  PassthroughConfig passthrough = 11;
 }
 
 message RpcDescriptor {

@@ -1325,6 +1325,7 @@ pub struct Socks5Server {
 
     cancel_tokens: Arc<DashMap<PortForwardConfig, DropGuard>>,
     entry_count: Arc<AtomicUsize>,
+    udp_cleanup_started: std::sync::atomic::AtomicBool,
 }
 
 #[async_trait::async_trait]
@@ -1650,6 +1651,7 @@ impl Socks5Server {
 
             cancel_tokens: Arc::new(DashMap::new()),
             entry_count: Arc::new(AtomicUsize::new(0)),
+            udp_cleanup_started: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -1827,14 +1829,9 @@ impl Socks5Server {
         };
         tracing::trace!(?dst_addr, "port forward: connected to destination");
 
-        let mut outgoing_socket = outgoing_socket;
-        match tokio::io::copy_bidirectional(&mut incoming_socket, &mut outgoing_socket).await {
-            Ok((from_client, from_server)) => {
-                tracing::info!(
-                    "port forward connection finished: client->server: {} bytes, server->client: {} bytes",
-                    from_client,
-                    from_server
-                );
+        match outgoing_socket.transfer(&mut incoming_socket).await {
+            Ok(()) => {
+                tracing::info!("port forward connection finished");
             }
             Err(e) => {
                 tracing::error!("port forward connection error: {:?}", e);
@@ -1952,9 +1949,9 @@ impl Socks5Server {
             .insert(cfg.clone(), cancel_token.clone().drop_guard());
 
         self.tasks.lock().unwrap().spawn(async move {
+            // we set the max buffer size of smoltcp to 8192, so we need to use a buffer size that is less than 8192 here.
+            let mut buf = vec![0u8; 8192];
             loop {
-                // we set the max buffer size of smoltcp to 8192, so we need to use a buffer size that is less than 8192 here.
-                let mut buf = vec![0u8; 8192];
                 let (len, addr) = select! {
                     biased;
                     _ = cancel_token.cancelled() => {
@@ -2065,8 +2062,8 @@ impl Socks5Server {
                         udp_forward_task.insert(
                             udp_client_key.clone(),
                             AbortOnDropHandle::new(tokio::spawn(async move {
+                                let mut buf = vec![0u8; 8192];
                                 loop {
-                                    let mut buf = vec![0u8; 8192];
                                     match socks_udp.recv_from(&mut buf).await {
                                         Ok((len, dst_addr)) => {
                                             tracing::trace!(
@@ -2107,39 +2104,38 @@ impl Socks5Server {
             }
         });
 
-        // clean up task
-        let udp_client_map = self.udp_client_map.clone();
-        let udp_forward_task = self.udp_forward_task.clone();
-        let entries = self.entries.clone();
-        let entry_count = self.entry_count.clone();
-        let cancel_tokens = self.cancel_tokens.clone();
-        self.tasks.lock().unwrap().spawn(async move {
-            loop {
-                tokio::time::sleep(Duration::from_secs(30)).await;
-                let now = Instant::now();
-                udp_client_map.retain(|_, client_info| {
-                    now.duration_since(client_info.last_active.load()).as_secs() < 600
-                });
-                udp_forward_task.retain(|k, _| udp_client_map.contains_key(k));
-                let mut removed_entries = 0;
-                entries.retain(|_, data| match data {
-                    Socks5EntryData::Udp((_, udp_client_key)) => {
-                        let keep = udp_client_map.contains_key(udp_client_key);
-                        if !keep {
-                            removed_entries += 1;
-                        }
-                        keep
+        // Spawn at most one UDP port-forward cleanup task per Socks5Server.
+        if !self.udp_cleanup_started.swap(true, Ordering::AcqRel) {
+            let udp_client_map = self.udp_client_map.clone();
+            let udp_forward_task = self.udp_forward_task.clone();
+            let entries = self.entries.clone();
+            let entry_count = self.entry_count.clone();
+            self.tasks.lock().unwrap().spawn(async move {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                    if udp_client_map.is_empty() {
+                        continue;
                     }
-                    _ => true,
-                });
-                decrement_entry_count_by(&entry_count, removed_entries);
-
-                udp_client_map.shrink_to_fit();
-                udp_forward_task.shrink_to_fit();
-                entries.shrink_to_fit();
-                cancel_tokens.shrink_to_fit();
-            }
-        });
+                    let now = Instant::now();
+                    udp_client_map.retain(|_, client_info| {
+                        now.duration_since(client_info.last_active.load()).as_secs() < 600
+                    });
+                    udp_forward_task.retain(|k, _| udp_client_map.contains_key(k));
+                    let mut removed_entries = 0;
+                    entries.retain(|_, data| match data {
+                        Socks5EntryData::Udp((_, udp_client_key)) => {
+                            let keep = udp_client_map.contains_key(udp_client_key);
+                            if !keep {
+                                removed_entries += 1;
+                            }
+                            keep
+                        }
+                        _ => true,
+                    });
+                    decrement_entry_count_by(&entry_count, removed_entries);
+                }
+            });
+        }
 
         Ok(())
     }

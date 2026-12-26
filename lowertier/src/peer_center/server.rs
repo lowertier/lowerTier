@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     sync::{Arc, OnceLock},
     time::Duration,
 };
@@ -98,7 +98,7 @@ struct PeerCenterSnapshot {
     sources: Arc<HashMap<PeerId, Arc<SourceAdjacency>>>,
     published_at: std::time::Instant,
     delta_base_generation: Digest,
-    deltas: Arc<Vec<PeerCenterSourceDelta>>,
+    deltas: Arc<Vec<(Arc<PeerCenterSourceDelta>, std::time::Instant)>>,
     full_response: Arc<OnceLock<GetGlobalPeerMapResponse>>,
 }
 
@@ -110,8 +110,7 @@ struct PeerCenterWriterState {
     total_edges: usize,
     generation: Digest,
     delta_base_generation: Digest,
-    deltas: Vec<PeerCenterSourceDelta>,
-    delta_update_times: Vec<std::time::Instant>,
+    deltas: VecDeque<(Arc<PeerCenterSourceDelta>, std::time::Instant)>,
 }
 
 impl PeerCenterWriterState {
@@ -123,8 +122,7 @@ impl PeerCenterWriterState {
             total_edges: 0,
             generation: if generation == 0 { 1 } else { generation },
             delta_base_generation: if generation == 0 { 1 } else { generation },
-            deltas: Vec::new(),
-            delta_update_times: Vec::new(),
+            deltas: VecDeque::new(),
         }
     }
 }
@@ -283,15 +281,10 @@ fn validate_source_replacement(
 
 fn publish_snapshot(data: &PeerCenterServerData, state: &PeerCenterWriterState) {
     let published_at = std::time::Instant::now();
-    let mut deltas = state.deltas.clone();
-    for (delta, update_time) in deltas.iter_mut().zip(&state.delta_update_times) {
-        delta.residence_age_ms = u64::try_from(
-            published_at
-                .saturating_duration_since(*update_time)
-                .as_millis(),
-        )
-        .unwrap_or(u64::MAX);
-    }
+    // Shallow-clone Arc handles instead of deep-cloning up to 4096 BTreeMaps;
+    // residence_age_ms is computed lazily only for the tail sliced by readers.
+    let deltas: Vec<(Arc<PeerCenterSourceDelta>, std::time::Instant)> =
+        state.deltas.iter().cloned().collect();
     data.snapshot.store(Arc::new(PeerCenterSnapshot {
         generation: state.generation,
         sources: Arc::new(state.sources.clone()),
@@ -311,12 +304,11 @@ fn append_delta(
     if state.deltas.is_empty() {
         state.delta_base_generation = previous_generation;
     }
-    state.deltas.push(delta);
-    state.delta_update_times.push(update_time);
+    state.deltas.push_back((Arc::new(delta), update_time));
     if state.deltas.len() > MAX_PEER_CENTER_DELTAS {
-        let removed = state.deltas.remove(0);
-        state.delta_update_times.remove(0);
-        state.delta_base_generation = removed.generation;
+        if let Some((removed, _)) = state.deltas.pop_front() {
+            state.delta_base_generation = removed.generation;
+        }
     }
 }
 
@@ -567,17 +559,22 @@ impl PeerCenterRpc for PeerCenterServer {
                 snapshot
                     .deltas
                     .iter()
-                    .position(|delta| delta.generation == req.digest)
+                    .position(|(delta, _)| delta.generation == req.digest)
                     .map(|position| position + 1)
             };
             if let Some(delta_start) = delta_start {
-                let residence_age_ms =
-                    u64::try_from(snapshot.published_at.elapsed().as_millis()).unwrap_or(u64::MAX);
-                let mut deltas = snapshot.deltas[delta_start..].to_vec();
-                for delta in &mut deltas {
-                    delta.residence_age_ms =
-                        delta.residence_age_ms.saturating_add(residence_age_ms);
-                }
+                let now = std::time::Instant::now();
+                let deltas = snapshot.deltas[delta_start..]
+                    .iter()
+                    .map(|(delta, update_time)| {
+                        let mut cloned = (**delta).clone();
+                        cloned.residence_age_ms = u64::try_from(
+                            now.saturating_duration_since(*update_time).as_millis(),
+                        )
+                        .unwrap_or(u64::MAX);
+                        cloned
+                    })
+                    .collect();
                 return Ok(GetGlobalPeerMapResponse {
                     global_peer_map: Default::default(),
                     digest: Some(snapshot.generation),

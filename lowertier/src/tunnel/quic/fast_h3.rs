@@ -56,7 +56,7 @@ impl SendStreamClaimer {
 const INITIAL_RECV_CHUNKS: usize = 8;
 const MAX_RECV_CHUNKS: usize = 64;
 const SEND_SLAB_MIN_BYTES: usize = 4 * 1024;
-const SEND_SLAB_MAX_BYTES: usize = 16 * 1024;
+const SEND_SLAB_MAX_BYTES: usize = 128 * 1024;
 const SEND_SLAB_THRESHOLD_BYTES: usize = 256;
 
 /// QUIC connection adapter implementing `h3::quic::Connection`.
@@ -578,7 +578,7 @@ where
             return Ok(());
         }
         debug_assert!(self.scratch.is_empty());
-        if self.scratch.capacity() < total {
+        if self.scratch.capacity() < total && !self.scratch.try_reclaim(total) {
             let reserve = if total > SEND_SLAB_THRESHOLD_BYTES {
                 total
                     .saturating_mul(2)
@@ -587,7 +587,7 @@ where
             } else {
                 total
             };
-            self.scratch.reserve(reserve);
+            self.scratch = BytesMut::with_capacity(reserve);
         }
         while wbuf.has_remaining() {
             let chunk = wbuf.chunk();

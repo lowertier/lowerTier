@@ -287,6 +287,30 @@ impl PeerCenterBase {
 /// Missing generations and mixed response forms leave the cache unchanged.
 /// A matching generation without changes also preserves measurement times.
 /// A full snapshot replaces all sources. Deltas replace or remove their named sources.
+#[derive(Debug, PartialEq, Eq)]
+enum GlobalPeerMapApplyResult {
+    Updated,
+    ConfirmedUnchanged,
+    Ignored,
+}
+
+fn peer_info_semantically_equal(a: &PeerInfoForGlobalMap, b: &PeerInfoForGlobalMap) -> bool {
+    if a.direct_peers.len() != b.direct_peers.len() {
+        return false;
+    }
+    a.direct_peers.iter().all(|(peer_id, lhs)| {
+        b.direct_peers.get(peer_id).is_some_and(|rhs| {
+            // Ignore monotonically ticking `speed_sample_age_ms` and small
+            // latency jitter (<= 2 ms) so stable meshes honor the 60s report
+            // deduplication interval instead of storming every 5s.
+            lhs.latency_ms.abs_diff(rhs.latency_ms) <= 2
+                && lhs.tx_delivery_bps == rhs.tx_delivery_bps
+                && lhs.tx_loss_ppm == rhs.tx_loss_ppm
+                && lhs.speed_probe_generation == rhs.speed_probe_generation
+        })
+    })
+}
+
 /// Replacement deltas require peer information. Removal deltas must omit peer information.
 fn apply_global_peer_map_response(
     global_peer_map: &RwLock<GlobalPeerMap>,
@@ -295,10 +319,10 @@ fn apply_global_peer_map_response(
     source_update_times: &RwLock<HashMap<PeerId, Instant>>,
     requested_digest: Digest,
     response: GetGlobalPeerMapResponse,
-) -> bool {
+) -> GlobalPeerMapApplyResult {
     let Some(generation) = response.digest else {
         tracing::warn!("peer-center response has no generation");
-        return false;
+        return GlobalPeerMapApplyResult::Ignored;
     };
     if (response.full_snapshot && !response.deltas.is_empty())
         || (!response.full_snapshot && !response.global_peer_map.is_empty())
@@ -314,7 +338,7 @@ fn apply_global_peer_map_response(
             generation,
             "peer-center response mixes invalid update forms"
         );
-        return false;
+        return GlobalPeerMapApplyResult::Ignored;
     }
     if !response.full_snapshot && response.deltas.is_empty() {
         // Only the requested generation can confirm an unchanged map.
@@ -324,8 +348,9 @@ fn apply_global_peer_map_response(
                 requested_digest,
                 "peer-center response omits its changes"
             );
+            return GlobalPeerMapApplyResult::Ignored;
         }
-        return false;
+        return GlobalPeerMapApplyResult::ConfirmedUnchanged;
     }
 
     let received_at = Instant::now();
@@ -373,7 +398,7 @@ fn apply_global_peer_map_response(
     *source_update_times.write().unwrap() = next_source_times;
     global_peer_map_digest.store(generation);
     global_peer_map_update_time.store(received_at);
-    true
+    GlobalPeerMapApplyResult::Updated
 }
 
 pub struct PeerCenterInstance {
@@ -409,6 +434,7 @@ impl PeerCenterInstance {
             global_peer_map: Arc<RwLock<GlobalPeerMap>>,
             global_peer_map_digest: Arc<AtomicCell<Digest>>,
             global_peer_map_update_time: Arc<AtomicCell<Instant>>,
+            last_confirmed_at: AtomicCell<Instant>,
             source_update_times: Arc<RwLock<HashMap<PeerId, Instant>>>,
         }
 
@@ -416,6 +442,7 @@ impl PeerCenterInstance {
             global_peer_map: self.global_peer_map.clone(),
             global_peer_map_digest: self.global_peer_map_digest.clone(),
             global_peer_map_update_time: self.global_peer_map_update_time.clone(),
+            last_confirmed_at: AtomicCell::new(Instant::now()),
             source_update_times: self.source_update_times.clone(),
         });
 
@@ -423,7 +450,7 @@ impl PeerCenterInstance {
             .init_periodic_job(ctx, |client, ctx| async move {
                 if ctx
                     .job_ctx
-                    .global_peer_map_update_time
+                    .last_confirmed_at
                     .load()
                     .elapsed()
                     .as_secs()
@@ -432,11 +459,12 @@ impl PeerCenterInstance {
                     ctx.job_ctx.global_peer_map_digest.store(Digest::default());
                 }
 
+                let requested_digest = ctx.job_ctx.global_peer_map_digest.load();
                 let ret = client
                     .get_global_peer_map(
                         BaseController::default(),
                         GetGlobalPeerMapRequest {
-                            digest: ctx.job_ctx.global_peer_map_digest.load(),
+                            digest: requested_digest,
                         },
                     )
                     .await;
@@ -465,14 +493,20 @@ impl PeerCenterInstance {
                     "received peer center map update"
                 );
 
-                apply_global_peer_map_response(
+                match apply_global_peer_map_response(
                     &ctx.job_ctx.global_peer_map,
                     &ctx.job_ctx.global_peer_map_digest,
                     &ctx.job_ctx.global_peer_map_update_time,
                     &ctx.job_ctx.source_update_times,
-                    ctx.job_ctx.global_peer_map_digest.load(),
+                    requested_digest,
                     resp,
-                );
+                ) {
+                    GlobalPeerMapApplyResult::Updated
+                    | GlobalPeerMapApplyResult::ConfirmedUnchanged => {
+                        ctx.job_ctx.last_confirmed_at.store(Instant::now());
+                    }
+                    GlobalPeerMapApplyResult::Ignored => {}
+                }
 
                 Ok(15000)
             })
@@ -506,7 +540,7 @@ impl PeerCenterInstance {
                 // 3. peers changed
                 if ctx.center_peer.load() == ctx.job_ctx.last_center_peer.load()
                     && job_ctx.last_report_time.load().elapsed().as_secs() < 60
-                    && *job_ctx.last_report.lock().await == peers
+                    && peer_info_semantically_equal(&*job_ctx.last_report.lock().await, &peers)
                 {
                     return Ok(5000);
                 }
@@ -712,35 +746,53 @@ mod tests {
         let apply = |response| {
             apply_global_peer_map_response(&map, &generation, &updated, &source_times, 7, response)
         };
-        assert!(!apply(GetGlobalPeerMapResponse::default()));
-        assert!(!apply(GetGlobalPeerMapResponse {
-            global_peer_map: original.clone(),
-            digest: Some(8),
-            ..Default::default()
-        }));
-        assert!(!apply(GetGlobalPeerMapResponse {
-            digest: Some(8),
-            deltas: vec![crate::proto::peer_rpc::PeerCenterSourceDelta::default()],
-            ..Default::default()
-        }));
-        assert!(!apply(GetGlobalPeerMapResponse {
-            digest: Some(7),
-            ..Default::default()
-        }));
-        assert!(!apply(GetGlobalPeerMapResponse {
-            digest: Some(8),
-            ..Default::default()
-        }));
+        assert_eq!(
+            apply(GetGlobalPeerMapResponse::default()),
+            GlobalPeerMapApplyResult::Ignored
+        );
+        assert_eq!(
+            apply(GetGlobalPeerMapResponse {
+                global_peer_map: original.clone(),
+                digest: Some(8),
+                ..Default::default()
+            }),
+            GlobalPeerMapApplyResult::Ignored
+        );
+        assert_eq!(
+            apply(GetGlobalPeerMapResponse {
+                digest: Some(8),
+                deltas: vec![crate::proto::peer_rpc::PeerCenterSourceDelta::default()],
+                ..Default::default()
+            }),
+            GlobalPeerMapApplyResult::Ignored
+        );
+        assert_eq!(
+            apply(GetGlobalPeerMapResponse {
+                digest: Some(7),
+                ..Default::default()
+            }),
+            GlobalPeerMapApplyResult::ConfirmedUnchanged
+        );
+        assert_eq!(
+            apply(GetGlobalPeerMapResponse {
+                digest: Some(8),
+                ..Default::default()
+            }),
+            GlobalPeerMapApplyResult::Ignored
+        );
         assert_eq!(map.read().unwrap().map, original);
         assert_eq!(generation.load(), 7);
         assert_eq!(updated.load(), sampled_at);
         assert_eq!(source_times.read().unwrap().get(&1), Some(&sampled_at));
 
-        assert!(apply(GetGlobalPeerMapResponse {
-            digest: Some(8),
-            full_snapshot: true,
-            ..Default::default()
-        }));
+        assert_eq!(
+            apply(GetGlobalPeerMapResponse {
+                digest: Some(8),
+                full_snapshot: true,
+                ..Default::default()
+            }),
+            GlobalPeerMapApplyResult::Updated
+        );
         assert!(map.read().unwrap().map.is_empty());
         assert!(source_times.read().unwrap().is_empty());
         assert_eq!(generation.load(), 8);

@@ -69,7 +69,7 @@ use super::stream_proxy as proxy;
 mod rebind_tests;
 #[cfg(target_os = "linux")]
 mod runtime;
-mod sni;
+pub(super) mod sni;
 #[cfg(target_os = "linux")]
 use self::runtime::default_runtime;
 use fragments::DatagramFragments;
@@ -1139,7 +1139,6 @@ fn connect_ip_bearer(global_ctx: &ArcGlobalCtx) -> Option<String> {
 mod tls {
     use anyhow::Context as _;
     use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
-    use rustls::RootCertStore;
 
     use crate::{common::config::Flags, tunnel::TunnelError};
 
@@ -1173,20 +1172,7 @@ mod tls {
                 )
                 .with_no_client_auth()
         } else {
-            let native = rustls_native_certs::load_native_certs();
-            if native.certs.is_empty() {
-                return Err(TunnelError::InternalError(format!(
-                    "load native QUIC TLS roots: {:?}",
-                    native.errors
-                )));
-            }
-            let mut roots = RootCertStore::empty();
-            let (added, ignored) = roots.add_parsable_certificates(native.certs);
-            if added == 0 {
-                return Err(TunnelError::InternalError(format!(
-                    "no valid native QUIC TLS roots; ignored {ignored} certificates"
-                )));
-            }
+            let roots = crate::tunnel::stealth_tls::native_root_store()?.clone();
             builder.with_root_certificates(roots).with_no_client_auth()
         };
         config.alpn_protocols = vec![HTTP3_ALPN.to_vec()];
@@ -1722,44 +1708,6 @@ impl QuicEndpointManager {
         }
     }
 
-    /// Get a QUIC endpoint to be used as a server
-    ///
-    /// # Arguments
-    /// * `addr`: listen address
-    fn server(
-        _global_ctx: &ArcGlobalCtx,
-        mgr: &Arc<Self>,
-        addr: SocketAddr,
-        only_v6: bool,
-    ) -> Result<Endpoint, TunnelError> {
-        let socket_mark = mgr.flags.socket_mark;
-        let endpoint = if addr.is_ipv6() && only_v6 {
-            Self::try_create(addr, false, socket_mark)?
-        } else if addr.ip() == Ipv6Addr::UNSPECIFIED && mgr.both.is_enabled() {
-            match Self::try_create(addr, true, socket_mark) {
-                Ok(endpoint) => endpoint,
-                Err(TunnelError::IOError(error))
-                    if error.kind() == std::io::ErrorKind::AddrInUse =>
-                {
-                    // An IPv4 listener already owns this port; bind IPv6-only without
-                    // disabling dual-stack for client endpoints.
-                    Self::try_create(addr, false, socket_mark)?
-                }
-                Err(error) => {
-                    tracing::warn!(?error, "create dual stack quic server endpoint failed");
-                    Self::try_create(addr, false, socket_mark)?
-                }
-            }
-        } else {
-            Self::try_create(addr, false, socket_mark)?
-        };
-
-        endpoint.set_server_config(Some(server_config(&mgr.flags)?));
-        mgr.servers.insert(endpoint.local_addr()?, endpoint.clone());
-
-        Ok(endpoint)
-    }
-
     fn server_with_decoy(
         mgr: &Arc<Self>,
         addr: SocketAddr,
@@ -1768,6 +1716,9 @@ impl QuicEndpointManager {
         secret: Arc<[u8]>,
         sni_routing: bool,
         server_names: Arc<[String]>,
+        global_ctx: Option<Weak<crate::common::global_ctx::GlobalCtx>>,
+        initial_passthrough_udp: Option<SocketAddr>,
+        allow_local_website_fallback: bool,
     ) -> Result<Endpoint, TunnelError> {
         let request_only_v6 = addr.is_ipv6() && (only_v6 || !addr.ip().is_unspecified());
         let socket = match bind::<std::net::UdpSocket>()
@@ -1796,23 +1747,37 @@ impl QuicEndpointManager {
             "no async runtime found".to_owned(),
         ))?;
         let socket = runtime.wrap_udp_socket(std_socket)?;
-        let socket = QuicDecoySocket::new(
+        let socket = QuicDecoySocket::with_context(
             socket,
             upstreams,
             secret,
             mgr.flags.socket_mark,
             sni_routing,
             server_names,
+            global_ctx,
+            initial_passthrough_udp,
+            allow_local_website_fallback,
         );
         let mut endpoint =
             Endpoint::new_with_abstract_socket(endpoint_config(), None, socket, runtime)?;
         endpoint.set_default_client_config(client_config(&mgr.flags)?);
         endpoint.set_server_config(Some(server_config(&mgr.flags)?));
         let local_addr = endpoint.local_addr()?;
-        if Some(local_addr) == upstreams.v4 || Some(local_addr) == upstreams.v6 {
+        let is_self_target = |target: SocketAddr| {
+            target.port() == local_addr.port()
+                && (target.ip() == local_addr.ip()
+                    || (local_addr.ip().is_unspecified() && target.ip().is_loopback()))
+        };
+        if upstreams.v4.is_some_and(is_self_target) || upstreams.v6.is_some_and(is_self_target) {
             endpoint.close(VarInt::from_u32(1), b"invalid decoy upstream");
             return Err(TunnelError::InternalError(
                 "QUIC decoy upstream equals the listen address".to_owned(),
+            ));
+        }
+        if initial_passthrough_udp.is_some_and(is_self_target) {
+            endpoint.close(VarInt::from_u32(1), b"invalid passthrough upstream");
+            return Err(TunnelError::InternalError(
+                "QUIC passthrough upstream equals the listen address".to_owned(),
             ));
         }
         mgr.servers.insert(local_addr, endpoint.clone());
@@ -2473,17 +2438,15 @@ fn encode_lossy_quic_datagrams(
     max_size: Option<usize>,
     out: &mut VecDeque<Bytes>,
 ) {
-    let whole = encode_quic_datagram(packet, stream_id);
-    let Some(max_size) = max_size else {
-        out.push_back(whole);
-        return;
-    };
-    if whole.len() <= max_size {
-        out.push_back(whole);
+    let whole_prefix = connect_ip_datagram_overhead(stream_id);
+    let needs_fragment = max_size
+        .is_some_and(|limit| whole_prefix + packet.tunnel_payload().len() > limit);
+    if !needs_fragment {
+        out.push_back(encode_quic_datagram(packet, stream_id));
         return;
     }
-    let whole_prefix = connect_ip_datagram_overhead(stream_id);
-    let payload = &whole[whole_prefix..];
+    let max_size = max_size.unwrap();
+    let payload = packet.tunnel_payload();
     let (frag_prefix, frag_prefix_len) =
         encode_quic_datagram_prefix(stream_id, DATAGRAM_CONTEXT_FRAGMENT);
     let chunk = max_size.saturating_sub(frag_prefix_len + DATAGRAM_FRAGMENT_HEADER_LEN);
@@ -3859,15 +3822,78 @@ pub struct QuicTunnelListener {
 }
 
 const MAX_QUIC_DECOY_FLOWS: usize = 4096;
+const MAX_QUIC_PASSTHROUGH_FLOWS: usize = 1024;
+const MAX_QUIC_PASSTHROUGH_FLOWS_PER_IP: usize = 64;
 const QUIC_DECOY_FLOW_IDLE: Duration = Duration::from_secs(300);
+const QUIC_PASSTHROUGH_HANDSHAKE_IDLE: Duration = Duration::from_secs(10);
+const QUIC_PASSTHROUGH_FLOW_IDLE: Duration = Duration::from_secs(120);
 const QUIC_DECOY_PACKET_BYTES: usize = 65535;
+const QUIC_PASSTHROUGH_RECV_BYTES: usize = 4096;
+const PASSTHROUGH_DNS_RETRY_COOLDOWN: Duration = Duration::from_secs(5);
 const QUIC_ROUTING_REPLAY_RETENTION: Duration = Duration::from_secs(900);
 const MAX_QUIC_ROUTING_REPLAYS: usize = 65_536;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Debug)]
+struct QuicPassthroughFlow {
+    upstream: Arc<UdpSocket>,
+    last_seen_seconds: AtomicU64,
+}
+
+impl QuicPassthroughFlow {
+    #[inline]
+    fn send_segments_inline(&self, bytes: &[u8], len: usize, stride: usize, now_seconds: u64) {
+        if self.last_seen_seconds.load(Ordering::Relaxed) != now_seconds {
+            self.last_seen_seconds.store(now_seconds, Ordering::Relaxed);
+        }
+        let stride = stride.max(1);
+        for offset in (0..len).step_by(stride) {
+            let end = (offset + stride).min(len);
+            let _ = self.upstream.try_send(&bytes[offset..end]);
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 enum QuicSocketRoute {
     Local,
     Decoy,
+    Passthrough(Arc<QuicPassthroughFlow>),
+}
+
+impl QuicSocketRoute {
+    #[inline]
+    fn is_local(&self) -> bool {
+        matches!(self, Self::Local)
+    }
+
+    #[inline]
+    fn is_decoy(&self) -> bool {
+        matches!(self, Self::Decoy)
+    }
+
+    #[inline]
+    fn is_same_passthrough(&self, other: &Arc<QuicPassthroughFlow>) -> bool {
+        matches!(self, Self::Passthrough(flow) if Arc::ptr_eq(flow, other))
+    }
+}
+
+#[cfg(test)]
+impl PartialEq for QuicSocketRoute {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Local, Self::Local) | (Self::Decoy, Self::Decoy) => true,
+            (Self::Passthrough(a), Self::Passthrough(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        }
+    }
+}
+
+#[derive(Debug, Default)]
+struct QuicPassthroughTargetCache {
+    target_text: String,
+    resolved: Option<SocketAddr>,
+    resolving: bool,
+    last_failed: Option<Instant>,
 }
 
 #[derive(Debug)]
@@ -3942,12 +3968,20 @@ struct PendingSniFlow {
 #[derive(Debug)]
 struct QuicDecoySocket {
     inner: Arc<dyn AsyncUdpSocket>,
+    local_addr: Option<SocketAddr>,
     routes: Arc<dashmap::DashMap<SocketAddr, QuicSocketRouteEntry>>,
     active_decoy_routes: Arc<AtomicUsize>,
+    active_passthrough_routes: Arc<AtomicUsize>,
+    passthrough_per_ip: Arc<dashmap::DashMap<IpAddr, usize>>,
+    passthrough_shutdown: tokio::sync::watch::Sender<()>,
     upstreams: QuicDecoyUpstreams,
     secret: Arc<[u8]>,
+    socket_mark: Option<u32>,
     sni_routing: bool,
     server_names: Arc<[String]>,
+    global_ctx: Option<Weak<crate::common::global_ctx::GlobalCtx>>,
+    passthrough_target: Arc<ParkingMutex<QuicPassthroughTargetCache>>,
+    allow_local_website_fallback: bool,
     replay: ParkingMutex<QuicRoutingReplayState>,
     pending_sni: ParkingMutex<HashMap<SocketAddr, PendingSniFlow>>,
     replay_local: ParkingMutex<VecDeque<(quinn::udp::RecvMeta, Vec<u8>)>>,
@@ -3957,6 +3991,7 @@ struct QuicDecoySocket {
 }
 
 impl QuicDecoySocket {
+    #[cfg(test)]
     fn new(
         inner: Arc<dyn AsyncUdpSocket>,
         upstreams: QuicDecoyUpstreams,
@@ -3965,8 +4000,48 @@ impl QuicDecoySocket {
         sni_routing: bool,
         server_names: Arc<[String]>,
     ) -> Arc<Self> {
+        Self::with_context(
+            inner,
+            upstreams,
+            secret,
+            socket_mark,
+            sni_routing,
+            server_names,
+            None,
+            None,
+            false,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn with_context(
+        inner: Arc<dyn AsyncUdpSocket>,
+        upstreams: QuicDecoyUpstreams,
+        secret: Arc<[u8]>,
+        socket_mark: Option<u32>,
+        sni_routing: bool,
+        server_names: Arc<[String]>,
+        global_ctx: Option<Weak<crate::common::global_ctx::GlobalCtx>>,
+        initial_passthrough_udp: Option<SocketAddr>,
+        allow_local_website_fallback: bool,
+    ) -> Arc<Self> {
         let routes = Arc::new(dashmap::DashMap::new());
         let active_decoy_routes = Arc::new(AtomicUsize::new(0));
+        let active_passthrough_routes = Arc::new(AtomicUsize::new(0));
+        let passthrough_per_ip = Arc::new(dashmap::DashMap::new());
+        let (passthrough_shutdown, _) = tokio::sync::watch::channel(());
+        let local_addr = inner.local_addr().ok();
+        let initial_target_text = global_ctx
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .map(|ctx| {
+                ctx.flags_arc()
+                    .camouflage_config()
+                    .passthrough_config()
+                    .udp_target()
+                    .to_owned()
+            })
+            .unwrap_or_default();
         // Keep unauthenticated ingress bounded independently of VPN routing.
         let decoy_tx = upstreams.any().then(|| {
             let (decoy_tx, decoy_rx) = mpsc::channel(64);
@@ -3983,12 +4058,25 @@ impl QuicDecoySocket {
         });
         Arc::new(Self {
             inner,
+            local_addr,
             routes,
             active_decoy_routes,
+            active_passthrough_routes,
+            passthrough_per_ip,
+            passthrough_shutdown,
             upstreams,
             secret,
+            socket_mark,
             sni_routing,
             server_names,
+            global_ctx,
+            passthrough_target: Arc::new(ParkingMutex::new(QuicPassthroughTargetCache {
+                target_text: initial_target_text,
+                resolved: initial_passthrough_udp,
+                resolving: false,
+                last_failed: None,
+            })),
+            allow_local_website_fallback,
             replay: ParkingMutex::new(QuicRoutingReplayState {
                 markers: HashMap::new(),
                 last_cleanup: Instant::now(),
@@ -4003,7 +4091,180 @@ impl QuicDecoySocket {
 
     #[inline]
     fn no_active_decoys(&self) -> bool {
-        !self.upstreams.any() || self.active_decoy_routes.load(Ordering::Acquire) == 0
+        self.active_decoy_routes.load(Ordering::Acquire) == 0
+            && self.active_passthrough_routes.load(Ordering::Acquire) == 0
+    }
+
+    #[inline]
+    fn is_self_target(&self, upstream: SocketAddr) -> bool {
+        self.local_addr.is_some_and(|local| {
+            upstream.port() == local.port()
+                && (upstream.ip() == local.ip()
+                    || (local.ip().is_unspecified() && upstream.ip().is_loopback()))
+        })
+    }
+
+    fn resolve_live_passthrough_udp(&self, target: &str) -> Option<SocketAddr> {
+        let target = target.trim();
+        if target.is_empty() {
+            return None;
+        }
+        if let Ok(addr) = target.parse::<SocketAddr>() {
+            return (!self.is_self_target(addr)).then_some(addr);
+        }
+        let mut cache = self.passthrough_target.lock();
+        if cache.target_text == target && cache.resolved.is_some() {
+            return cache.resolved.filter(|addr| !self.is_self_target(*addr));
+        }
+        if cache.target_text != target {
+            cache.target_text = target.to_owned();
+            cache.resolved = None;
+            cache.resolving = false;
+            cache.last_failed = None;
+        }
+        let cooling_down = cache
+            .last_failed
+            .is_some_and(|failed| failed.elapsed() < PASSTHROUGH_DNS_RETRY_COOLDOWN);
+        if !cache.resolving && !cooling_down && tokio::runtime::Handle::try_current().is_ok() {
+            cache.resolving = true;
+            let cache_ref = self.passthrough_target.clone();
+            let host = target.to_owned();
+            tokio::spawn(async move {
+                let resolved = super::sni_passthrough::resolve_passthrough_target(&host)
+                    .await
+                    .ok();
+                let mut guard = cache_ref.lock();
+                if guard.target_text == host {
+                    guard.resolved = resolved;
+                    guard.resolving = false;
+                    guard.last_failed = resolved.is_none().then(Instant::now);
+                }
+            });
+        }
+        cache.resolved.filter(|addr| !self.is_self_target(*addr))
+    }
+
+    fn matches_passthrough_sni(&self, sni: &str) -> Option<SocketAddr> {
+        let ctx = self.global_ctx.as_ref()?.upgrade()?;
+        let flags = ctx.flags_arc();
+        let camo = flags.camouflage_config();
+        if !camo.has_udp_passthrough() || !camo.should_passthrough_sni(sni) {
+            return None;
+        }
+        self.resolve_live_passthrough_udp(camo.passthrough_config().udp_target())
+    }
+
+    fn has_live_udp_passthrough(&self) -> bool {
+        self.global_ctx
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .is_some_and(|ctx| ctx.flags_arc().camouflage_config().has_udp_passthrough())
+    }
+
+    fn start_passthrough_flow(
+        &self,
+        client: SocketAddr,
+        server_ip: Option<IpAddr>,
+        upstream: SocketAddr,
+        now_seconds: u64,
+    ) -> Option<Arc<QuicPassthroughFlow>> {
+        if self.is_self_target(upstream) {
+            return None;
+        }
+        if self.active_passthrough_routes.load(Ordering::Acquire) >= MAX_QUIC_PASSTHROUGH_FLOWS {
+            return None;
+        }
+        if tokio::runtime::Handle::try_current().is_err() {
+            return None;
+        }
+        let client_ip = client.ip().to_canonical();
+        {
+            let mut per_ip = self.passthrough_per_ip.entry(client_ip).or_insert(0);
+            if *per_ip >= MAX_QUIC_PASSTHROUGH_FLOWS_PER_IP {
+                return None;
+            }
+            *per_ip += 1;
+        }
+        let release_ip = || {
+            decrement_passthrough_ip_count(&self.passthrough_per_ip, client_ip);
+        };
+        let bind_addr: SocketAddr = if upstream.ip().is_loopback() {
+            if upstream.is_ipv4() {
+                (Ipv4Addr::LOCALHOST, 0).into()
+            } else {
+                (Ipv6Addr::LOCALHOST, 0).into()
+            }
+        } else if upstream.is_ipv4() {
+            (Ipv4Addr::UNSPECIFIED, 0).into()
+        } else {
+            (Ipv6Addr::UNSPECIFIED, 0).into()
+        };
+        let Ok(std_socket) = bind::<std::net::UdpSocket>()
+            .addr(bind_addr)
+            .only_v6(upstream.is_ipv6())
+            .maybe_socket_mark(self.socket_mark)
+            .call()
+        else {
+            release_ip();
+            return None;
+        };
+        let sock_ref = socket2::SockRef::from(&std_socket);
+        let _ = sock_ref.set_recv_buffer_size(256 * 1024);
+        let _ = sock_ref.set_send_buffer_size(256 * 1024);
+        if std_socket.set_nonblocking(true).is_err() || std_socket.connect(upstream).is_err() {
+            release_ip();
+            return None;
+        }
+        let Ok(udp_socket) = UdpSocket::from_std(std_socket) else {
+            release_ip();
+            return None;
+        };
+        let socket = Arc::new(udp_socket);
+        let flow = Arc::new(QuicPassthroughFlow {
+            upstream: socket.clone(),
+            last_seen_seconds: AtomicU64::new(now_seconds),
+        });
+        let entry = self
+            .routes
+            .entry(client)
+            .or_insert_with(|| QuicSocketRouteEntry {
+                route: QuicSocketRoute::Passthrough(flow.clone()),
+                last_seen_seconds: AtomicU64::new(now_seconds),
+            });
+        if !entry.route.is_same_passthrough(&flow) {
+            let existing = match &entry.route {
+                QuicSocketRoute::Passthrough(existing) => Some(existing.clone()),
+                _ => None,
+            };
+            drop(entry);
+            release_ip();
+            return existing;
+        }
+        drop(entry);
+        self.active_passthrough_routes
+            .fetch_add(1, Ordering::Release);
+        let public = self.inner.clone();
+        let routes = self.routes.clone();
+        let active_count = self.active_passthrough_routes.clone();
+        let per_ip = self.passthrough_per_ip.clone();
+        let shutdown_rx = self.passthrough_shutdown.subscribe();
+        let return_flow = flow.clone();
+        tokio::spawn(async move {
+            run_quic_passthrough_return(
+                public,
+                socket,
+                client,
+                client_ip,
+                server_ip,
+                return_flow,
+                routes,
+                active_count,
+                per_ip,
+                shutdown_rx,
+            )
+            .await;
+        });
+        Some(flow)
     }
 
     fn matches_server_name(&self, sni: &str) -> bool {
@@ -4058,12 +4319,22 @@ impl QuicDecoySocket {
     ) {
         let now = Instant::now();
         let added_bytes: usize = segments.iter().map(|(_, data)| data.len()).sum();
-        let resolved: Option<(Option<bool>, Vec<(quinn::udp::RecvMeta, Vec<u8>)>)> = {
+        enum PendingResolution {
+            Local,
+            Passthrough(SocketAddr),
+            Decoy,
+        }
+        let resolved: Option<(PendingResolution, Vec<(quinn::udp::RecvMeta, Vec<u8>)>)> = {
             let mut pending = self.pending_sni.lock();
             pending.retain(|_, flow| now.saturating_duration_since(flow.created) < PENDING_SNI_TTL);
 
             if !pending.contains_key(&datagram.addr) && pending.len() >= MAX_PENDING_SNI_FLOWS {
-                Some((Some(false), vec![(datagram, packet.to_vec())]))
+                let fallback = if self.allow_local_website_fallback {
+                    PendingResolution::Local
+                } else {
+                    PendingResolution::Decoy
+                };
+                Some((fallback, vec![(datagram, packet.to_vec())]))
             } else {
                 let flow = pending
                     .entry(datagram.addr)
@@ -4087,41 +4358,77 @@ impl QuicDecoySocket {
 
                 match inspect_assembled_sni(&flow.segments) {
                     InitialSniStatus::Found(sni) => {
-                        let matched = self.matches_server_name(&sni);
+                        let decision = if let Some(upstream) = self.matches_passthrough_sni(&sni) {
+                            PendingResolution::Passthrough(upstream)
+                        } else if ((self.sni_routing || self.secret.is_empty())
+                            && self.matches_server_name(&sni))
+                            || self.allow_local_website_fallback
+                        {
+                            PendingResolution::Local
+                        } else {
+                            PendingResolution::Decoy
+                        };
                         let packets = pending.remove(&datagram.addr).unwrap().packets;
-                        Some((Some(matched), packets))
+                        Some((decision, packets))
                     }
                     InitialSniStatus::Missing => {
+                        let decision = if self.allow_local_website_fallback {
+                            PendingResolution::Local
+                        } else {
+                            PendingResolution::Decoy
+                        };
                         let packets = pending.remove(&datagram.addr).unwrap().packets;
-                        Some((Some(false), packets))
+                        Some((decision, packets))
                     }
                     InitialSniStatus::Incomplete
                         if flow.packets.len() >= MAX_PENDING_SNI_PACKETS_PER_FLOW
                             || flow.crypto_bytes >= MAX_PENDING_SNI_CRYPTO_BYTES =>
                     {
+                        let decision = if self.allow_local_website_fallback {
+                            PendingResolution::Local
+                        } else {
+                            PendingResolution::Decoy
+                        };
                         let packets = pending.remove(&datagram.addr).unwrap().packets;
-                        Some((Some(false), packets))
+                        Some((decision, packets))
                     }
                     InitialSniStatus::Incomplete => None,
                 }
             }
         };
 
-        let Some((Some(matched), packets)) = resolved else {
+        let Some((decision, packets)) = resolved else {
             return;
         };
-        if matched {
-            self.routes.insert(
-                datagram.addr,
-                QuicSocketRouteEntry {
-                    route: QuicSocketRoute::Local,
-                    last_seen_seconds: AtomicU64::new(now_seconds),
-                },
-            );
-            self.queue_replay_local(packets);
-        } else if self.decoy_tx.is_some() && self.upstreams.for_client(datagram.addr).is_some() {
-            for (pkt_meta, bytes) in packets {
-                self.forward_decoy(pkt_meta, &bytes);
+        match decision {
+            PendingResolution::Local => {
+                self.routes.insert(
+                    datagram.addr,
+                    QuicSocketRouteEntry {
+                        route: QuicSocketRoute::Local,
+                        last_seen_seconds: AtomicU64::new(now_seconds),
+                    },
+                );
+                self.queue_replay_local(packets);
+            }
+            PendingResolution::Passthrough(upstream) => {
+                if let Some(flow) = self.start_passthrough_flow(
+                    datagram.addr,
+                    datagram.dst_ip,
+                    upstream,
+                    now_seconds,
+                ) {
+                    for (_, bytes) in packets {
+                        flow.send_segments_inline(&bytes, bytes.len(), bytes.len(), now_seconds);
+                    }
+                }
+            }
+            PendingResolution::Decoy => {
+                if self.decoy_tx.is_some() && self.upstreams.for_client(datagram.addr).is_some() {
+                    for (pkt_meta, bytes) in packets {
+                        self.forward_decoy(pkt_meta, &bytes);
+                    }
+                }
             }
         }
     }
@@ -4149,7 +4456,7 @@ impl QuicDecoySocket {
                     .last_seen_seconds
                     .store(now_seconds, Ordering::Relaxed);
             }
-            return Some(entry.route);
+            return Some(entry.route.clone());
         }
         // Rebinding changes the tuple but keeps the connection ID. Quinn checks the
         // ID and packet keys without allocating a route or an upstream socket.
@@ -4170,36 +4477,56 @@ impl QuicDecoySocket {
                 .is_ok()
         {
             self.routes.retain(|_, entry| {
-                now_seconds.saturating_sub(entry.last_seen_seconds.load(Ordering::Relaxed))
-                    < QUIC_DECOY_FLOW_IDLE.as_secs()
+                // Passthrough routes are cleaned up deterministically by their
+                // return-path task; only sweep idle local/decoy route records.
+                matches!(entry.route, QuicSocketRoute::Passthrough(_))
+                    || now_seconds.saturating_sub(entry.last_seen_seconds.load(Ordering::Relaxed))
+                        < QUIC_DECOY_FLOW_IDLE.as_secs()
             });
         }
-        if self.routes.len() >= MAX_QUIC_DECOY_FLOWS {
+        if self.routes.len() >= MAX_QUIC_DECOY_FLOWS + MAX_QUIC_PASSTHROUGH_FLOWS {
             return None;
         }
 
         let has_marker = !self.secret.is_empty()
             && valid_quic_routing_marker(packet, &self.secret, SystemTime::now())
                 .is_some_and(|marker| self.admit_marker(marker));
+        let passthrough_enabled = !has_marker && self.has_live_udp_passthrough();
         let check_sni = !has_marker
-            && (self.sni_routing || self.secret.is_empty())
-            && !self.server_names.is_empty();
-        let matches_sni = if check_sni {
+            && (passthrough_enabled
+                || (!self.allow_local_website_fallback
+                    && (self.sni_routing || self.secret.is_empty())
+                    && !self.server_names.is_empty()));
+        let mut passthrough_upstream = None;
+        let mut matches_sni = false;
+        if check_sni {
             match inspect_initial_sni(packet) {
-                Some(InitialSniInspect::Found(sni)) => self.matches_server_name(&sni),
+                Some(InitialSniInspect::Found(sni)) => {
+                    if passthrough_enabled
+                        && let Some(upstream) = self.matches_passthrough_sni(&sni)
+                    {
+                        passthrough_upstream = Some(upstream);
+                    } else if (self.sni_routing || self.secret.is_empty())
+                        && self.matches_server_name(&sni)
+                    {
+                        matches_sni = true;
+                    }
+                }
                 Some(InitialSniInspect::Incomplete { dcid, segments }) => {
                     if let Some(meta) = datagram_meta {
                         self.handle_incomplete_sni(meta, packet, dcid, segments, now_seconds);
                         return None;
                     }
-                    false
                 }
-                Some(InitialSniInspect::Missing) | None => false,
+                Some(InitialSniInspect::Missing) | None => {}
             }
-        } else {
-            false
-        };
-        let route = if has_marker || matches_sni {
+        }
+        if let Some(upstream) = passthrough_upstream {
+            let server_ip = datagram_meta.and_then(|m| m.dst_ip);
+            let flow = self.start_passthrough_flow(client, server_ip, upstream, now_seconds)?;
+            return Some(QuicSocketRoute::Passthrough(flow));
+        }
+        let route = if has_marker || matches_sni || self.allow_local_website_fallback {
             QuicSocketRoute::Local
         } else if super::decoy::is_quic_initial(packet)
             && self.decoy_tx.is_some()
@@ -4210,11 +4537,11 @@ impl QuicDecoySocket {
             // Unauthenticated probes without a valid decoy target are dropped silently.
             return None;
         };
-        if route == QuicSocketRoute::Local {
+        if route.is_local() {
             self.routes.insert(
                 client,
                 QuicSocketRouteEntry {
-                    route,
+                    route: QuicSocketRoute::Local,
                     last_seen_seconds: AtomicU64::new(now_seconds),
                 },
             );
@@ -4280,10 +4607,14 @@ impl QuicDecoySocket {
                     .last_seen_seconds
                     .store(now_seconds, Ordering::Relaxed);
             }
-            match entry.route {
+            match &entry.route {
                 QuicSocketRoute::Local => return received.len,
                 QuicSocketRoute::Decoy => {
                     self.forward_decoy(received, &bytes[..received.len]);
+                    return 0;
+                }
+                QuicSocketRoute::Passthrough(flow) => {
+                    flow.send_segments_inline(bytes, received.len, received.stride, now_seconds);
                     return 0;
                 }
             }
@@ -4310,6 +4641,10 @@ impl QuicDecoySocket {
                 }
                 Some(QuicSocketRoute::Decoy) => {
                     self.forward_decoy(datagram, &bytes[offset..end]);
+                }
+                Some(QuicSocketRoute::Passthrough(flow)) => {
+                    let seg = &bytes[offset..end];
+                    flow.send_segments_inline(seg, seg.len(), seg.len(), now_seconds);
                 }
                 None => {}
             }
@@ -4403,6 +4738,97 @@ impl AsyncUdpSocket for QuicDecoySocket {
     }
 }
 
+fn decrement_passthrough_ip_count(per_ip: &dashmap::DashMap<IpAddr, usize>, ip: IpAddr) {
+    if let dashmap::mapref::entry::Entry::Occupied(mut entry) = per_ip.entry(ip) {
+        if *entry.get() <= 1 {
+            entry.remove();
+        } else {
+            *entry.get_mut() -= 1;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_quic_passthrough_return(
+    public: Arc<dyn AsyncUdpSocket>,
+    upstream: Arc<UdpSocket>,
+    client: SocketAddr,
+    client_ip: IpAddr,
+    server_ip: Option<IpAddr>,
+    flow: Arc<QuicPassthroughFlow>,
+    routes: Arc<dashmap::DashMap<SocketAddr, QuicSocketRouteEntry>>,
+    active_count: Arc<AtomicUsize>,
+    per_ip: Arc<dashmap::DashMap<IpAddr, usize>>,
+    mut shutdown_rx: tokio::sync::watch::Receiver<()>,
+) {
+    let mut poller = public.clone().create_io_poller();
+    let mut buf = vec![0_u8; QUIC_PASSTHROUGH_RECV_BYTES];
+    let mut replied = false;
+    'outer: loop {
+        let idle_timeout = if replied {
+            QUIC_PASSTHROUGH_FLOW_IDLE
+        } else {
+            QUIC_PASSTHROUGH_HANDSHAKE_IDLE
+        };
+        let received = tokio::select! {
+            biased;
+            _ = shutdown_rx.changed() => break 'outer,
+            res = tokio::time::timeout(idle_timeout, upstream.recv(&mut buf)) => res,
+        };
+        match received {
+            Ok(Ok(mut n)) => {
+                replied = true;
+                let now = QuicDecoySocket::now_seconds();
+                if flow.last_seen_seconds.load(Ordering::Relaxed) != now {
+                    flow.last_seen_seconds.store(now, Ordering::Relaxed);
+                }
+                if send_quic_decoy_response(&public, &mut poller, client, server_ip, &buf[..n])
+                    .await
+                    .is_err()
+                {
+                    break 'outer;
+                }
+                // Drain immediately ready datagrams without waiting for another reactor wakeup.
+                for _ in 0..31 {
+                    match upstream.try_recv(&mut buf) {
+                        Ok(more) => {
+                            n = more;
+                            if send_quic_decoy_response(
+                                &public,
+                                &mut poller,
+                                client,
+                                server_ip,
+                                &buf[..n],
+                            )
+                            .await
+                            .is_err()
+                            {
+                                break 'outer;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+            }
+            Err(_) => {
+                if !replied {
+                    break 'outer;
+                }
+                // Check whether client->server ingress kept the flow active recently.
+                let now = QuicDecoySocket::now_seconds();
+                let last = flow.last_seen_seconds.load(Ordering::Relaxed);
+                if now.saturating_sub(last) >= QUIC_PASSTHROUGH_FLOW_IDLE.as_secs() {
+                    break 'outer;
+                }
+            }
+            Ok(Err(_)) => break 'outer,
+        }
+    }
+    active_count.fetch_sub(1, Ordering::Release);
+    decrement_passthrough_ip_count(&per_ip, client_ip);
+    routes.remove_if(&client, |_, entry| entry.route.is_same_passthrough(&flow));
+}
+
 async fn send_quic_decoy_response(
     public: &Arc<dyn AsyncUdpSocket>,
     poller: &mut Pin<Box<dyn quinn::UdpPoller>>,
@@ -4456,7 +4882,7 @@ async fn run_quic_decoy_flow(
             return;
         }
         let mut poller = public.clone().create_io_poller();
-        let mut response = [0_u8; QUIC_DECOY_PACKET_BYTES];
+        let mut response = vec![0_u8; QUIC_DECOY_PACKET_BYTES];
         let mut return_path = super::decoy::QuicReturnPath::default();
         loop {
             let activity = tokio::time::timeout(super::decoy::IDLE_TIMEOUT, async {
@@ -4548,7 +4974,7 @@ async fn run_quic_decoy_relays(
                     route: QuicSocketRoute::Decoy,
                     last_seen_seconds: AtomicU64::new(QuicDecoySocket::now_seconds()),
                 });
-                if route.route != QuicSocketRoute::Decoy {
+                if !route.route.is_decoy() {
                     // A marked client may have been admitted while this Initial
                     // waited in the queue. Never overwrite its authenticated route.
                     continue;
@@ -4573,7 +4999,7 @@ async fn run_quic_decoy_relays(
                 if flows.remove(&client).is_some() {
                     active_decoy_routes.fetch_sub(1, Ordering::Release);
                 }
-                routes.remove_if(&client, |_, entry| entry.route == QuicSocketRoute::Decoy);
+                routes.remove_if(&client, |_, entry| entry.route.is_decoy());
             }
         }
     }
@@ -4975,11 +5401,22 @@ impl TunnelListener for QuicTunnelListener {
         let flags = crate::tunnel::stealth_tls::ConnectIpAdmission::stream_flags(&self.global_ctx);
         let decoy_cfg = flags.camouflage_config();
         let server_names: Arc<[String]> = Arc::from(decoy_cfg.effective_server_names());
-        let endpoint = if !decoy_cfg.website_root.is_empty() && !decoy_cfg.has_decoy() {
-            QuicEndpointManager::server(&self.global_ctx, &endpoint_manager, addr, self.only_v6)?
+        let allow_local_website_fallback =
+            !decoy_cfg.website_root.is_empty() && !decoy_cfg.has_decoy();
+        let initial_passthrough_udp = if decoy_cfg.has_udp_passthrough() {
+            super::sni_passthrough::resolve_passthrough_target(
+                decoy_cfg.passthrough_config().udp_target(),
+            )
+            .await
+            .ok()
         } else {
+            None
+        };
+        let endpoint = {
             let explicit_decoy = !decoy_cfg.udp_decoy().is_empty();
-            let allow_default = !addr.ip().is_loopback() && !decoy_cfg.admission_secret.is_empty();
+            let allow_default = !allow_local_website_fallback
+                && !addr.ip().is_loopback()
+                && !decoy_cfg.admission_secret.is_empty();
             let udp_decoy = decoy_cfg.effective_udp_decoy(allow_default);
             let policy = self.global_ctx.get_underlay_policy();
             let upstreams = if udp_decoy.is_empty() {
@@ -5043,6 +5480,9 @@ impl TunnelListener for QuicTunnelListener {
                 Arc::from(decoy_cfg.admission_secret.clone().into_bytes()),
                 decoy_cfg.sni_routing,
                 server_names,
+                Some(Arc::downgrade(&self.global_ctx)),
+                initial_passthrough_udp,
+                allow_local_website_fallback,
             )?
         };
         self.addr
@@ -7842,6 +8282,110 @@ mod idle_observer_tests {
                 "unmarked QUIC probe without decoy should be dropped cleanly"
             );
             drop(drop_task);
+        });
+    }
+
+    #[test]
+    fn quic_sni_passthrough_whitelist_forwards_matching_sni_inline_and_blocks_others() {
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // Stand up a real local QUIC server behind LowTier (simulating Caddy/Nginx on 127.0.0.1:8443).
+            let cert = rcgen::generate_simple_self_signed(vec!["checkout.paypal.com".to_owned()])
+                .unwrap();
+            let cert_der = rustls::pki_types::CertificateDer::from(cert.serialize_der().unwrap());
+            let key_der = rustls::pki_types::PrivateKeyDer::Pkcs8(
+                rustls::pki_types::PrivatePkcs8KeyDer::from(cert.serialize_private_key_der()),
+            );
+            let mut backend_tls = rustls::ServerConfig::builder_with_provider(
+                crate::tunnel::stealth_tls::stealth_crypto_provider(),
+            )
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![cert_der], key_der)
+            .unwrap();
+            backend_tls.alpn_protocols = vec![b"h3".to_vec()];
+            let backend_server_cfg = ServerConfig::with_crypto(Arc::new(
+                quinn::crypto::rustls::QuicServerConfig::try_from(backend_tls).unwrap(),
+            ));
+            let backend = Endpoint::server(backend_server_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+            let backend_addr = backend.local_addr().unwrap();
+            let backend_accept = tokio::spawn(async move {
+                let incoming = backend.accept().await.unwrap();
+                let conn = incoming.await.unwrap();
+                let (mut send, mut recv) = conn.accept_bi().await.unwrap();
+                let data = recv.read_to_end(128 * 1024).await.unwrap();
+                send.write_all(&data).await.unwrap();
+                send.finish().unwrap();
+                let _ = send.stopped().await;
+            });
+
+            let listener_ctx = crate::common::global_ctx::tests::get_mock_global_ctx();
+            let mut flags = listener_ctx.get_flags();
+            flags.camouflage_config_mut().admission_secret =
+                "quic-passthrough-secret-material".to_owned();
+            let pt = flags.camouflage_config_mut().passthrough_config_mut();
+            pt.mode = "whitelist".to_owned();
+            pt.udp = backend_addr.to_string();
+            pt.whitelist = vec!["paypal.com".to_owned(), "*.paypal.com".to_owned()];
+            listener_ctx.config.set_flags(flags.clone());
+            listener_ctx.set_flags(flags);
+
+            let mut listener = QuicTunnelListener::new(
+                "quic://127.0.0.1:0".parse().unwrap(),
+                listener_ctx.clone(),
+            );
+            listener.listen().await.unwrap();
+            let front_addr = listener.endpoint.as_ref().unwrap().local_addr().unwrap();
+            let front_task = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
+                let _ = listener.accept().await;
+            }));
+
+            // 1. Non-whitelisted SNI must NOT reach the local QUIC server.
+            let bare_flags = crate::common::global_ctx::tests::get_mock_global_ctx().get_flags();
+            let mut blocked_client = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            blocked_client.set_default_client_config(client_config(&bare_flags).unwrap());
+            let blocked = blocked_client
+                .connect(front_addr, "evil.example.com")
+                .unwrap();
+            assert!(
+                tokio::time::timeout(Duration::from_millis(350), blocked)
+                    .await
+                    .map_or(true, |res| res.is_err()),
+                "non-whitelisted QUIC SNI must not be passed through"
+            );
+
+            // 2. Wildcard-whitelisted SNI ("checkout.paypal.com" matches "*.paypal.com")
+            // completes a real QUIC TLS 1.3 handshake + 64 KiB stream echo directly against
+            // the local backend with LowTier acting as inline UDP passthrough.
+            let mut web_client = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            web_client.set_default_client_config(client_config(&bare_flags).unwrap());
+            let conn = tokio::time::timeout(
+                Duration::from_secs(5),
+                web_client.connect(front_addr, "checkout.paypal.com").unwrap(),
+            )
+            .await
+            .expect("whitelisted QUIC handshake timed out")
+            .expect("whitelisted QUIC handshake failed");
+            let (mut send, mut recv) = conn.open_bi().await.unwrap();
+            let payload = vec![0x5A_u8; 64 * 1024];
+            send.write_all(&payload).await.unwrap();
+            send.finish().unwrap();
+            let echoed = tokio::time::timeout(
+                Duration::from_secs(5),
+                recv.read_to_end(128 * 1024),
+            )
+            .await
+            .expect("echo timed out")
+            .unwrap();
+            assert_eq!(echoed, payload);
+            conn.close(VarInt::from_u32(0), b"done");
+            backend_accept.await.unwrap();
+            drop(front_task);
         });
     }
 }

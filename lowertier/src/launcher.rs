@@ -76,6 +76,7 @@ enum InstanceJoin {
 pub struct LowTierLauncher {
     instance_alive: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
+    stop_notifier: Arc<tokio::sync::Notify>,
     instance_join: Option<InstanceJoin>,
     api_service: ArcMutApiService,
     running_cfg: String,
@@ -93,6 +94,7 @@ impl LowTierLauncher {
             error_msg: Arc::new(RwLock::new(None)),
             running_cfg: String::new(),
             stop_flag: Arc::new(AtomicBool::new(false)),
+            stop_notifier: Arc::new(tokio::sync::Notify::new()),
             data: Arc::new(LowTierData::default()),
         }
     }
@@ -216,6 +218,7 @@ impl LowTierLauncher {
         self.running_cfg = cfg.dump();
 
         let stop_flag = self.stop_flag.clone();
+        let stop_notifier = self.stop_notifier.clone();
 
         let instance_alive = self.instance_alive.clone();
         instance_alive.store(true, std::sync::atomic::Ordering::Relaxed);
@@ -228,6 +231,7 @@ impl LowTierLauncher {
             self.instance_join = Some(InstanceJoin::Task(tokio::spawn(Self::run_until_stopped(
                 cfg,
                 stop_flag,
+                stop_notifier,
                 api_service,
                 data,
                 error_msg,
@@ -257,6 +261,7 @@ impl LowTierLauncher {
             rt.block_on(Self::run_until_stopped(
                 cfg,
                 stop_flag,
+                stop_notifier,
                 api_service,
                 data,
                 error_msg,
@@ -269,6 +274,7 @@ impl LowTierLauncher {
     async fn run_until_stopped(
         cfg: TomlConfigLoader,
         stop_flag: Arc<AtomicBool>,
+        stop_notifier: Arc<tokio::sync::Notify>,
         api_service: ArcMutApiService,
         data: Arc<LowTierData>,
         error_msg: Arc<RwLock<Option<String>>>,
@@ -281,18 +287,12 @@ impl LowTierLauncher {
             cvar.notify_all();
         }
 
-        let stop_notifier = Arc::new(tokio::sync::Notify::new());
-        let stop_notifier_clone = stop_notifier.clone();
-        let stop_watch = tokio::spawn(async move {
-            while !stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
-                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            }
-            stop_notifier_clone.notify_one();
-        });
+        if stop_flag.load(std::sync::atomic::Ordering::Acquire) {
+            stop_notifier.notify_one();
+        }
 
         let notifier = data.instance_stop_notifier.clone();
         let ret = Self::lowertier_routine(cfg, stop_notifier, api_service, data).await;
-        stop_watch.abort();
         if let Err(e) = ret {
             error_msg.write().unwrap().replace(format!("{:?}", e));
         }
@@ -312,6 +312,7 @@ impl LowTierLauncher {
     pub(crate) async fn stop(mut self) -> anyhow::Result<()> {
         self.stop_flag
             .store(true, std::sync::atomic::Ordering::Release);
+        self.stop_notifier.notify_one();
         match self.instance_join.take() {
             Some(InstanceJoin::Task(task)) => task.await.map_err(anyhow::Error::from)?,
             Some(InstanceJoin::Thread(thread)) => {
@@ -386,7 +387,8 @@ impl Default for LowTierLauncher {
 impl Drop for LowTierLauncher {
     fn drop(&mut self) {
         self.stop_flag
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+            .store(true, std::sync::atomic::Ordering::Release);
+        self.stop_notifier.notify_one();
         match self.instance_join.take() {
             Some(InstanceJoin::Thread(handle)) => {
                 if let Err(e) = handle.join() {

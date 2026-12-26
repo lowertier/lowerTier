@@ -232,8 +232,7 @@ impl TrackerServer {
             });
             store.entries = store.swarms.values().map(HashMap::len).sum();
             store.cleanup = now;
-        }
-        if let Some(entries) = store.swarms.get_mut(&announce.hash) {
+        } else if let Some(entries) = store.swarms.get_mut(&announce.hash) {
             let previous = entries.len();
             entries.retain(|_, entry| entry.expires > now);
             let removed = previous - entries.len();
@@ -294,6 +293,7 @@ impl TrackerServer {
             .collect::<Vec<_>>();
         // Rotate bounded replies so large groups do not hide the same endpoints forever.
         peers.sort_unstable();
+        peers.dedup();
         if !peers.is_empty() {
             let offset = unix_seconds() as usize % peers.len();
             peers.rotate_left(offset);

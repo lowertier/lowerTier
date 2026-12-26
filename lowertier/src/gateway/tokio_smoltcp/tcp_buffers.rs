@@ -4,7 +4,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use smoltcp::socket::tcp;
+use smoltcp::time::Duration as SmolDuration;
 
 use crate::common::global_ctx::{
     ProcessMemoryGovernor, ProcessMemoryPermit, global_process_memory_governor,
@@ -59,6 +59,12 @@ impl DeliverySample {
     }
 }
 
+pub(super) struct BufferGrowthPlan {
+    pub(super) target: usize,
+    pub(super) rtt: Duration,
+    pub(super) permit: ProcessMemoryPermit,
+}
+
 pub(super) struct TcpBuffers {
     governor: Arc<ProcessMemoryGovernor>,
     rx_memory: ProcessMemoryPermit,
@@ -94,10 +100,14 @@ impl TcpBuffers {
         initial.max(max_buffer_bytes(&global_process_memory_governor()))
     }
 
-    pub(super) fn received(&mut self, socket: &mut tcp::Socket<'_>, bytes: usize) {
-        let Some(rtt) = socket.smoothed_rtt() else {
-            return;
-        };
+    pub(super) fn plan_recv_growth(
+        &mut self,
+        smoothed_rtt: Option<SmolDuration>,
+        recv_capacity: usize,
+        recv_capacity_limit: usize,
+        bytes: usize,
+    ) -> Option<BufferGrowthPlan> {
+        let rtt = smoothed_rtt?;
         // smoltcp measures RTT in milliseconds. A zero sample represents a
         // sub-millisecond path, so use one measurement tick for its estimate.
         let rtt = Duration::from(rtt).max(Duration::from_millis(1));
@@ -107,43 +117,54 @@ impl TcpBuffers {
                 bytes,
                 Instant::now(),
                 rtt,
-                socket.recv_capacity(),
+                recv_capacity,
                 max_buffer_bytes(&self.governor),
             )
-            .min(socket.recv_capacity_limit());
-        if target <= socket.recv_capacity() {
-            return;
+            .min(recv_capacity_limit);
+        if target <= recv_capacity {
+            return None;
         }
         // Reserve the complete replacement before allocation. The old buffer
         // and its permit remain live until the copy finishes.
-        let Some(permit) = self.governor.try_reserve_owned(target) else {
-            return;
-        };
-        tracing::debug!(target: "CORE::TCP_BUFFER", direction = "receive", old_bytes = socket.recv_capacity(), new_bytes = target, rtt_us = rtt.as_micros(), "TCP buffer growth");
-        socket.grow_recv_buffer(vec![0; target]);
+        let permit = self.governor.try_reserve_owned(target)?;
+        Some(BufferGrowthPlan {
+            target,
+            rtt,
+            permit,
+        })
+    }
+
+    pub(super) fn commit_recv_growth(&mut self, permit: ProcessMemoryPermit) {
         self.rx_memory = permit;
     }
 
-    pub(super) fn sent(&mut self, socket: &mut tcp::Socket<'_>, bytes: usize) {
-        let Some(rtt) = socket.smoothed_rtt() else {
-            return;
-        };
+    pub(super) fn plan_send_growth(
+        &mut self,
+        smoothed_rtt: Option<SmolDuration>,
+        send_capacity: usize,
+        bytes: usize,
+    ) -> Option<BufferGrowthPlan> {
+        let rtt = smoothed_rtt?;
         let rtt = Duration::from(rtt).max(Duration::from_millis(1));
         let target = self.tx_sample.target(
             bytes,
             Instant::now(),
             rtt,
-            socket.send_capacity(),
+            send_capacity,
             max_buffer_bytes(&self.governor),
         );
-        if target <= socket.send_capacity() {
-            return;
+        if target <= send_capacity {
+            return None;
         }
-        let Some(permit) = self.governor.try_reserve_owned(target) else {
-            return;
-        };
-        tracing::debug!(target: "CORE::TCP_BUFFER", direction = "send", old_bytes = socket.send_capacity(), new_bytes = target, rtt_us = rtt.as_micros(), "TCP buffer growth");
-        socket.grow_send_buffer(vec![0; target]);
+        let permit = self.governor.try_reserve_owned(target)?;
+        Some(BufferGrowthPlan {
+            target,
+            rtt,
+            permit,
+        })
+    }
+
+    pub(super) fn commit_send_growth(&mut self, permit: ProcessMemoryPermit) {
         self.tx_memory = permit;
     }
 }
@@ -151,6 +172,7 @@ impl TcpBuffers {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use smoltcp::socket::tcp;
 
     #[test]
     fn userspace_tcp_keeps_congestion_control_with_growing_buffers() {

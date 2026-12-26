@@ -137,6 +137,7 @@ impl PacerState {
 pub(crate) struct ReceiverPacer {
     enabled: bool,
     state: parking_lot::Mutex<PacerState>,
+    last_report_sent: parking_lot::Mutex<Option<Instant>>,
 }
 
 impl ReceiverPacer {
@@ -144,7 +145,19 @@ impl ReceiverPacer {
         Self {
             enabled,
             state: parking_lot::Mutex::new(PacerState::new(Instant::now())),
+            last_report_sent: parking_lot::Mutex::new(None),
         }
+    }
+
+    pub(crate) fn try_claim_report_slot(&self, now: Instant, interval: Duration) -> bool {
+        let mut last_sent = self.last_report_sent.lock();
+        if let Some(last) = *last_sent
+            && (now < last || now.saturating_duration_since(last) < interval)
+        {
+            return false;
+        }
+        *last_sent = Some(now);
+        true
     }
 
     pub(crate) fn update_report(
@@ -363,4 +376,24 @@ pub(crate) fn paced_packet_bytes(packet: &ZCPacket) -> usize {
 
 pub(crate) fn paced_batch_bytes(batch: &PacketBatch) -> usize {
     batch.iter().map(paced_packet_bytes).sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn try_claim_report_slot_deduplicates_within_interval() {
+        let pacer = ReceiverPacer::new(true);
+        let interval = RECEIVER_PRESSURE_REPORT_INTERVAL;
+        let t0 = Instant::now();
+        assert!(pacer.try_claim_report_slot(t0, interval));
+        assert!(!pacer.try_claim_report_slot(t0, interval));
+        assert!(!pacer.try_claim_report_slot(t0 + Duration::from_millis(50), interval));
+        assert!(!pacer.try_claim_report_slot(t0 + Duration::from_millis(99), interval));
+        assert!(pacer.try_claim_report_slot(t0 + interval, interval));
+        assert!(!pacer.try_claim_report_slot(t0 + Duration::from_millis(150), interval));
+        assert!(!pacer.try_claim_report_slot(t0, interval));
+        assert!(pacer.try_claim_report_slot(t0 + interval * 2, interval));
+    }
 }

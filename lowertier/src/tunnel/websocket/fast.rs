@@ -845,9 +845,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Stream for FastWsRead<S
         }
 
         let mut batch = PacketBatch::new();
+        // Bound non-data control frames (e.g. continuous PONGs) per poll so a
+        // peer cannot monopolize a Tokio worker without yielding.
+        const MAX_FRAMES_PER_POLL: usize = MAX_PACKET_BATCH_SIZE * 2;
+        let mut frames_processed = 0usize;
 
         loop {
-            while batch.len() < MAX_PACKET_BATCH_SIZE {
+            while batch.len() < MAX_PACKET_BATCH_SIZE && frames_processed < MAX_FRAMES_PER_POLL {
+                frames_processed += 1;
                 let mut control_out = None;
                 match this.parse_one(&mut control_out) {
                     Ok(ParseStep::Packet(packet)) => {
@@ -909,6 +914,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> Stream for FastWsRead<S
 
             if batch.len() >= MAX_PACKET_BATCH_SIZE {
                 return Poll::Ready(Some(Ok(batch)));
+            }
+            if frames_processed >= MAX_FRAMES_PER_POLL {
+                if !batch.is_empty() {
+                    return Poll::Ready(Some(Ok(batch)));
+                }
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
             }
 
             let read_result = {

@@ -14,6 +14,14 @@ assert extension_info["CFBundleIdentifier"] == app_info["CFBundleIdentifier"] + 
 assert extension_info["NSExtension"]["NSExtensionPointIdentifier"] == "com.apple.networkextension.packet-tunnel"
 assert extension_info["LowTierAppGroup"] == app_info["LowTierAppGroup"]
 assert extension_info["LowTierKeychainGroup"] == app_info["LowTierKeychainGroup"]
+assert extension_info["CFBundleShortVersionString"] == app_info["CFBundleShortVersionString"], \
+    "The app and PacketTunnel extension versions must match."
+assert extension_info["CFBundleVersion"] == app_info["CFBundleVersion"], \
+    "The app and PacketTunnel extension build numbers must match."
+# Ensure only one LowTier core binary exists inside the iOS bundle (in the PacketTunnel extension).
+app_binary = app / app_info["CFBundleExecutable"]
+app_symbols = subprocess.check_output(["xcrun", "nm", "-gU", str(app_binary)], text=True, stderr=subprocess.DEVNULL)
+assert "run_network_instance" not in app_symbols, "The host iOS app must not duplicate the LowTier core."
 
 for folder, info in [(app, app_info), (extension, extension_info)]:
     binary = folder / info["CFBundleExecutable"]

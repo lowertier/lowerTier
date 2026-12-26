@@ -30,6 +30,7 @@ const MAX_PENDING_ACCEPTS_PER_IP: usize = 4;
 enum AcceptedWebSocket {
     Tunnel(Box<dyn Tunnel>),
     Lane(super::tcp_lanes::PreparedLane),
+    Passthrough,
 }
 type PendingAccept = BoxFuture<'static, (IpAddr, Result<AcceptedWebSocket, TunnelError>)>;
 // Match the bounded lane receive budget, including control packets.
@@ -251,7 +252,9 @@ impl WsTunnelListener {
         *self.pending_by_ip.entry(ip).or_default() += 1;
         self.pending.get_mut().unwrap().push(Box::pin(async move {
             let result = timeout(Duration::from_secs(3), async {
-                let tunnel = handshake.try_accept(stream).await?;
+                let Some(tunnel) = handshake.try_accept_inner(stream, true).await? else {
+                    return Ok(AcceptedWebSocket::Passthrough);
+                };
                 if lane_count > 1 {
                     Ok(AcceptedWebSocket::Lane(
                         super::tcp_lanes::LaneListener::prepare(tunnel).await?,
@@ -290,9 +293,42 @@ impl WsTunnelListener {
     ///
     /// Unsupported schemes and missing TLS configuration fail before WebSocket setup.
     async fn try_accept(&self, stream: TcpStream) -> Result<Box<dyn Tunnel>, TunnelError> {
+        self.try_accept_inner(stream, false)
+            .await?
+            .ok_or_else(|| TunnelError::InternalError("unexpected passthrough on punched WSS".into()))
+    }
+
+    async fn try_accept_inner(
+        &self,
+        mut stream: TcpStream,
+        allow_passthrough: bool,
+    ) -> Result<Option<Box<dyn Tunnel>>, TunnelError> {
         let peer_addr = stream.peer_addr()?;
-        let stream = super::tcp_socket::prepare(stream);
         ensure_wss(&self.addr)?;
+        let prefix = if allow_passthrough && self.flags.camouflage_config().has_tcp_passthrough() {
+            match super::sni_passthrough::classify_tcp_connection(
+                &mut stream,
+                &self.flags,
+                true,
+                false,
+            )
+            .await?
+            {
+                super::sni_passthrough::TcpSniAction::Passthrough { upstream, prefix } => {
+                    super::sni_passthrough::spawn_tcp_passthrough(stream, prefix, upstream);
+                    return Ok(None);
+                }
+                super::sni_passthrough::TcpSniAction::Local { prefix, .. } => prefix,
+            }
+        } else {
+            smallvec::SmallVec::new()
+        };
+        let stream = super::tcp_socket::prepare(stream);
+        let stream = if prefix.is_empty() {
+            super::sni_passthrough::PrefixedIo::empty(stream)
+        } else {
+            super::sni_passthrough::PrefixedIo::from_smallvec(prefix, stream)
+        };
         let acceptor = self.tls_acceptor.as_ref().ok_or_else(|| {
             TunnelError::InternalError("WSS listener has no TLS acceptor".to_string())
         })?;
@@ -308,7 +344,9 @@ impl WsTunnelListener {
                 )
                 .map(|_| ())
         })?;
-        self.accept_stream(stream, Some(binding), peer_addr).await
+        self.accept_stream(stream, Some(binding), peer_addr)
+            .await
+            .map(Some)
     }
 
     /// Admit a WebSocket request and select direct framing or CDN inner TLS.
@@ -476,6 +514,7 @@ impl TunnelListener for WsTunnelListener {
             }
             match result {
                 Ok(AcceptedWebSocket::Tunnel(tunnel)) => return Ok(tunnel),
+                Ok(AcceptedWebSocket::Passthrough) => continue,
                 Ok(AcceptedWebSocket::Lane(lane)) => {
                     match self.lanes.get_mut().accept_prepared(lane, lane_count).await {
                         Ok(Some(tunnel)) => return Ok(tunnel),

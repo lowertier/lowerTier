@@ -7333,10 +7333,9 @@ impl PeerRouteServiceImpl {
         }
 
         let mut delegation_state_updated = false;
-        if untrusted_changed {
-            self.update_route_table_and_cached_local_conn_bitmap();
-            delegation_state_updated = self.notify_delegation_route_change();
-        } else if my_peer_info_updated || my_conn_info_updated {
+        if untrusted_changed || my_peer_info_updated || my_conn_info_updated {
+            // `refresh_credential_trusts_with_existing_topology` already rebuilt
+            // the route table when `untrusted` or `suppressed_changed` was non-empty.
             delegation_state_updated = self.notify_delegation_route_change();
         }
         if my_peer_info_updated {
@@ -7374,7 +7373,8 @@ impl PeerRouteServiceImpl {
 
         let mut delegation_state_updated = false;
         if my_peer_info_updated || !untrusted.is_empty() {
-            self.update_route_table_and_cached_local_conn_bitmap();
+            // `refresh_credential_trusts_with_current_topology` already rebuilt
+            // before trust evaluation and again whenever `untrusted` was non-empty.
             delegation_state_updated = self.notify_delegation_route_change();
         }
         if my_peer_info_updated {
@@ -7690,8 +7690,14 @@ impl PeerRouteServiceImpl {
     ) -> DynamicMessage {
         use prost_reflect::Value;
 
+        // Transcode the request envelope without `peer_infos`, since every
+        // entry is populated directly from `raw_peer_infos` right below.
+        let envelope = SyncRouteInfoRequest {
+            peer_infos: None,
+            ..req.clone()
+        };
         let mut req_dynamic_msg = DynamicMessage::new(SyncRouteInfoRequest::default().descriptor());
-        req_dynamic_msg.transcode_from(req).unwrap();
+        req_dynamic_msg.transcode_from(&envelope).unwrap();
 
         let peer_infos = req.peer_infos.as_ref().map(|x| &x.items);
         if let Some(peer_infos) = peer_infos {

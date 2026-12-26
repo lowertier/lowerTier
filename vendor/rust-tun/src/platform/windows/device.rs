@@ -253,26 +253,36 @@ impl Tun {
     pub fn get_session(&self) -> Arc<Session> {
         self.session.clone()
     }
-    fn read_by_ref(&self, mut buf: &mut [u8]) -> io::Result<usize> {
+    fn read_by_ref(&self, buf: &mut [u8]) -> io::Result<usize> {
         match self.session.receive_blocking() {
-            Ok(pkt) => match io::copy(&mut pkt.bytes(), &mut buf) {
-                Ok(n) => Ok(n as usize),
-                Err(e) => Err(e),
-            },
+            Ok(pkt) => {
+                let bytes = pkt.bytes();
+                if bytes.len() > buf.len() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::WriteZero,
+                        "receive buffer is too small for wintun packet",
+                    ));
+                }
+                buf[..bytes.len()].copy_from_slice(bytes);
+                Ok(bytes.len())
+            }
             Err(e) => Err(io::Error::new(io::ErrorKind::ConnectionAborted, e)),
         }
     }
-    fn write_by_ref(&self, mut buf: &[u8]) -> io::Result<usize> {
-        let size = buf.len();
-        match self.session.allocate_send_packet(size as u16) {
+    fn write_by_ref(&self, buf: &[u8]) -> io::Result<usize> {
+        let size = u16::try_from(buf.len()).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "packet exceeds wintun maximum size",
+            )
+        })?;
+        match self.session.allocate_send_packet(size) {
             Err(e) => Err(io::Error::new(io::ErrorKind::OutOfMemory, e)),
-            Ok(mut packet) => match io::copy(&mut buf, &mut packet.bytes_mut()) {
-                Ok(s) => {
-                    self.session.send_packet(packet);
-                    Ok(s as usize)
-                }
-                Err(e) => Err(e),
-            },
+            Ok(mut packet) => {
+                packet.bytes_mut().copy_from_slice(buf);
+                self.session.send_packet(packet);
+                Ok(buf.len())
+            }
         }
     }
 

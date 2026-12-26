@@ -379,15 +379,20 @@ async fn transfer_udp<C: AsyncUdpConnector>(
             let response_inbound = inbound.clone();
             let response_client_addr = client_addr.clone();
             response_tasks.spawn(async move {
-                let mut response_buffer = vec![0_u8; 8192];
+                let header = new_udp_header(resolved_target)?;
+                let hdr_len = header.len();
+                let mut response_buffer = vec![0_u8; hdr_len + 8192];
+                response_buffer[..hdr_len].copy_from_slice(&header);
                 loop {
-                    let size = response_socket.recv(&mut response_buffer).await?;
-                    let mut response = new_udp_header(resolved_target)?;
-                    response.extend_from_slice(&response_buffer[..size]);
+                    let size = response_socket
+                        .recv(&mut response_buffer[hdr_len..])
+                        .await?;
                     let Some(client_addr) = response_client_addr.get().copied() else {
                         continue;
                     };
-                    response_inbound.send_to(&response, client_addr).await?;
+                    response_inbound
+                        .send_to(&response_buffer[..hdr_len + size], client_addr)
+                        .await?;
                 }
                 #[allow(unreachable_code)]
                 Ok::<(), anyhow::Error>(())

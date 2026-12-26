@@ -293,6 +293,16 @@ pub(crate) fn remove_data_plane_handles_by_instance_ids(ids: &[Uuid]) {
         return;
     }
 
+    // Cancel in-flight operations first so threads holding DATA_PLANE_USAGE_LOCK.read()
+    // inside `runtime.block_on(run_with_cancel(...))` wake and release the lock
+    // instead of deadlocking with the write lock below.
+    for handle in DATA_PLANE_HANDLES.iter() {
+        if ids.contains(&handle.instance_id) {
+            handle.close_token.cancel();
+        }
+    }
+    crate::data_plane_async::remove_ops_by_instance_ids(ids);
+
     let _data_plane_usage_guard = DATA_PLANE_USAGE_LOCK
         .write()
         .unwrap_or_else(|err| err.into_inner());
@@ -305,7 +315,6 @@ pub(crate) fn remove_data_plane_handles_by_instance_ids(ids: &[Uuid]) {
             true
         }
     });
-    crate::data_plane_async::remove_ops_by_instance_ids(ids);
 }
 
 #[cfg(not(feature = "ffi-dataplane"))]

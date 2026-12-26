@@ -4,8 +4,8 @@ use base64::{Engine as _, prelude::BASE64_STANDARD};
 
 use crate::common::config::Flags;
 pub use crate::proto::common::{
-    CamouflageConfig, DecoyUpstream, LimitsConfig, RelayConfig, RelayLinkCost, RelayPolicy,
-    TransitPolicy,
+    CamouflageConfig, DecoyUpstream, LimitsConfig, PassthroughConfig, RelayConfig, RelayLinkCost,
+    RelayPolicy, TransitPolicy,
 };
 
 // WSS accepts one serialized overlay packet up to this existing receive bound.
@@ -143,8 +143,171 @@ impl RelayConfig {
 
 pub const DEFAULT_CAMOUFLAGE_SERVER_NAME: &str = "challenges.cloudflare.com";
 pub const DEFAULT_CAMOUFLAGE_DECOY_UPSTREAM: &str = "challenges.cloudflare.com:443";
+pub const DEFAULT_PASSTHROUGH_WHITELIST: &[&str] = &[
+    "challenge.cloudflare.com",
+    "cloudflare.com",
+    "paypal.com",
+    "visa.com",
+    "mastercard.com",
+];
+pub const DEFAULT_PASSTHROUGH_WHITELIST_TEXT: &str =
+    "challenge.cloudflare.com\ncloudflare.com\npaypal.com\nvisa.com\nmastercard.com";
+const MAX_PASSTHROUGH_WHITELIST_ENTRIES: usize = 512;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PassthroughMode {
+    Off,
+    Whitelist,
+    All,
+}
+
+fn normalize_sni(value: &str) -> &str {
+    value.trim().trim_end_matches('.')
+}
+
+pub fn validate_passthrough_pattern(pattern: &str) -> anyhow::Result<()> {
+    let normalized = normalize_sni(pattern);
+    anyhow::ensure!(
+        !normalized.is_empty() && !normalized.chars().any(|c| c.is_whitespace() || c.is_control()),
+        "camouflage.passthrough.whitelist contains an empty or invalid entry {pattern:?}"
+    );
+    let dns = if let Some(rest) = normalized.strip_prefix("*.") {
+        anyhow::ensure!(
+            !rest.is_empty() && !rest.contains('*'),
+            "camouflage.passthrough.whitelist wildcard {pattern:?} must use *.domain syntax"
+        );
+        rest
+    } else {
+        anyhow::ensure!(
+            !normalized.contains('*'),
+            "camouflage.passthrough.whitelist wildcard {pattern:?} must use *.domain syntax"
+        );
+        normalized
+    };
+    anyhow::ensure!(
+        rustls::pki_types::ServerName::try_from(dns)
+            .is_ok_and(|parsed| matches!(parsed, rustls::pki_types::ServerName::DnsName(_))),
+        "camouflage.passthrough.whitelist: {pattern:?} is not a valid DNS name or *.domain pattern"
+    );
+    Ok(())
+}
+
+pub fn passthrough_sni_matches_pattern(sni: &str, pattern: &str) -> bool {
+    let sni = normalize_sni(sni);
+    let pattern = normalize_sni(pattern);
+    if sni.is_empty() || pattern.is_empty() || sni.starts_with('.') {
+        return false;
+    }
+    if let Some(suffix) = pattern.strip_prefix("*.") {
+        sni.len() > suffix.len() + 1
+            && sni.as_bytes()[sni.len() - suffix.len() - 1] == b'.'
+            && sni[sni.len() - suffix.len()..].eq_ignore_ascii_case(suffix)
+    } else {
+        sni.eq_ignore_ascii_case(pattern)
+    }
+}
+
+fn validate_host_port(address: &str, field: &str) -> anyhow::Result<()> {
+    let endpoint = url::Url::parse(&format!("tcp://{address}"))?;
+    anyhow::ensure!(
+        endpoint.port().is_some_and(|port| port != 0)
+            && endpoint.username().is_empty()
+            && endpoint.password().is_none()
+            && endpoint.query().is_none()
+            && endpoint.fragment().is_none()
+            && matches!(endpoint.path(), "" | "/"),
+        "{field} must contain only a host and non-zero port"
+    );
+    Ok(())
+}
+
+impl PassthroughConfig {
+    pub fn parsed_mode(&self) -> PassthroughMode {
+        match self.mode.trim().to_ascii_lowercase().as_str() {
+            "whitelist" => PassthroughMode::Whitelist,
+            "all" => PassthroughMode::All,
+            _ => PassthroughMode::Off,
+        }
+    }
+
+    pub fn is_enabled(&self) -> bool {
+        self.parsed_mode() != PassthroughMode::Off
+    }
+
+    pub fn tcp_target(&self) -> &str {
+        self.tcp.trim()
+    }
+
+    pub fn udp_target(&self) -> &str {
+        self.udp.trim()
+    }
+
+    pub fn effective_whitelist(&self) -> Vec<String> {
+        if self.whitelist.is_empty() {
+            DEFAULT_PASSTHROUGH_WHITELIST
+                .iter()
+                .map(|entry| (*entry).to_owned())
+                .collect()
+        } else {
+            self.whitelist.clone()
+        }
+    }
+
+    pub fn matches_whitelist(&self, sni: &str) -> bool {
+        if self.whitelist.is_empty() {
+            DEFAULT_PASSTHROUGH_WHITELIST
+                .iter()
+                .any(|pattern| passthrough_sni_matches_pattern(sni, pattern))
+        } else {
+            self.whitelist
+                .iter()
+                .any(|pattern| passthrough_sni_matches_pattern(sni, pattern))
+        }
+    }
+}
 
 impl CamouflageConfig {
+    pub fn passthrough_config(&self) -> &PassthroughConfig {
+        static DEFAULT: LazyLock<PassthroughConfig> = LazyLock::new(PassthroughConfig::default);
+        self.passthrough.as_ref().unwrap_or(&DEFAULT)
+    }
+
+    pub fn passthrough_config_mut(&mut self) -> &mut PassthroughConfig {
+        self.passthrough
+            .get_or_insert_with(PassthroughConfig::default)
+    }
+
+    pub fn has_tcp_passthrough(&self) -> bool {
+        let p = self.passthrough_config();
+        p.is_enabled() && !p.tcp_target().is_empty()
+    }
+
+    pub fn has_udp_passthrough(&self) -> bool {
+        let p = self.passthrough_config();
+        p.is_enabled() && !p.udp_target().is_empty()
+    }
+
+    /// Decide whether a TLS/QUIC ClientHello SNI without a LowTier routing
+    /// marker should be passed straight through to the configured real local server.
+    pub fn should_passthrough_sni(&self, sni: &str) -> bool {
+        let normalized = normalize_sni(sni);
+        if normalized.is_empty() || normalized.starts_with('.') {
+            return false;
+        }
+        let passthrough = self.passthrough_config();
+        match passthrough.parsed_mode() {
+            PassthroughMode::Off => false,
+            PassthroughMode::Whitelist => passthrough.matches_whitelist(normalized),
+            PassthroughMode::All => {
+                // Keep LowTier's configured (or default) VPN SNI names local;
+                // forward every other valid SNI straight to the real local server.
+                !self
+                    .effective_server_names()
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(normalized))
+            }
+        }
+    }
     pub fn set_decoy_upstream(&mut self, address: String) {
         self.decoy_upstream = Some(DecoyUpstream {
             tcp: address.clone(),
@@ -315,15 +478,32 @@ impl CamouflageConfig {
                 .into_iter()
                 .filter(|address| !address.is_empty())
             {
-                let endpoint = url::Url::parse(&format!("tcp://{address}"))?;
+                validate_host_port(address, "camouflage.decoy_upstream")?;
+            }
+        }
+        if let Some(passthrough) = &self.passthrough {
+            let mode = passthrough.mode.trim().to_ascii_lowercase();
+            anyhow::ensure!(
+                mode.is_empty() || matches!(mode.as_str(), "off" | "whitelist" | "all"),
+                "camouflage.passthrough.mode must be off, whitelist, or all"
+            );
+            for address in [passthrough.tcp_target(), passthrough.udp_target()]
+                .into_iter()
+                .filter(|address| !address.is_empty())
+            {
+                validate_host_port(address, "camouflage.passthrough")?;
+            }
+            anyhow::ensure!(
+                passthrough.whitelist.len() <= MAX_PASSTHROUGH_WHITELIST_ENTRIES,
+                "camouflage.passthrough.whitelist permits at most {MAX_PASSTHROUGH_WHITELIST_ENTRIES} entries"
+            );
+            for pattern in &passthrough.whitelist {
+                validate_passthrough_pattern(pattern)?;
+            }
+            if passthrough.is_enabled() {
                 anyhow::ensure!(
-                    endpoint.port().is_some()
-                        && endpoint.username().is_empty()
-                        && endpoint.password().is_none()
-                        && endpoint.query().is_none()
-                        && endpoint.fragment().is_none()
-                        && matches!(endpoint.path(), "" | "/"),
-                    "camouflage.decoy_upstream must contain only a host and port"
+                    !passthrough.tcp_target().is_empty() || !passthrough.udp_target().is_empty(),
+                    "camouflage.passthrough.mode requires camouflage.passthrough.tcp or camouflage.passthrough.udp"
                 );
             }
         }
@@ -353,29 +533,51 @@ pub(crate) fn validate_camouflage_listeners(
         if matches!(listener.scheme(), "wss" | "h2" | "quic") {
             crate::tunnel::tcp_lanes::requested(listener)?;
         }
-        let address = match listener.scheme() {
+        let decoy_address = match listener.scheme() {
             "h2" => flags.camouflage_config().tcp_decoy(),
             "quic" => flags.camouflage_config().udp_decoy(),
-            _ => continue,
+            _ => "",
         };
-        if address.is_empty() {
-            continue;
+        let passthrough_address = match listener.scheme() {
+            "h2" | "wss" => flags.camouflage_config().passthrough_config().tcp_target(),
+            "quic" => flags.camouflage_config().passthrough_config().udp_target(),
+            _ => "",
+        };
+        let url_host_ip = |url: &url::Url| match url.host()? {
+            url::Host::Ipv4(ip) => Some(std::net::IpAddr::V4(ip)),
+            url::Host::Ipv6(ip) => Some(std::net::IpAddr::V6(ip)),
+            url::Host::Domain(domain) => {
+                domain.trim_matches(['[', ']']).parse::<std::net::IpAddr>().ok()
+            }
+        };
+        let listener_port = listener.port_or_known_default().or_else(|| {
+            match listener.scheme() {
+                "h2" | "wss" | "quic" => Some(443),
+                _ => None,
+            }
+        });
+        let listener_ip = url_host_ip(listener);
+        for (address, label) in [
+            (decoy_address, "camouflage.decoy_upstream"),
+            (passthrough_address, "camouflage.passthrough"),
+        ] {
+            if address.is_empty() {
+                continue;
+            }
+            let upstream = url::Url::parse(&format!("tcp://{address}"))?;
+            let upstream_ip = url_host_ip(&upstream);
+            let same_host = (listener_ip.is_some() && listener_ip == upstream_ip)
+                || upstream.host() == listener.host()
+                || (listener_ip.is_some_and(|ip| ip.is_unspecified())
+                    && (upstream_ip.is_some_and(|ip| ip.is_loopback())
+                        || upstream
+                            .host_str()
+                            .is_some_and(|host| host.eq_ignore_ascii_case("localhost"))));
+            anyhow::ensure!(
+                !(same_host && upstream.port() == listener_port),
+                "{label} cannot forward to its own listener"
+            );
         }
-        let upstream = url::Url::parse(&format!("tcp://{address}"))?;
-        let same_host = upstream.host_str() == listener.host_str()
-            || (listener.host_str().is_some_and(|host| {
-                host.parse::<std::net::IpAddr>()
-                    .is_ok_and(|ip| ip.is_unspecified())
-            }) && upstream.host_str().is_some_and(|host| {
-                host == "localhost"
-                    || host
-                        .parse::<std::net::IpAddr>()
-                        .is_ok_and(|ip| ip.is_loopback())
-            }));
-        anyhow::ensure!(
-            !(same_host && upstream.port() == listener.port()),
-            "camouflage.decoy_upstream cannot forward to its own listener"
-        );
     }
     Ok(())
 }
@@ -394,6 +596,7 @@ impl std::fmt::Debug for CamouflageConfig {
             .field("wss_path", &self.wss_path)
             .field("http_host", &self.http_host)
             .field("trusted_proxy_cidrs", &self.trusted_proxy_cidrs)
+            .field("passthrough", &self.passthrough)
             .finish()
     }
 }

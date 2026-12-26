@@ -98,7 +98,9 @@ async fn run_with_ports(
     socket2::SockRef::from(&socket).set_send_buffer_size(16 * 1024)?;
     let mut sockets = vec![socket];
     if mode == Strategy::SocketPool {
-        let count = crate::connector::traversal_resources::capacity(1, 0, EXPANDED_SOCKET_LIMIT)?;
+        let count =
+            crate::connector::traversal_resources::capacity_async(1, 0, EXPANDED_SOCKET_LIMIT)
+                .await?;
         for _ in 1..count {
             sockets.push(
                 bind::<ProbeSocket>()
@@ -270,7 +272,24 @@ mod tests {
                 Strategy::SocketPool,
                 vec![],
             ));
-            assert!(futures::poll!(running.as_mut()).is_pending());
+            {
+                use std::{future::Future, task::Poll};
+                let mut polls = 0usize;
+                tokio::time::timeout(
+                    Duration::from_secs(1),
+                    std::future::poll_fn(|cx| {
+                        assert!(running.as_mut().poll(cx).is_pending());
+                        polls += 1;
+                        if polls >= 2 && open_descriptors().unwrap() == before + count - 1 {
+                            Poll::Ready(())
+                        } else {
+                            Poll::Pending
+                        }
+                    }),
+                )
+                .await
+                .unwrap();
+            }
             assert!(PERMIT.try_acquire().is_err());
             assert_eq!(open_descriptors().unwrap(), before + count - 1);
             assert!(count <= (256 - before) / 2);

@@ -808,8 +808,9 @@ impl PeerSessionTunnelFilter {
             return Ok(());
         };
         // A session is installed only after the Noise handshake completes.
-        // Encrypt every matching packet after that point.
-        if hdr.is_encrypted() {
+        // Never inner-encrypt Noise handshake packets still draining through
+        // DirectTunnel's async writer when the session is installed.
+        if hdr.is_encrypted() || is_noise_handshake_packet_type(hdr.packet_type) {
             return Ok(());
         }
         let from_peer_id = hdr.from_peer_id.get();
@@ -877,6 +878,7 @@ impl PeerSessionTunnelFilter {
                 continue;
             };
             let eligible = !header.is_encrypted()
+                && !is_noise_handshake_packet_type(header.packet_type)
                 && header.from_peer_id.get() == my_peer_id
                 && header.to_peer_id.get() == peer_id;
             if self.uses_quic_exporter()
@@ -3022,7 +3024,12 @@ impl PeerConn {
         let mut out = vec![0u8; 4096];
         let out_len = transport
             .read_message(pkt.payload(), &mut out)
-            .map_err(|e| Error::WaitRespError(format!("noise transport read failed: {e:?}")))?;
+            .map_err(|e| {
+                Error::WaitRespError(format!(
+                    "noise transport read failed for {expected_pkt_type:?} (len={}): {e:?}",
+                    pkt.payload().len()
+                ))
+            })?;
         MsgT::decode(&out[..out_len])
             .map_err(|e| Error::WaitRespError(format!("decode message failed: {e:?}")))
     }
@@ -3943,18 +3950,13 @@ impl PeerConn {
                 guard.disarm();
             }
         }
-        // Send a short acknowledgement burst. This bounds one lost ACK
-        // without adding a timer delay to the successful handshake path.
-        // A failed copy is tolerated here: the transition is already
-        // committed, and the initiator can finish from any single copy.
-        // The failure is reported after the receipt exchange completes.
+        // All active transports (QUIC/H3, H2, WSS) deliver control packets over
+        // reliable streams; transmit once instead of sending duplicate copies.
         let mut ready_ack_send_error = None;
-        for _ in 0..3 {
-            match self.sink.send(ready_ack_packet.clone()).await {
-                Ok(()) => self.record_control_tx(&remote_network_name, ready_ack_len),
-                Err(error) => {
-                    ready_ack_send_error.get_or_insert(error);
-                }
+        match self.sink.send(ready_ack_packet).await {
+            Ok(()) => self.record_control_tx(&remote_network_name, ready_ack_len),
+            Err(error) => {
+                ready_ack_send_error = Some(error);
             }
         }
         let receipt_pkt = match timeout(
@@ -4014,10 +4016,8 @@ impl PeerConn {
                 &mut transport,
             )?;
             let receipt_ack_len = receipt_ack_packet.buf_len() as u64;
-            for _ in 0..3 {
-                self.sink.send(receipt_ack_packet.clone()).await?;
-                self.record_control_tx(&remote_network_name, receipt_ack_len);
-            }
+            self.sink.send(receipt_ack_packet).await?;
+            self.record_control_tx(&remote_network_name, receipt_ack_len);
             // Remove only this exact responder proof after the authenticated receipt.
             self.get_peer_session_store()
                 .acknowledge_responder_recovery(&session_key, transition_id);
@@ -4316,6 +4316,7 @@ impl PeerConn {
         let poll_close_notifier = self.close_event_notifier.clone();
         let poll_metrics = control_metrics.clone();
         let poll_pressure_telemetry = receiver_pressure_telemetry.clone();
+        let poll_receiver_pacer = receiver_pacer.clone();
         let poll_notify = speed_probe_poll_notify.clone();
         self.tasks.spawn(async move {
             let Some(mut close_waiter) = poll_close_notifier.get_waiter().await else {
@@ -4326,7 +4327,7 @@ impl PeerConn {
                 interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 loop {
                     tokio::select! {
-                        _ = interval.tick() => {
+                        tick_at = interval.tick() => {
                             let now = std::time::Instant::now();
                             let ack = {
                                 let mut state = poll_receiver.lock();
@@ -4346,6 +4347,12 @@ impl PeerConn {
                                     break;
                                 }
                                 poll_metrics.record_tx(packet_len);
+                            }
+                            if !poll_receiver_pacer.try_claim_report_slot(
+                                tick_at.into_std(),
+                                RECEIVER_PRESSURE_REPORT_INTERVAL,
+                            ) {
+                                continue;
                             }
                             let snapshot = poll_pressure_telemetry.receiver_pressure_snapshot();
                             let report = ReceiverPressureReport {

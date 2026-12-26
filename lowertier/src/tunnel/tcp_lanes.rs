@@ -197,6 +197,7 @@ impl LaneListener {
         self.pending.retain(|_, join| join.deadline > now);
     }
 
+    #[cfg(test)]
     pub(super) async fn accept(
         &mut self,
         tunnel: Box<dyn Tunnel>,

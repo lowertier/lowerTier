@@ -212,7 +212,7 @@ impl Server {
     /// Network-facing servers ignore the node parameter.
     /// Standalone servers accept a registered name or portal address.
     /// Without a selected target, return the saved selection error or not_found.
-    fn target(&self, node: Option<&str>) -> Result<Target> {
+    async fn target(&self, node: Option<&str>) -> Result<Target> {
         let node = node.filter(|node| !node.is_empty() && !self.pinned);
         let Some(node) = node else {
             return match (&self.defaults.target, &self.defaults.target_error) {
@@ -225,7 +225,10 @@ impl Server {
                 (None, None) => Err(CliError::new("not_found", "No daemon is selected.", "node")),
             };
         };
-        runtime_registry::live_records()
+        let records = tokio::task::spawn_blocking(runtime_registry::live_records)
+            .await
+            .map_err(|error| CliError::new("internal", error.to_string(), "node"))?;
+        records
             .into_iter()
             .find(|record| record.portal == node || record.name == node)
             .map(|record| Target {
@@ -247,7 +250,7 @@ impl Server {
         params: &HashMap<String, String>,
         remote_secret: &str,
     ) -> Result<Arc<Client>> {
-        let target = self.target(params.get("node").map(String::as_str))?;
+        let target = self.target(params.get("node").map(String::as_str)).await?;
         let remote = params
             .get("remote")
             .map(String::as_str)
@@ -344,11 +347,13 @@ impl Server {
         }
     }
 
-    fn nodes(&self) -> Value {
+    async fn nodes(&self) -> Result<Value> {
         let records = if self.pinned {
             Vec::new()
         } else {
-            runtime_registry::live_records()
+            tokio::task::spawn_blocking(runtime_registry::live_records)
+                .await
+                .map_err(|error| CliError::new("internal", error.to_string(), ""))?
         };
         let selected = self.defaults.target.as_ref().map(|target| &target.portal);
         let mut nodes: Vec<Value> = records
@@ -382,12 +387,12 @@ impl Server {
             .target_error
             .as_ref()
             .map(|error| json!({ "code": error.0.code, "message": error.0.message }));
-        json!({ "nodes": nodes, "version": crate::VERSION, "error": error })
+        Ok(json!({ "nodes": nodes, "version": crate::VERSION, "error": error }))
     }
 
     async fn snapshot(&self, client: &Client) -> Result<Value> {
-        let view = status::fetch(client).await?;
-        let (routes, paths, subnets, offline_machines) = tokio::join!(
+        let (view, routes, paths, subnets, offline_machines) = tokio::join!(
+            status::fetch(client),
             client.rpc.list_routes(
                 client.controller(),
                 ListRoutesRequest {
@@ -413,6 +418,7 @@ impl Server {
             ),
             self.offline_machines(client),
         );
+        let view = view?;
         let routes = routes?;
         if let Some(error) = routes.error {
             return Err(error.into());
@@ -572,7 +578,7 @@ impl Server {
             .unwrap_or("")
             .to_owned();
         match (&method, path) {
-            (&Method::GET, "nodes") => return Ok(json_reply(self.nodes())),
+            (&Method::GET, "nodes") => return Ok(json_reply(self.nodes().await?)),
             (&Method::GET, "schema") => return Ok(json_reply(schema())),
             _ => {}
         }
@@ -693,40 +699,45 @@ where
 
 /// The option registry for the settings view.
 fn schema() -> Value {
-    use config_schema::Kind;
-    let options: Vec<Value> = config_schema::OPTIONS
-        .iter()
-        .map(|spec| {
-            let (kind, values) = match spec.kind {
-                Kind::Enum(values) => ("enum", values.to_vec()),
-                Kind::Bool => ("bool", vec![]),
-                Kind::Int => ("int", vec![]),
-                Kind::Str | Kind::Path | Kind::Proxy(_) => ("string", vec![]),
-                Kind::StrList => ("list", vec![]),
-                Kind::IntList => ("intlist", vec![]),
-                Kind::Duration => ("duration", vec![]),
-                Kind::BitRate => ("bitrate", vec![]),
-                Kind::Bytes => ("bytes", vec![]),
-                Kind::Table => ("table", vec![]),
-                Kind::Tables => ("tables", vec![]),
-            };
-            json!({
-                "path": spec.path,
-                "kind": kind,
-                "values": values,
-                "type": spec.kind.describe(),
-                "apply": spec.apply.as_str(),
-                "default": spec.default,
-                "secret": spec.secret,
-                "doc": spec.doc,
-                "fields": config_schema::table_fields(spec.path)
-                    .iter()
-                    .map(|(name, _)| *name)
-                    .collect::<Vec<_>>(),
-            })
+    static CACHED: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    CACHED
+        .get_or_init(|| {
+            use config_schema::Kind;
+            let options: Vec<Value> = config_schema::OPTIONS
+                .iter()
+                .map(|spec| {
+                    let (kind, values) = match spec.kind {
+                        Kind::Enum(values) => ("enum", values.to_vec()),
+                        Kind::Bool => ("bool", vec![]),
+                        Kind::Int => ("int", vec![]),
+                        Kind::Str | Kind::Path | Kind::Proxy(_) => ("string", vec![]),
+                        Kind::StrList => ("list", vec![]),
+                        Kind::IntList => ("intlist", vec![]),
+                        Kind::Duration => ("duration", vec![]),
+                        Kind::BitRate => ("bitrate", vec![]),
+                        Kind::Bytes => ("bytes", vec![]),
+                        Kind::Table => ("table", vec![]),
+                        Kind::Tables => ("tables", vec![]),
+                    };
+                    json!({
+                        "path": spec.path,
+                        "kind": kind,
+                        "values": values,
+                        "type": spec.kind.describe(),
+                        "apply": spec.apply.as_str(),
+                        "default": spec.default,
+                        "secret": spec.secret,
+                        "doc": spec.doc,
+                        "fields": config_schema::table_fields(spec.path)
+                            .iter()
+                            .map(|(name, _)| *name)
+                            .collect::<Vec<_>>(),
+                    })
+                })
+                .collect();
+            json!({ "options": options })
         })
-        .collect();
-    json!({ "options": options })
+        .clone()
 }
 
 fn open_browser(url: &str) {

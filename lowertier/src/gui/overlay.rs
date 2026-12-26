@@ -26,6 +26,7 @@ use crate::{
     cli::client::Target,
     common::{
         config::{ConfigLoader as _, TomlConfigLoader},
+        global_ctx::{EventBusSubscriber, GlobalCtxEvent},
         log,
     },
     instance_manager::NetworkInstanceManager,
@@ -33,9 +34,19 @@ use crate::{
 };
 
 const DEFAULT_PORT: u16 = 15880;
-/// How often the bound address is compared with the instance's current overlay address.
+/// Fallback check interval before a GlobalCtx event stream is attached or when retrying.
 const REBIND_CHECK: Duration = Duration::from_secs(5);
+/// Longer fallback interval while subscribed to GlobalCtx events.
+const EVENT_FALLBACK_CHECK: Duration = Duration::from_secs(30);
+const LOOPBACK_INITIAL_RETRY: Duration = Duration::from_millis(250);
+const LOOPBACK_OCCUPIED_BACKOFF: Duration = Duration::from_secs(60);
+const LOOPBACK_MAX_BACKOFF: Duration = Duration::from_secs(300);
 const MAX_CONNECTIONS: usize = 32;
+
+enum ListenOutcome {
+    PortOccupied,
+    Stopped,
+}
 
 struct Settings {
     id: Uuid,
@@ -131,23 +142,79 @@ fn overlay_address(
     ))
 }
 
+fn handle_loopback_exit(
+    outcome: Option<ListenOutcome>,
+    backoff: &mut Option<Duration>,
+    retry_at: &mut Option<tokio::time::Instant>,
+    warned: &mut bool,
+) {
+    match outcome {
+        Some(ListenOutcome::PortOccupied) => {
+            let next = match *backoff {
+                None => LOOPBACK_INITIAL_RETRY,
+                Some(previous) if previous < LOOPBACK_OCCUPIED_BACKOFF => {
+                    *warned = true;
+                    LOOPBACK_OCCUPIED_BACKOFF
+                }
+                Some(previous) => {
+                    *warned = true;
+                    previous.saturating_mul(2).min(LOOPBACK_MAX_BACKOFF)
+                }
+            };
+            *backoff = Some(next);
+            *retry_at = Some(tokio::time::Instant::now() + next);
+        }
+        _ => {
+            *backoff = None;
+            *warned = false;
+            *retry_at = Some(tokio::time::Instant::now() + REBIND_CHECK);
+        }
+    }
+}
+
 /// Keep one listener on the current overlay address, rebinding when it changes or the listener
 /// stops.
 async fn supervise(manager: Weak<NetworkInstanceManager>, settings: Arc<Settings>) {
     // Listener tasks must stop with the instance, including during a configuration restart.
-    let mut bound: Option<(Ipv4Inet, AbortOnDropHandle<()>)> = None;
-    let mut loopback: Option<AbortOnDropHandle<()>> = None;
+    let mut bound: Option<(Ipv4Inet, AbortOnDropHandle<ListenOutcome>)> = None;
+    let mut bound_retry_at: Option<(Ipv4Inet, tokio::time::Instant)> = None;
+    let mut loopback: Option<AbortOnDropHandle<ListenOutcome>> = None;
+    let mut loopback_backoff: Option<Duration> = None;
+    let mut loopback_retry_at: Option<tokio::time::Instant> = None;
+    let mut loopback_warned = false;
+    let mut events: Option<EventBusSubscriber> = None;
     loop {
         let Some(manager) = manager.upgrade() else {
             break;
         };
-        if loopback.as_ref().is_none_or(|task| task.is_finished()) {
+        // Subscribe before reading overlay_address so no address/config event is missed.
+        if events.is_none()
+            && let Some(context) = manager
+                .get_instance_service(&settings.id)
+                .and_then(|service| service.context().ok())
+        {
+            events = Some(context.subscribe());
+        }
+        if loopback.as_ref().is_some_and(|task| task.is_finished()) {
+            let outcome = loopback.take().unwrap().await.ok();
+            handle_loopback_exit(
+                outcome,
+                &mut loopback_backoff,
+                &mut loopback_retry_at,
+                &mut loopback_warned,
+            );
+        }
+        let now = tokio::time::Instant::now();
+        if loopback.is_none() && loopback_retry_at.is_none_or(|retry_at| now >= retry_at) {
+            loopback_retry_at = None;
+            let warn_on_occupied = loopback_backoff.is_some() && !loopback_warned;
             loopback = Some(AbortOnDropHandle::new(tokio::spawn(listen(
                 manager.clone(),
                 settings.clone(),
                 Ipv4Inet::new(Ipv4Addr::LOCALHOST, 32).expect("valid loopback prefix"),
                 false,
                 "localhost".to_owned(),
+                warn_on_occupied,
             ))));
         }
         let current = overlay_address(&manager, &settings.id);
@@ -159,20 +226,97 @@ async fn supervise(manager: Weak<NetworkInstanceManager>, settings: Arc<Settings
         if stale && let Some((_, handle)) = bound.take() {
             handle.abort();
         }
+        let has_overlay_target = current.is_some();
         if bound.is_none()
             && let Some((address, userspace, qualified)) = current
+            && bound_retry_at
+                .is_none_or(|(retry_addr, retry_at)| retry_addr != address || now >= retry_at)
         {
+            bound_retry_at = None;
             let listener = tokio::spawn(listen(
                 manager.clone(),
                 settings.clone(),
                 address,
                 userspace,
                 qualified,
+                true,
             ));
             bound = Some((address, AbortOnDropHandle::new(listener)));
         }
         drop(manager);
-        tokio::time::sleep(REBIND_CHECK).await;
+
+        let fallback = if events.is_some() && (bound.is_some() || !has_overlay_target) {
+            EVENT_FALLBACK_CHECK
+        } else {
+            REBIND_CHECK
+        };
+        let mut wake_at = tokio::time::Instant::now() + fallback;
+        if let Some(retry_at) = loopback_retry_at {
+            wake_at = wake_at.min(retry_at);
+        }
+        if let Some((_, retry_at)) = bound_retry_at {
+            wake_at = wake_at.min(retry_at);
+        }
+        let sleep = tokio::time::sleep_until(wake_at);
+        tokio::pin!(sleep);
+        loop {
+            tokio::select! {
+                _ = &mut sleep => break,
+                result = async {
+                    match loopback.as_mut() {
+                        Some(task) => Some(task.await),
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    loopback = None;
+                    handle_loopback_exit(
+                        result.and_then(Result::ok),
+                        &mut loopback_backoff,
+                        &mut loopback_retry_at,
+                        &mut loopback_warned,
+                    );
+                    break;
+                }
+                _ = async {
+                    match bound.as_mut() {
+                        Some((_, task)) => {
+                            let _ = task.await;
+                        }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    if let Some((address, _)) = bound.take() {
+                        bound_retry_at = Some((address, tokio::time::Instant::now() + REBIND_CHECK));
+                    }
+                    break;
+                }
+                event = async {
+                    match events.as_mut() {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    match event {
+                        Ok(
+                            GlobalCtxEvent::DhcpIpv4Changed(..)
+                            | GlobalCtxEvent::ConfigPatched
+                            | GlobalCtxEvent::TunDeviceReady(..)
+                            | GlobalCtxEvent::TunDeviceError(..),
+                        )
+                        | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                            bound_retry_at = None;
+                            break;
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            events = None;
+                            bound_retry_at = None;
+                            break;
+                        }
+                        Ok(_) => continue,
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -241,7 +385,8 @@ async fn listen(
     network: Ipv4Inet,
     userspace: bool,
     qualified: String,
-) {
+    warn_on_occupied: bool,
+) -> ListenOutcome {
     let address = network.address();
     let server = server(&settings, address, &qualified);
     let limit = settings.connections.clone();
@@ -259,7 +404,7 @@ async fn listen(
             Ok(listener) => listener,
             Err(error) => {
                 log::warn!(%error, %address, port, "Cannot listen for the GUI in the userspace stack");
-                return;
+                return ListenOutcome::Stopped;
             }
         };
         drop(manager);
@@ -288,9 +433,17 @@ async fn listen(
         let _port_guard = if address.is_loopback() {
             match crate::rpc_service::protected_port::protect_gui_port(port) {
                 Ok(guard) => Some(guard),
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if warn_on_occupied {
+                        log::warn!(%error, port, "Loopback GUI port is already protected by another process");
+                    } else {
+                        log::debug!(%error, port, "Loopback GUI port is already protected by another process");
+                    }
+                    return ListenOutcome::PortOccupied;
+                }
                 Err(error) => {
                     log::warn!(%error, port, "Cannot protect the loopback GUI port");
-                    return;
+                    return ListenOutcome::Stopped;
                 }
             }
         } else {
@@ -298,9 +451,17 @@ async fn listen(
         };
         let listener = match tokio::net::TcpListener::bind((address, port)).await {
             Ok(listener) => listener,
+            Err(error) if address.is_loopback() && error.kind() == std::io::ErrorKind::AddrInUse => {
+                if warn_on_occupied {
+                    log::warn!(%error, %address, port, "Loopback GUI port is already in use");
+                } else {
+                    log::debug!(%error, %address, port, "Loopback GUI port is already in use");
+                }
+                return ListenOutcome::PortOccupied;
+            }
             Err(error) => {
                 log::warn!(%error, %address, port, "Cannot listen for the GUI");
-                return;
+                return ListenOutcome::Stopped;
             }
         };
         log::info!(instance = %settings.name, %address, port, "GUI listening on the overlay address");

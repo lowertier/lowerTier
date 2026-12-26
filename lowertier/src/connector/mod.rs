@@ -10,6 +10,7 @@ use rand::seq::SliceRandom;
 
 pub mod direct;
 pub mod manual;
+pub(crate) mod mesh_seeds;
 pub mod quic_hole_punch;
 pub(crate) mod retry;
 pub mod tcp_hole_punch;
@@ -261,19 +262,22 @@ async fn lowertier_managed_ipv6_source_for_dst(
     global_ctx: &ArcGlobalCtx,
     dst_addr: SocketAddrV6,
 ) -> Result<Option<Ipv6Addr>, Error> {
-    let socket = {
-        let _g = global_ctx.net_ns.guard();
-        tokio::net::UdpSocket::bind("[::]:0").await?
-    };
-    socket.connect(SocketAddr::V6(dst_addr)).await?;
+    // Keep NetNSGuard strictly inside a synchronous blocking closure so no
+    // Tokio worker OS thread is ever suspended in a foreign network namespace.
+    let net_ns = global_ctx.net_ns.clone();
+    let local_ip = tokio::task::spawn_blocking(move || -> std::io::Result<Option<Ipv6Addr>> {
+        let _g = net_ns.guard();
+        let socket = std::net::UdpSocket::bind("[::]:0")?;
+        socket.connect(SocketAddr::V6(dst_addr))?;
+        Ok(match socket.local_addr()?.ip() {
+            IpAddr::V6(ip) => Some(ip),
+            IpAddr::V4(_) => None,
+        })
+    })
+    .await
+    .map_err(|err| anyhow::anyhow!("ipv6 source check task failed: {err}"))??;
 
-    let IpAddr::V6(local_ip) = socket.local_addr()?.ip() else {
-        return Ok(None);
-    };
-
-    Ok(global_ctx
-        .is_ip_lowertier_managed_ipv6(&local_ip)
-        .then_some(local_ip))
+    Ok(local_ip.filter(|ip| global_ctx.is_ip_lowertier_managed_ipv6(ip)))
 }
 
 async fn ipv6_connector_reject_reason(

@@ -245,8 +245,8 @@ pub(crate) fn stealth_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
         .clone()
 }
 
-fn native_root_store() -> Result<&'static RootCertStore, TunnelError> {
-    static ROOTS: OnceLock<RootCertStore> = OnceLock::new();
+fn native_root_store_arc() -> Result<&'static Arc<RootCertStore>, TunnelError> {
+    static ROOTS: OnceLock<Arc<RootCertStore>> = OnceLock::new();
     if let Some(roots) = ROOTS.get() {
         return Ok(roots);
     }
@@ -264,7 +264,11 @@ fn native_root_store() -> Result<&'static RootCertStore, TunnelError> {
             "no valid native stealth TLS roots; ignored {ignored} certificates"
         )));
     }
-    Ok(ROOTS.get_or_init(|| roots))
+    Ok(ROOTS.get_or_init(|| Arc::new(roots)))
+}
+
+pub(crate) fn native_root_store() -> Result<&'static RootCertStore, TunnelError> {
+    Ok(native_root_store_arc()?.as_ref())
 }
 
 #[cfg(test)]
@@ -272,10 +276,10 @@ pub fn rustls_client_config(
     flags: &Flags,
     alpn: &[&[u8]],
 ) -> Result<rustls::ClientConfig, TunnelError> {
-    rustls_client_config_for(alpn, !skip_server_verification(flags))
+    build_rustls_client_config(alpn, !skip_server_verification(flags))
 }
 
-pub(crate) fn rustls_client_config_for(
+fn build_rustls_client_config(
     alpn: &[&[u8]],
     verify_certificate: bool,
 ) -> Result<rustls::ClientConfig, TunnelError> {
@@ -285,7 +289,7 @@ pub(crate) fn rustls_client_config_for(
         .context("configure stealth TLS client")?;
     let mut config = if verify_certificate {
         builder
-            .with_root_certificates(native_root_store()?.clone())
+            .with_root_certificates(native_root_store_arc()?.clone())
             .with_no_client_auth()
     } else {
         builder
@@ -293,8 +297,54 @@ pub(crate) fn rustls_client_config_for(
             .with_custom_certificate_verifier(NoiseAuthenticatedPeerVerifier::new())
             .with_no_client_auth()
     };
+    // Shared client configs connect to many distinct peers behind the same camouflage SNI,
+    // so never retain session tickets or key-exchange hints across connections.
+    config.resumption = rustls::client::Resumption::disabled();
     config.alpn_protocols = alpn.iter().map(|proto| proto.to_vec()).collect();
     Ok(config)
+}
+
+fn standard_client_config_slot(
+    alpn: &[&[u8]],
+    verify_certificate: bool,
+) -> Option<&'static OnceLock<Arc<rustls::ClientConfig>>> {
+    static H2_UNVERIFIED: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    static H2_VERIFIED: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    static HTTP11_UNVERIFIED: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    static HTTP11_VERIFIED: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    static H2_HTTP11_UNVERIFIED: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    static H2_HTTP11_VERIFIED: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    static WSS_CDN_UNVERIFIED: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+    static WSS_CDN_VERIFIED: OnceLock<Arc<rustls::ClientConfig>> = OnceLock::new();
+
+    match (alpn, verify_certificate) {
+        ([b"h2"], false) => Some(&H2_UNVERIFIED),
+        ([b"h2"], true) => Some(&H2_VERIFIED),
+        ([b"http/1.1"], false) => Some(&HTTP11_UNVERIFIED),
+        ([b"http/1.1"], true) => Some(&HTTP11_VERIFIED),
+        ([b"h2", b"http/1.1"], false) => Some(&H2_HTTP11_UNVERIFIED),
+        ([b"h2", b"http/1.1"], true) => Some(&H2_HTTP11_VERIFIED),
+        ([b"lowertier-wss-cdn/1"], false) => Some(&WSS_CDN_UNVERIFIED),
+        ([b"lowertier-wss-cdn/1"], true) => Some(&WSS_CDN_VERIFIED),
+        _ => None,
+    }
+}
+
+pub(crate) fn rustls_client_config_for(
+    alpn: &[&[u8]],
+    verify_certificate: bool,
+) -> Result<Arc<rustls::ClientConfig>, TunnelError> {
+    if let Some(slot) = standard_client_config_slot(alpn, verify_certificate) {
+        if let Some(cached) = slot.get() {
+            return Ok(cached.clone());
+        }
+        let built = Arc::new(build_rustls_client_config(alpn, verify_certificate)?);
+        return Ok(slot.get_or_init(|| built).clone());
+    }
+    Ok(Arc::new(build_rustls_client_config(
+        alpn,
+        verify_certificate,
+    )?))
 }
 
 pub fn rustls_server_config(
@@ -608,7 +658,7 @@ mod tests {
         let acceptor = TlsAcceptor::from(Arc::new(
             super::rustls_server_config(&flags, &[b"h2"]).unwrap(),
         ));
-        let client_cfg = Arc::new(super::rustls_client_config_for(&[b"h2"], false).unwrap());
+        let client_cfg = super::rustls_client_config_for(&[b"h2"], false).unwrap();
         let connector = TlsConnector::from(client_cfg);
 
         // No SNI (IP literal) and wrong SNI ("localhost") must both abort TLS before certificate exchange.
@@ -641,5 +691,33 @@ mod tests {
         tls.write_all(b"ping").await.unwrap();
         tls.flush().await.unwrap();
         server_task.await.unwrap();
+    }
+
+    #[test]
+    fn client_configs_are_cached_per_standard_alpn_and_verification_mode() {
+        let h2_a = super::rustls_client_config_for(&[b"h2"], false).unwrap();
+        let h2_b = super::rustls_client_config_for(&[b"h2"], false).unwrap();
+        assert!(Arc::ptr_eq(&h2_a, &h2_b));
+
+        let http11_a = super::rustls_client_config_for(&[b"http/1.1"], false).unwrap();
+        let http11_b = super::rustls_client_config_for(&[b"http/1.1"], false).unwrap();
+        assert!(Arc::ptr_eq(&http11_a, &http11_b));
+        assert!(!Arc::ptr_eq(&h2_a, &http11_a));
+
+        let dual_a = super::rustls_client_config_for(&[b"h2", b"http/1.1"], false).unwrap();
+        let dual_b = super::rustls_client_config_for(&[b"h2", b"http/1.1"], false).unwrap();
+        assert!(Arc::ptr_eq(&dual_a, &dual_b));
+
+        let cdn_a = super::rustls_client_config_for(&[b"lowertier-wss-cdn/1"], false).unwrap();
+        let cdn_b = super::rustls_client_config_for(&[b"lowertier-wss-cdn/1"], false).unwrap();
+        assert!(Arc::ptr_eq(&cdn_a, &cdn_b));
+
+        if let (Ok(ver_a), Ok(ver_b)) = (
+            super::rustls_client_config_for(&[b"h2", b"http/1.1"], true),
+            super::rustls_client_config_for(&[b"h2", b"http/1.1"], true),
+        ) {
+            assert!(Arc::ptr_eq(&ver_a, &ver_b));
+            assert!(!Arc::ptr_eq(&dual_a, &ver_a));
+        }
     }
 }

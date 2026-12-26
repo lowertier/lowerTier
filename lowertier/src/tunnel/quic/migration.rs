@@ -285,7 +285,9 @@ pub(super) async fn migrate_client_paths(
     if groups.is_empty() {
         return complete;
     }
-    let mut interface_snapshot = None;
+    let mut interface_snapshot: Option<Vec<NetworkInterface>> = None;
+    let mut bind_addrs_snapshot = None;
+    let mut interface_addrs_snapshot = None;
     let policy = ctx.get_underlay_policy();
     let socket_mark = ctx.flags_arc().socket_mark;
     for (previous_local, endpoint, paths) in groups {
@@ -305,13 +307,13 @@ pub(super) async fn migrate_client_paths(
             complete = false;
             continue;
         }
-        let interfaces = if policy.has_interface_rules() || !previous_local.ip().is_unspecified() {
-            interface_snapshot
-                .get_or_insert_with(|| {
-                    let _namespace = ctx.net_ns.guard();
-                    NetworkInterface::show().unwrap_or_default()
-                })
-                .as_slice()
+        let need_interfaces = policy.has_interface_rules() || !previous_local.ip().is_unspecified();
+        if need_interfaces && interface_snapshot.is_none() {
+            let _namespace = ctx.net_ns.guard();
+            interface_snapshot = Some(NetworkInterface::show().unwrap_or_default());
+        }
+        let interfaces = if need_interfaces {
+            interface_snapshot.as_deref().unwrap_or(&[])
         } else {
             &[]
         };
@@ -321,7 +323,11 @@ pub(super) async fn migrate_client_paths(
             let remote = SocketAddr::new(address.ip().to_canonical(), address.port());
             let source = if ensure_remote_allowed(&policy, remote).is_ok() {
                 let ranked_preferred = if !policy.allowed_interfaces().is_empty() {
-                    let addrs = ctx.get_ip_collector().collect_current_bind_addrs().await;
+                    if bind_addrs_snapshot.is_none() {
+                        bind_addrs_snapshot =
+                            Some(ctx.get_ip_collector().collect_current_bind_addrs().await);
+                    }
+                    let addrs = bind_addrs_snapshot.as_ref().unwrap();
                     if remote.is_ipv4() {
                         addrs
                             .interface_ipv4s
@@ -349,17 +355,21 @@ pub(super) async fn migrate_client_paths(
                     match selected {
                         Ok(source) => Some(source),
                         Err(_) => {
-                            let interfaces = ctx
-                                .get_ip_collector()
-                                .collect_current_interface_addrs()
-                                .await;
+                            if interface_addrs_snapshot.is_none() {
+                                interface_addrs_snapshot = Some(
+                                    ctx.get_ip_collector()
+                                        .collect_current_interface_addrs()
+                                        .await,
+                                );
+                            }
+                            let addrs = interface_addrs_snapshot.as_ref().unwrap();
                             if remote.is_ipv4() {
-                                interfaces
+                                addrs
                                     .interface_ipv4s
                                     .first()
                                     .map(|source| IpAddr::V4((*source).into()))
                             } else {
-                                interfaces
+                                addrs
                                     .interface_ipv6s
                                     .first()
                                     .map(|source| IpAddr::V6((*source).into()))
@@ -413,16 +423,23 @@ pub(super) async fn migrate_client_paths(
             // Overlay and neighbor route updates must preserve established NAT port mappings.
             continue;
         }
+        let bind_addr = SocketAddr::new(
+            if wildcard {
+                previous_local.ip()
+            } else {
+                source
+            },
+            0,
+        );
+        if (policy.has_interface_rules() || !bind_addr.ip().is_unspecified())
+            && interface_snapshot.is_none()
+        {
+            let _namespace = ctx.net_ns.guard();
+            interface_snapshot = Some(NetworkInterface::show().unwrap_or_default());
+        }
+        let rebind_interfaces = interface_snapshot.as_deref().unwrap_or(&[]);
         let result = (|| -> Result<(), TunnelError> {
             let _namespace = ctx.net_ns.guard();
-            let bind_addr = SocketAddr::new(
-                if wildcard {
-                    previous_local.ip()
-                } else {
-                    source
-                },
-                0,
-            );
             let socket = bind::<std::net::UdpSocket>()
                 .addr(bind_addr)
                 .only_v6(false)
@@ -431,14 +448,15 @@ pub(super) async fn migrate_client_paths(
             configure_quic_socket_buffers(&socket2::SockRef::from(&socket));
             let local = socket.local_addr()?;
             for source in &sources {
-                ensure_local_allowed(&policy, SocketAddr::new(*source, local.port()))?;
+                local_allowed(&policy, SocketAddr::new(*source, local.port()), rebind_interfaces)?;
             }
             let socket = prepare_quic_udp_socket(socket)?;
             if !admit_client_group(
                 &paths,
                 &sources,
                 local.port(),
-                source_interface(bind_addr.ip()),
+                find_source_interface(rebind_interfaces, bind_addr.ip())
+                    .map(|interface| interface.index),
             ) {
                 return Err(TunnelError::InternalError(
                     "QUIC migration limit reached".into(),
@@ -583,8 +601,58 @@ impl RouteNotifications {
     }
 
     #[cfg(target_os = "linux")]
-    fn relevant(_bytes: &[u8]) -> bool {
-        true
+    fn relevant(bytes: &[u8]) -> bool {
+        use nix::libc;
+
+        const NLMSG_HDRLEN: usize = 16;
+        const RTMSG_LEN: usize = 12;
+
+        let mut offset = 0;
+        while bytes.len().saturating_sub(offset) >= NLMSG_HDRLEN {
+            let hdr = &bytes[offset..offset + NLMSG_HDRLEN];
+            let msg_len = u32::from_ne_bytes([hdr[0], hdr[1], hdr[2], hdr[3]]) as usize;
+            let msg_type = u16::from_ne_bytes([hdr[4], hdr[5]]);
+            if msg_len < NLMSG_HDRLEN || msg_len > bytes.len() - offset {
+                break;
+            }
+            let payload = &bytes[offset + NLMSG_HDRLEN..offset + msg_len];
+            let is_relevant = match msg_type {
+                libc::RTM_NEWLINK
+                | libc::RTM_DELLINK
+                | libc::RTM_NEWADDR
+                | libc::RTM_DELADDR => true,
+                libc::RTM_NEWROUTE | libc::RTM_DELROUTE => {
+                    if payload.len() >= RTMSG_LEN {
+                        let rtm_type = payload[7];
+                        let rtm_flags =
+                            u32::from_ne_bytes([payload[8], payload[9], payload[10], payload[11]]);
+                        rtm_flags & libc::RTM_F_CLONED == 0
+                            && !matches!(
+                                rtm_type,
+                                libc::RTN_LOCAL
+                                    | libc::RTN_BROADCAST
+                                    | libc::RTN_ANYCAST
+                                    | libc::RTN_MULTICAST
+                            )
+                    } else {
+                        false
+                    }
+                }
+                kind if kind == libc::NLMSG_OVERRUN as u16 => true,
+                _ => false,
+            };
+            if is_relevant {
+                return true;
+            }
+            let Some(aligned) = msg_len.checked_add(3).map(|len| len & !3) else {
+                break;
+            };
+            if aligned == 0 {
+                break;
+            }
+            offset = offset.saturating_add(aligned);
+        }
+        false
     }
 
     #[cfg(target_os = "macos")]
@@ -642,6 +710,68 @@ fn source_probes_work_without_a_runtime_and_preserve_local_policy() {
         selected_source(&context, "127.0.0.1:443".parse().unwrap()),
         Err(TunnelError::UnderlayPolicyDenied(_))
     ));
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[test]
+fn linux_netlink_relevance_filters_neighbor_and_cloned_route_noise() {
+    use nix::libc;
+
+    fn netlink_msg(msg_type: u16, payload: &[u8]) -> Vec<u8> {
+        let len = (16 + payload.len()) as u32;
+        let aligned = ((len as usize) + 3) & !3;
+        let mut buf = vec![0_u8; aligned];
+        buf[0..4].copy_from_slice(&len.to_ne_bytes());
+        buf[4..6].copy_from_slice(&msg_type.to_ne_bytes());
+        buf[16..16 + payload.len()].copy_from_slice(payload);
+        buf
+    }
+
+    fn route_payload(rtm_type: u8, rtm_flags: u32) -> [u8; 12] {
+        let mut payload = [0_u8; 12];
+        payload[7] = rtm_type;
+        payload[8..12].copy_from_slice(&rtm_flags.to_ne_bytes());
+        payload
+    }
+
+    assert!(!RouteNotifications::relevant(&[]));
+    assert!(!RouteNotifications::relevant(&[0_u8; 12]));
+    assert!(!RouteNotifications::relevant(&netlink_msg(
+        libc::RTM_NEWNEIGH,
+        &[0_u8; 12],
+    )));
+    assert!(!RouteNotifications::relevant(&netlink_msg(
+        libc::RTM_NEWROUTE,
+        &route_payload(libc::RTN_UNICAST, libc::RTM_F_CLONED),
+    )));
+    assert!(!RouteNotifications::relevant(&netlink_msg(
+        libc::RTM_NEWROUTE,
+        &route_payload(libc::RTN_LOCAL, 0),
+    )));
+    assert!(!RouteNotifications::relevant(&netlink_msg(
+        libc::RTM_DELROUTE,
+        &route_payload(libc::RTN_MULTICAST, 0),
+    )));
+
+    assert!(RouteNotifications::relevant(&netlink_msg(
+        libc::RTM_NEWROUTE,
+        &route_payload(libc::RTN_UNICAST, 0),
+    )));
+    assert!(RouteNotifications::relevant(&netlink_msg(
+        libc::RTM_NEWADDR,
+        &[0_u8; 8],
+    )));
+    assert!(RouteNotifications::relevant(&netlink_msg(
+        libc::RTM_NEWLINK,
+        &[0_u8; 16],
+    )));
+
+    let mut combined = netlink_msg(
+        libc::RTM_NEWROUTE,
+        &route_payload(libc::RTN_UNICAST, libc::RTM_F_CLONED),
+    );
+    combined.extend_from_slice(&netlink_msg(libc::RTM_DELADDR, &[0_u8; 8]));
+    assert!(RouteNotifications::relevant(&combined));
 }
 
 #[cfg(all(test, target_os = "linux"))]

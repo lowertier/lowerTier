@@ -190,6 +190,8 @@ pub struct Instance {
     listener_manager: Arc<Mutex<ListenerManager<PeerManager>>>,
     conn_manager: Arc<ManualConnectorManager>,
     _direct_conn_manager: Arc<DirectConnectorManager>,
+    mesh_seeds: Arc<crate::connector::mesh_seeds::MeshSeedCache>,
+    mesh_seeds_task: Option<AbortOnDropHandle<()>>,
     tcp_hole_puncher: Option<Arc<Mutex<TcpHolePunchConnector>>>,
     quic_hole_puncher: Option<Arc<Mutex<QuicHolePunchConnector>>>,
     tracker_discovery: Option<AbortOnDropHandle<()>>,
@@ -236,8 +238,13 @@ impl Instance {
             peer_manager.clone(),
         ));
 
-        let mut direct_conn_manager =
-            DirectConnectorManager::new(global_ctx.clone(), peer_manager.clone());
+        let mesh_seeds = crate::connector::mesh_seeds::MeshSeedCache::new(global_ctx.clone());
+
+        let mut direct_conn_manager = DirectConnectorManager::new_with_mesh_seeds(
+            global_ctx.clone(),
+            peer_manager.clone(),
+            Some(mesh_seeds.clone()),
+        );
         direct_conn_manager.run();
         let direct_conn_manager = Arc::new(direct_conn_manager);
 
@@ -269,6 +276,8 @@ impl Instance {
             listener_manager,
             conn_manager,
             _direct_conn_manager: direct_conn_manager,
+            mesh_seeds,
+            mesh_seeds_task: None,
             tcp_hole_puncher,
             quic_hole_puncher,
             tracker_discovery: None,
@@ -618,6 +627,10 @@ impl Instance {
             .await;
 
         self.add_initial_peers();
+        self.mesh_seeds_task = Some(
+            self.mesh_seeds
+                .start_background_loop(self.peer_manager.clone(), self.conn_manager.clone()),
+        );
         if let Some(config) = self.global_ctx.config.get_tracker_discovery() {
             self.tracker_discovery = Some(crate::connector::tracker_discovery::start(
                 self.peer_manager.clone(),
@@ -731,6 +744,8 @@ impl Instance {
     }
 
     pub async fn clear_resources(&mut self) {
+        self.mesh_seeds_task.take();
+        self.mesh_seeds.flush_if_dirty(true).await;
         self.delegation_provider_task.shutdown().await;
         self.peer_manager.clear_resources().await;
         #[cfg(feature = "tun")]

@@ -271,11 +271,18 @@ fn restore_secrets(value: &mut Value, path: &str, before: &Value) {
     }
 }
 
+struct PreparedPatch {
+    desired: TomlConfigLoader,
+    before: Value,
+    after: Value,
+    rules: Option<crate::proto::acl::Acl>,
+}
+
 fn prepare(
     current: &TomlConfigLoader,
     patch: &ConfigPatch,
     revision: u64,
-) -> anyhow::Result<(TomlConfigLoader, ApplyResult)> {
+) -> anyhow::Result<PreparedPatch> {
     if patch.expected_revision != revision {
         return Err(failure(
             "CONFLICT",
@@ -346,7 +353,7 @@ fn prepare(
     })?;
     validate_values(&candidate, &after)?;
     // Prepare ACL rules before persistence or runtime publication.
-    AclRuleBuilder::build_config(&candidate).map_err(|_| {
+    let rules = AclRuleBuilder::build_config(&candidate).map_err(|_| {
         failure(
             "INVALID_ARGUMENT",
             "The ACL or port whitelist is invalid.",
@@ -363,26 +370,12 @@ fn prepare(
         },
     )?;
     let after = document(&candidate)?;
-    let mut changed = Vec::new();
-    changed_paths(&before, &after, "", &mut changed);
-    let quic = current
-        .get_listeners()
-        .into_iter()
-        .flatten()
-        .chain(candidate.get_listeners().into_iter().flatten())
-        .any(|uri| uri.scheme() == "quic");
-    let mut result = ApplyResult {
-        revision,
-        ..Default::default()
-    };
-    for path in changed {
-        match classify(&path, quic) {
-            "live" => result.live_fields.push(path),
-            "new_connection" => result.new_connection_fields.push(path),
-            _ => result.restart_fields.push(path),
-        }
-    }
-    Ok((candidate, result))
+    Ok(PreparedPatch {
+        desired: candidate,
+        before,
+        after,
+        rules,
+    })
 }
 
 fn desired_forwards(desired: Option<&NodeConfig>) -> anyhow::Result<Vec<Value>> {
@@ -763,7 +756,9 @@ fn persist_windows_handle(
 
 fn select_apply(
     active: &TomlConfigLoader,
+    active_document: Option<&Value>,
     desired: &TomlConfigLoader,
+    desired_document: &Value,
     revision: u64,
     running: bool,
 ) -> anyhow::Result<(TomlConfigLoader, ApplyResult)> {
@@ -771,10 +766,13 @@ fn select_apply(
         revision,
         ..Default::default()
     };
-    let before = document(active)?;
-    let after = document(desired)?;
+    let before = match active_document {
+        Some(doc) => doc.clone(),
+        None => document(active)?,
+    };
+    let after = desired_document;
     let mut changed = Vec::new();
-    changed_paths(&before, &after, "", &mut changed);
+    changed_paths(&before, after, "", &mut changed);
     let quic = crate::common::config::transport_protocol_enabled(&active.get_flags(), "quic")
         || crate::common::config::transport_protocol_enabled(&desired.get_flags(), "quic");
     let mut published = before;
@@ -834,7 +832,7 @@ impl ControlPlaneService {
         Ok(())
     }
 
-    pub(super) fn ensure_file(&self, id: uuid::Uuid) -> anyhow::Result<ConfigFileControl> {
+    pub(super) async fn ensure_file(&self, id: uuid::Uuid) -> anyhow::Result<ConfigFileControl> {
         let control = self
             .manager
             .get_instance_config_control(&id)
@@ -869,21 +867,28 @@ impl ControlPlaneService {
                     .to_path_buf(),
             )
             .join("managed");
-        let existed = directory.exists();
-        std::fs::create_dir_all(&directory)?;
-        #[cfg(unix)]
-        if !existed {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))?;
-        }
         let path = directory.join(format!("{id}.toml"));
-        anyhow::ensure!(
-            !path.exists(),
-            "A configuration already exists for this instance"
-        );
-        let control = ConfigFileControl::new(Some(path), 0u8.into());
+        let control = ConfigFileControl::new(Some(path.clone()), 0u8.into());
         let config = self.manager.get_instance_config(&id).unwrap();
-        persist(&config, &control)?;
+        let control_for_io = control.clone();
+        tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+            #[cfg(unix)]
+            let existed = directory.exists();
+            std::fs::create_dir_all(&directory)?;
+            #[cfg(unix)]
+            if !existed {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700))?;
+            }
+            anyhow::ensure!(
+                !path.exists(),
+                "A configuration already exists for this instance"
+            );
+            persist(&config, &control_for_io)?;
+            Ok(())
+        })
+        .await
+        .map_err(|error| failure("INTERNAL", &format!("Ensure file task failed: {error}"), ""))??;
         self.manager
             .set_instance_file_control(id, control.clone())?;
         Ok(control)
@@ -1051,6 +1056,13 @@ impl ControlPlaneService {
         )?;
         AclRuleBuilder::build_config(&config)
             .map_err(|_| failure("INVALID_ARGUMENT", "The ACL is invalid.", "config.acl"))?;
+        if !self.manager.list_network_instance_ids().is_empty() {
+            return Err(failure(
+                "FAILED_PRECONDITION",
+                "Only one LowTier core instance is supported.",
+                "config",
+            ));
+        }
         if self.manager.get_instance_config(&config.get_id()).is_some() {
             return Err(failure(
                 "CONFLICT",
@@ -1068,7 +1080,7 @@ impl ControlPlaneService {
                 crate::common::config::ConfigFilePermission::READ_ONLY.into(),
             ),
         )?;
-        if let Err(error) = self.ensure_file(id) {
+        if let Err(error) = self.ensure_file(id).await {
             self.manager.delete_network_instance(vec![id])?;
             return Err(error);
         }
@@ -1133,10 +1145,20 @@ impl ControlPlaneService {
         if let Err(error) = started {
             let _ = self.manager.stop_network_instance(id).await;
             let failed = active.snapshot();
-            let restored = self
-                .ensure_file(id)
-                .and_then(|control| persist_change(&previous, &control, Some(&failed)))
-                .is_ok();
+            let restored = match self.ensure_file(id).await {
+                Ok(control) => {
+                    let previous_for_io = previous.clone();
+                    let failed_for_io = failed.clone();
+                    tokio::task::spawn_blocking(move || {
+                        persist_change(&previous_for_io, &control, Some(&failed_for_io))
+                    })
+                    .await
+                    .ok()
+                    .and_then(Result::ok)
+                    .is_some()
+                }
+                Err(_) => false,
+            };
             active.replace_active(&previous);
             self.manager.control_configs.lock().unwrap().insert(
                 id,
@@ -1210,7 +1232,7 @@ impl ControlPlaneService {
             ));
         }
         if let Some(path) = &control.path {
-            std::fs::remove_file(path)?;
+            tokio::fs::remove_file(path).await?;
         }
         self.manager.delete_network_instance(vec![id])?;
         Ok(DeleteInstanceResponse::default())
@@ -1415,10 +1437,12 @@ impl ControlPlaneService {
                 "patch",
             )
         })?;
-        let (desired, _) = prepare(&current, &patch, state.revision)?;
+        let prepared = prepare(&current, &patch, state.revision)?;
         let (_, result) = select_apply(
             &active,
-            &desired,
+            state.desired.is_none().then_some(&prepared.before),
+            &prepared.desired,
+            &prepared.after,
             state.revision,
             self.manager.get_instance_service(&id).is_some(),
         )?;
@@ -1461,12 +1485,25 @@ impl ControlPlaneService {
             .map(TomlConfigLoader::new_from_str)
             .transpose()?
             .unwrap_or_else(|| active.clone());
-        let (desired, _) = prepare(&current, &patch, state.revision)?;
-        let after = document(&desired)?;
+        let prepared = prepare(&current, &patch, state.revision)?;
         let running = self.manager.get_instance_service(&id);
-        let (candidate, mut result) =
-            select_apply(&active, &desired, state.revision, running.is_some())?;
-        let rules = AclRuleBuilder::build_config(&candidate)?;
+        let (candidate, mut result) = select_apply(
+            &active,
+            state.desired.is_none().then_some(&prepared.before),
+            &prepared.desired,
+            &prepared.after,
+            state.revision,
+            running.is_some(),
+        )?;
+        let rules = if candidate.get_acl() == prepared.desired.get_acl()
+            && candidate.get_tcp_whitelist() == prepared.desired.get_tcp_whitelist()
+            && candidate.get_udp_whitelist() == prepared.desired.get_udp_whitelist()
+        {
+            prepared.rules
+        } else {
+            AclRuleBuilder::build_config(&candidate)?
+        };
+        let desired = prepared.desired;
         let runtime = running
             .map(|instance| {
                 Ok::<_, anyhow::Error>((
@@ -1476,14 +1513,14 @@ impl ControlPlaneService {
                 ))
             })
             .transpose()?;
-        let changed_desired = document(&current)? != after;
+        let changed_desired = prepared.before != prepared.after;
         if changed_desired {
             result.revision = state.revision.checked_add(1).ok_or_else(|| {
                 failure("INTERNAL", "The configuration revision is exhausted.", "")
             })?;
         }
         if !self.from_file {
-            let control = self.ensure_file(id)?;
+            let control = self.ensure_file(id).await?;
             if control.is_read_only() {
                 return Err(failure(
                     "PERMISSION_DENIED",
@@ -1492,17 +1529,33 @@ impl ControlPlaneService {
                 ));
             }
             let path = control.path.as_ref().unwrap();
-            if path.is_dir() {
-                return Err(failure(
-                    "UNAVAILABLE",
-                    "The configuration path is not a regular file.",
-                    "patch.persist",
-                ));
-            }
-            if path.exists() || control.expected_exists {
-                persist_change(&desired, &control, Some(&current))?;
-            } else {
-                persist(&desired, &control)?;
+            let file_exists = match tokio::fs::metadata(path).await {
+                Ok(metadata) => {
+                    if metadata.is_dir() {
+                        return Err(failure(
+                            "UNAVAILABLE",
+                            "The configuration path is not a regular file.",
+                            "patch.persist",
+                        ));
+                    }
+                    true
+                }
+                Err(_) => false,
+            };
+            if changed_desired || (!file_exists && !control.expected_exists) {
+                let desired_for_io = desired.clone();
+                let control_for_io = control.clone();
+                let current_for_io = current.clone();
+                let update_existing = file_exists || control.expected_exists;
+                tokio::task::spawn_blocking(move || {
+                    if update_existing {
+                        persist_change(&desired_for_io, &control_for_io, Some(&current_for_io))
+                    } else {
+                        persist(&desired_for_io, &control_for_io)
+                    }
+                })
+                .await
+                .map_err(|error| failure("INTERNAL", &format!("Persist task failed: {error}"), ""))??;
             }
             let mut adopted = control;
             adopted.expected_exists = true;

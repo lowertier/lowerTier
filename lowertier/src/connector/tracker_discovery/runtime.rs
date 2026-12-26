@@ -121,6 +121,7 @@ struct CandidateState {
     active_generation: Option<u64>,
     upgrade: Option<oneshot::Sender<u32>>,
     probe: Option<([u8; 16], Instant)>,
+    passive_punch: Option<Instant>,
     responded: Option<Instant>,
     nonces: [Option<([u8; 16], Instant)>; 4],
     connection: Option<DiscoveryConnection>,
@@ -137,6 +138,7 @@ impl CandidateState {
             active_generation: None,
             upgrade: None,
             probe: None,
+            passive_punch: None,
             responded: None,
             nonces: [None; 4],
             connection: None,
@@ -156,8 +158,14 @@ impl CandidateState {
             self.attempted = None;
             self.retry_admission = None;
             self.probe = None;
+            self.passive_punch = None;
             self.upgrade = None;
         }
+    }
+
+    fn has_passive_punch(&self) -> bool {
+        self.passive_punch
+            .is_some_and(|seen| seen.elapsed() < BOOTSTRAP_TIMEOUT)
     }
 
     fn live_peer(&self, peers: &PeerManager, protocol: &str) -> bool {
@@ -300,6 +308,7 @@ impl PathConnections {
                         && state
                             .probe
                             .is_none_or(|(_, sent)| sent.elapsed() >= Duration::from_secs(15))
+                        && !state.has_passive_punch()
                 })
                 .min_by_key(|(_, state)| state.retry_at)
                 .map(|(address, _)| *address);
@@ -352,6 +361,14 @@ impl PathConnections {
             .get(&address)
             .and_then(|state| state.connection)
             .filter(|connection| connection_alive(peers, *connection))
+    }
+
+    fn has_passive_punch(&self, address: SocketAddr) -> bool {
+        self.candidates
+            .lock()
+            .unwrap()
+            .get(&address)
+            .is_some_and(CandidateState::has_passive_punch)
     }
 
     fn refresh_validated_addresses(&self, peers: &PeerManager) {
@@ -465,6 +482,7 @@ impl PathConnections {
                 connection
             };
             let _ = peers.close_peer_conn(discarded.0, &discarded.1).await;
+            self.ownership.lock().unwrap().connections.remove(&discarded);
             for state in self.candidates.lock().unwrap().values_mut() {
                 if state.connection == Some(discarded) {
                     state.connection = Some(selected);
@@ -996,9 +1014,21 @@ async fn run_path(
                             let (tunnel, client) = match accepted { futures::future::Either::Left(tunnel) => (tunnel, false),
                                 futures::future::Either::Right(stream) => tcp.unwrap().accept_candidate(stream).await? };
                             let remote = tunnel_remote(tunnel.as_ref());
-                            let hint = remote.map(|remote| connections.hint(remote));
-                            let connection = peers.add_discovered_tunnel_with_hint(tunnel, None, client, hint).await?;
-                            if let Some(remote) = remote { connections.record(&peers, remote, connection).await; }
+                            if let Some(remote) = remote {
+                                admit_discovered_connection(
+                                    &peers,
+                                    &connections,
+                                    remote,
+                                    tunnel,
+                                    None,
+                                    client,
+                                )
+                                .await?;
+                            } else {
+                                peers
+                                    .add_discovered_tunnel_with_hint(tunnel, None, client, None)
+                                    .await?;
+                            }
                             Ok::<(), anyhow::Error>(())
                         }).await;
                         match result {
@@ -1843,7 +1873,7 @@ mod tests {
                             &tcp,
                             &client,
                             address,
-                            &PathConnections::default(),
+                            &Arc::new(PathConnections::default()),
                             None,
                             None,
                         )
@@ -2474,8 +2504,16 @@ async fn candidate_loop(
             Some(_) = punch_tasks.join_next(), if !punch_tasks.is_empty() => {}
             Some(address) = fallbacks.recv(), if attempts.len() < 8 => {
                 // Other healthy peers do not establish reachability to this candidate.
-                if connections.live(&peers, address).is_none() && connections.candidates.lock().unwrap()
-                    .get(&address).is_some_and(|state| state.active_generation.is_none()) {
+                if connections.live(&peers, address).is_none()
+                    && connections
+                        .candidates
+                        .lock()
+                        .unwrap()
+                        .get(&address)
+                        .is_some_and(|state| {
+                            state.active_generation.is_none() && !state.has_passive_punch()
+                        })
+                {
                     connect = Some((address, None));
                 }
             }
@@ -2490,11 +2528,13 @@ async fn candidate_loop(
                         state.retry_now();
                     }
                     if state.probe.is_some_and(|(_, sent)| sent.elapsed() >= Duration::from_secs(15)) { state.probe = None; }
+                    if state.passive_punch.is_some_and(|seen| seen.elapsed() >= BOOTSTRAP_TIMEOUT) { state.passive_punch = None; }
                     if state.expires.is_some_and(|expires| expires <= Instant::now()) { state.expires = None; }
                 }
                 released = generation;
                 entries.retain(|_, state| state.expires.is_some() || state.connection.is_some()
                     || state.active_generation.is_some() || state.probe.is_some()
+                    || state.has_passive_punch()
                     || state.attempted.is_some_and(|time| time.elapsed() < crate::connector::COLD_RETRY_INTERVAL)
                     || state.nonces.iter().flatten().any(|(_, expires)| *expires > Instant::now())
                     || Arc::strong_count(&state.hint) > 1);
@@ -2523,6 +2563,9 @@ async fn candidate_loop(
                     } else {
                         let lifetime = sent.saturating_add(60).saturating_sub(unix_seconds()).saturating_add(1);
                         if !state.accept_request(nonce, Instant::now() + Duration::from_secs(lifetime)) { continue; }
+                    }
+                    if my_id > peer {
+                        state.passive_punch = Some(Instant::now());
                     }
                 }
                 if !reply {
@@ -2586,6 +2629,7 @@ async fn candidate_loop(
                 state.retry_at = Instant::now() + crate::connector::COLD_RETRY_INTERVAL;
                 let udp = udp.clone();
                 let fallback = fallback_tx.clone();
+                let connections_for_punch = connections.clone();
                 punch_tasks.spawn(async move {
                     let start = Instant::now();
                     for millis in [0, 50, 150, 350, 750] {
@@ -2596,7 +2640,9 @@ async fn candidate_loop(
                         }
                         let _ = udp.send_to(&packet, address).await;
                     }
-                    let _ = fallback.try_send(address);
+                    if !connections_for_punch.has_passive_punch(address) {
+                        let _ = fallback.try_send(address);
+                    }
                 });
             } else {
                 state.retry_at = Instant::now() + crate::connector::COLD_RETRY_INTERVAL;
@@ -2725,19 +2771,18 @@ async fn candidate_loop(
                                 tunnel = connect => break tunnel?,
                             }
                         };
-                        Ok::<_, anyhow::Error>(
-                            peers
-                                .add_discovered_tunnel_with_hint(
-                                    crate::connector::retry::retain_attempt(
-                                        tunnel,
-                                        retry_admission.clone(),
-                                    ),
-                                    expected,
-                                    true,
-                                    Some(connections.hint(address)),
-                                )
-                                .await?,
+                        admit_discovered_connection(
+                            &peers,
+                            &connections,
+                            address,
+                            crate::connector::retry::retain_attempt(
+                                tunnel,
+                                retry_admission.clone(),
+                            ),
+                            expected,
+                            true,
                         )
+                        .await
                     };
                     tokio::select! {
                         biased;
@@ -2755,7 +2800,7 @@ async fn candidate_loop(
                     )
                     .await?
                 };
-                connections.record(&peers, address, peer).await;
+                let _ = peer;
                 retry_admission.authenticated();
                 Ok::<(), anyhow::Error>(())
             })
@@ -2771,11 +2816,35 @@ async fn candidate_loop(
     }
 }
 
+async fn admit_discovered_connection(
+    peers: &Arc<PeerManager>,
+    connections: &Arc<PathConnections>,
+    address: SocketAddr,
+    tunnel: Box<dyn crate::tunnel::Tunnel>,
+    expected: Option<crate::common::PeerId>,
+    client: bool,
+) -> Result<DiscoveryConnection> {
+    let connection = peers
+        .add_discovered_tunnel_with_hint(
+            tunnel,
+            expected,
+            client,
+            Some(connections.hint(address)),
+        )
+        .await?;
+    // Complete PathConnections::record even if this racing branch is dropped after admission.
+    let peers = peers.clone();
+    let connections = connections.clone();
+    let recorded =
+        tokio::spawn(async move { connections.record(&peers, address, connection).await });
+    Ok(recorded.await.unwrap_or(connection))
+}
+
 async fn connect_tcp_candidate(
     tcp: &TcpBootstrap,
-    peers: &PeerManager,
+    peers: &Arc<PeerManager>,
     address: SocketAddr,
-    connections: &PathConnections,
+    connections: &Arc<PathConnections>,
     expected: Option<crate::common::PeerId>,
     admission: Option<crate::connector::retry::Attempt>,
 ) -> Result<DiscoveryConnection> {
@@ -2790,16 +2859,7 @@ async fn connect_tcp_candidate(
                 }
                 None => tunnel,
             };
-            Ok::<_, anyhow::Error>(
-                peers
-                    .add_discovered_tunnel_with_hint(
-                        tunnel,
-                        expected,
-                        client,
-                        Some(connections.hint(address)),
-                    )
-                    .await?,
-            )
+            admit_discovered_connection(peers, connections, address, tunnel, expected, client).await
         }
         .boxed(),
     );
@@ -2818,16 +2878,7 @@ async fn connect_tcp_candidate(
                 }
                 None => tunnel,
             };
-            Ok::<_, anyhow::Error>(
-                peers
-                    .add_discovered_tunnel_with_hint(
-                        tunnel,
-                        expected,
-                        true,
-                        Some(connections.hint(address)),
-                    )
-                    .await?,
-            )
+            admit_discovered_connection(peers, connections, address, tunnel, expected, true).await
         }
         .boxed(),
     );

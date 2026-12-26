@@ -17,9 +17,9 @@
 	<key>CFBundlePackageType</key>
 	<string>XPC!</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.0.3</string>
+	<string>0.0.5</string>
 	<key>CFBundleVersion</key>
-	<string>0.0.3</string>
+	<string>0.0.5</string>
 	<key>LowTierAppGroup</key>
 	<string>group.$(LOWTIER_BUNDLE_ID)</string>
 	<key>LowTierKeychainGroup</key>

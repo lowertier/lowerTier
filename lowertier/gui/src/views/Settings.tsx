@@ -39,6 +39,7 @@ const LAYOUT: Record<Exclude<Page, "advanced">, [string, string[]][]> = {
   connectivity: [
     ["Outgoing interfaces", ["underlay.interfaces"]],
     ["Listeners", ["transport.listen", "transport.advertise", "transport.protocols", "transport.prefer", "transport.parallel"]],
+    ["Port 443 / SNI passthrough", ["camouflage.passthrough.mode", "camouflage.passthrough.tcp", "camouflage.passthrough.udp", "camouflage.passthrough.whitelist"]],
     ["Bootstrap peers", ["peer"]],
     ["NAT traversal", ["nat.udp_punch", "nat.tcp_punch", "nat.stun", "nat.stun_v6"]],
     ["Discovery", ["discovery.trackers"]],
@@ -72,6 +73,10 @@ const LABELS: Record<string, string> = {
   "transport.prefer": "Preferred protocol",
   "transport.parallel": "Parallel connections",
   "underlay.interfaces": "Outgoing interfaces",
+  "camouflage.passthrough.mode": "Passthrough mode",
+  "camouflage.passthrough.tcp": "Local TCP/TLS server",
+  "camouflage.passthrough.udp": "Local UDP/QUIC server",
+  "camouflage.passthrough.whitelist": "SNI whitelist",
   peer: "Bootstrap peers",
   "nat.udp_punch": "UDP hole punching",
   "nat.tcp_punch": "TCP hole punching",
@@ -225,9 +230,9 @@ export default function Settings(props: { page: Page; onPage: (page: Page) => vo
             <Match when={props.option.kind === "enum"}><Segmented label={path} values={props.option.values} value={draft(path) ?? props.option.default} onChange={(value) => edit(path, value)} /></Match>
             <Match when={props.option.kind === "bool"}><Switch label={path} checked={(draft(path) ?? props.option.default === "true") === true} onChange={(checked) => edit(path, checked)} /></Match>
             <Match when={["list", "intlist", "tables", "table"].includes(props.option.kind)}>
-              <textarea rows={props.option.kind === "tables" || props.option.kind === "table" ? 6 : 3} spellcheck={false} aria-label={path}
-                placeholder={props.option.kind === "table" ? `[${path}]` : props.option.kind === "tables" ? `[[${path}]]\n${props.option.fields.map((field) => `${field} = ""`).join("\n")}` : "One per line"}
-                value={edited() ? draft(path) ?? "" : text(props.option, value())} onInput={(event) => edit(path, event.currentTarget.value)} />
+              <textarea rows={props.option.kind === "tables" || props.option.kind === "table" || path === "camouflage.passthrough.whitelist" ? 6 : 3} spellcheck={false} aria-label={path}
+                placeholder={props.option.kind === "table" ? `[${path}]` : props.option.kind === "tables" ? `[[${path}]]\n${props.option.fields.map((field) => `${field} = ""`).join("\n")}` : path === "camouflage.passthrough.whitelist" ? "One domain or *.domain wildcard per line" : "One per line"}
+                value={edited() ? draft(path) ?? "" : value() == null && path === "camouflage.passthrough.whitelist" ? props.option.default : text(props.option, value())} onInput={(event) => edit(path, event.currentTarget.value)} />
             </Match>
           </Pick>
           <span class="row-meta"><Applies paths={[path]} />

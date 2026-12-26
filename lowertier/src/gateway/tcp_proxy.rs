@@ -859,7 +859,10 @@ impl NicPacketFilter for TcpProxy {
 }
 
 impl TcpProxy {
-    pub(crate) async fn connect_nat_dst(nat_dst: SocketAddr) -> anyhow::Result<TcpStream> {
+    async fn connect_nat_dst_socket(
+        socket: TcpSocket,
+        nat_dst: SocketAddr,
+    ) -> anyhow::Result<TcpStream> {
         let _gui_guard = if nat_dst.ip().is_loopback() {
             Some(crate::rpc_service::protected_port::allow_loopback_proxy(
                 nat_dst.port(),
@@ -867,13 +870,17 @@ impl TcpProxy {
         } else {
             None
         };
-        let socket = TcpSocket::new_v4()
-            .inspect_err(|error| log::error!(?error, "create v4 socket failed"))?;
         let stream = timeout(Duration::from_secs(10), socket.connect(nat_dst))
             .await?
             .with_context(|| format!("connect to nat dst failed: {:?}", nat_dst))?;
         prepare_kernel_tcp_socket(&stream)?;
         Ok(stream)
+    }
+
+    pub(crate) async fn connect_nat_dst(nat_dst: SocketAddr) -> anyhow::Result<TcpStream> {
+        let socket = TcpSocket::new_v4()
+            .inspect_err(|error| log::error!(?error, "create v4 socket failed"))?;
+        Self::connect_nat_dst_socket(socket, nat_dst).await
     }
 
     fn check_packet_from_peer_fast(cidr_set: &CidrSet, global_ctx: &GlobalCtx) -> bool {
@@ -1123,17 +1130,24 @@ impl TcpProxy {
         let tasks = self.tasks.clone();
         let syn_map_cleaner_task = async move {
             loop {
+                tokio::time::sleep(Duration::from_secs(10)).await;
+                if syn_map.is_empty() {
+                    continue;
+                }
+                let mut removed = false;
                 syn_map.retain(|_, entry| {
                     if entry.start_time.elapsed() > Duration::from_secs(30) {
                         tracing::warn!(entry = ?entry, "syn nat entry expired");
                         entry.state.store(NatDstEntryState::Closed);
+                        removed = true;
                         false
                     } else {
                         true
                     }
                 });
-                syn_map.shrink_to_fit();
-                tokio::time::sleep(Duration::from_secs(10)).await;
+                if removed && syn_map.capacity().saturating_sub(syn_map.len()) > 16 {
+                    syn_map.shrink_to_fit();
+                }
             }
         };
         tasks.lock().unwrap().spawn(syn_map_cleaner_task);
@@ -1378,9 +1392,7 @@ impl TcpProxy {
         }
 
         let nat_dst = if global_ctx.is_ip_local_virtual_ip(&nat_entry.real_dst.ip()) {
-            format!("127.0.0.1:{}", nat_entry.real_dst.port())
-                .parse()
-                .unwrap()
+            SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), nat_entry.real_dst.port())
         } else {
             nat_entry.real_dst
         };
@@ -1398,14 +1410,25 @@ impl TcpProxy {
             )
             .inc();
 
-        let _guard = global_ctx.net_ns.guard();
-        let Ok(dst_tcp_stream) = Self::connect_nat_dst(nat_dst).await else {
+        // Bind the socket to the target network namespace synchronously at
+        // creation time so `NetNSGuard` is never held across an async `.await`.
+        let socket = {
+            let _guard = global_ctx.net_ns.guard();
+            TcpSocket::new_v4()
+                .inspect_err(|error| log::error!(?error, "create v4 socket failed"))
+        };
+        let Ok(socket) = socket else {
             tracing::error!("connect to dst failed: {:?}", nat_entry);
             nat_entry.state.store(NatDstEntryState::Closed);
             Self::remove_entry_from_all_conn_map(conn_map, addr_conn_map, nat_entry);
             return;
         };
-        drop(_guard);
+        let Ok(dst_tcp_stream) = Self::connect_nat_dst_socket(socket, nat_dst).await else {
+            tracing::error!("connect to dst failed: {:?}", nat_entry);
+            nat_entry.state.store(NatDstEntryState::Closed);
+            Self::remove_entry_from_all_conn_map(conn_map, addr_conn_map, nat_entry);
+            return;
+        };
 
         tracing::info!(?nat_entry, ?nat_dst, "tcp connection to dst established");
 

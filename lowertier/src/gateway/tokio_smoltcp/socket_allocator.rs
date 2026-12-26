@@ -109,8 +109,8 @@ impl SocketAlloctor {
             self.buffer_size.tcp_tx_size,
             global_process_memory_governor(),
         )?;
-        let mut set = self.sockets.lock();
-        let handle = set.add(self.alloc_tcp_socket());
+        let socket = self.alloc_tcp_socket();
+        let handle = self.sockets.lock().add(socket);
         let mut handle = SocketHandle::new(handle, self.sockets.clone(), self.retired.clone());
         handle.2 = Some(Mutex::new(buffers));
         Ok(handle)
@@ -128,8 +128,8 @@ impl SocketAlloctor {
     }
 
     pub fn new_udp_socket(&self) -> SocketHandle {
-        let mut set = self.sockets.lock();
-        let handle = set.add(self.alloc_udp_socket());
+        let socket = self.alloc_udp_socket();
+        let handle = self.sockets.lock().add(socket);
         SocketHandle::new(handle, self.sockets.clone(), self.retired.clone())
     }
 

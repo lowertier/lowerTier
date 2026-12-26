@@ -22,6 +22,7 @@ use super::{
         PEER_MANAGER_HEADER_SIZE, TCP_TUNNEL_HEADER_SIZE, ZCPacket, ZCPacketType,
         bounded_owned_buffer,
     },
+    sni_passthrough::{TCP_ROUTING_RECORD_LEN, is_tcp_routing_record},
     stealth_tls::{
         self, ConnectIpAdmission, QUIC_ROUTING_CID_BYTES, routing_cid_bytes,
         valid_routing_cid_bytes,
@@ -44,14 +45,15 @@ use std::{
     },
     task::{Context as TaskContext, Poll, ready},
 };
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+#[cfg(test)]
+use tokio::io::{AsyncRead, ReadBuf};
+use tokio::io::{AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsAcceptor;
 use tokio_util::task::AbortOnDropHandle;
 
 const HTTP2_ALPN: &[u8] = b"h2";
 const HTTP11_ALPN: &[u8] = b"http/1.1";
-const TCP_ROUTING_RECORD_LEN: usize = 5 + QUIC_ROUTING_CID_BYTES;
 const CONNECT_IP_PATH: &str = "/.well-known/masque/ip/%2A/%2A/";
 const HTTP2_TRANSPORT_BINDING_LABEL: &[u8] = b"EXPORTER-LowTier-Http2-PeerConn-v1";
 const HTTP2_TRANSPORT_BINDING_CONTEXT: &[u8] =
@@ -147,13 +149,6 @@ fn tcp_routing_record(cid: &[u8; QUIC_ROUTING_CID_BYTES]) -> [u8; TCP_ROUTING_RE
     record[4] = QUIC_ROUTING_CID_BYTES as u8;
     record[5..].copy_from_slice(cid);
     record
-}
-
-fn is_tcp_routing_record(header: &[u8; 5]) -> bool {
-    header[0] == 0x16
-        && header[1] == 0x03
-        && header[2] == 0x01
-        && u16::from_be_bytes([header[3], header[4]]) as usize == QUIC_ROUTING_CID_BYTES
 }
 
 fn spawn_passthrough_tcp(
@@ -717,7 +712,11 @@ impl AsyncWrite for H2Writer {
             return Poll::Ready(Ok(0));
         }
         ready!(self.poll_make_space(cx))?;
-        let space = self.coalesce_bytes.saturating_sub(self.pending.len());
+        let coalesce_bytes = self.coalesce_bytes;
+        if self.pending.is_empty() && self.pending.capacity() < coalesce_bytes {
+            self.pending.reserve(coalesce_bytes);
+        }
+        let space = coalesce_bytes.saturating_sub(self.pending.len());
         let n = buf.len().min(space.max(1));
         self.pending.extend_from_slice(&buf[..n]);
         Poll::Ready(Ok(n))
@@ -732,8 +731,11 @@ impl AsyncWrite for H2Writer {
             return Poll::Ready(Ok(0));
         }
         ready!(self.poll_make_space(cx))?;
-        let space = self
-            .coalesce_bytes
+        let coalesce_bytes = self.coalesce_bytes;
+        if self.pending.is_empty() && self.pending.capacity() < coalesce_bytes {
+            self.pending.reserve(coalesce_bytes);
+        }
+        let space = coalesce_bytes
             .saturating_sub(self.pending.len())
             .max(1);
         let mut copied = 0;
@@ -789,85 +791,7 @@ fn wrap_http2_tunnel(
     Box::new(tunnel)
 }
 
-/// Stack buffer for the 5-byte TLS record header already read while inspecting
-/// whether an incoming HTTP/2 stream carries a routing marker prefix.
-struct PrefixedIo<S> {
-    prefix: [u8; 5],
-    offset: u8,
-    len: u8,
-    inner: S,
-}
-
-impl<S> PrefixedIo<S> {
-    fn empty(inner: S) -> Self {
-        Self {
-            prefix: [0; 5],
-            offset: 0,
-            len: 0,
-            inner,
-        }
-    }
-
-    fn new(prefix: [u8; 5], inner: S) -> Self {
-        Self {
-            prefix,
-            offset: 0,
-            len: 5,
-            inner,
-        }
-    }
-}
-
-impl<S: AsyncRead + Unpin> AsyncRead for PrefixedIo<S> {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        dst: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        if dst.remaining() == 0 {
-            return Poll::Ready(Ok(()));
-        }
-        let this = &mut *self;
-        if this.offset < this.len {
-            let unread = &this.prefix[usize::from(this.offset)..usize::from(this.len)];
-            let take = unread.len().min(dst.remaining());
-            dst.put_slice(&unread[..take]);
-            this.offset += take as u8;
-            return Poll::Ready(Ok(()));
-        }
-        Pin::new(&mut this.inner).poll_read(cx, dst)
-    }
-}
-
-impl<S: AsyncWrite + Unpin> AsyncWrite for PrefixedIo<S> {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write(cx, buf)
-    }
-
-    fn poll_write_vectored(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-        bufs: &[IoSlice<'_>],
-    ) -> Poll<io::Result<usize>> {
-        Pin::new(&mut self.inner).poll_write_vectored(cx, bufs)
-    }
-
-    fn is_write_vectored(&self) -> bool {
-        self.inner.is_write_vectored()
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_flush(cx)
-    }
-
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.inner).poll_shutdown(cx)
-    }
-}
+use super::sni_passthrough::PrefixedIo;
 
 async fn read_routing_probe(
     stream: &mut TcpStream,
@@ -971,6 +895,26 @@ async fn accept_inner(
         tracing::warn!(?error, "set_nodelay fail in HTTP/2 accept");
     }
     let peer_addr = stream.peer_addr()?;
+    // Zero-copy SNI passthrough for real local TLS servers (port 443 sharing).
+    // Runs before decoy/TLS termination; routing markers still route to LowTier.
+    let (pre_read_prefix, classified_marker) = if allow_decoy_passthrough
+        && limit_setup
+        && flags.camouflage_config().has_tcp_passthrough()
+    {
+        match super::sni_passthrough::classify_tcp_connection(&mut stream, flags, true, true)
+            .await?
+        {
+            super::sni_passthrough::TcpSniAction::Passthrough { upstream, prefix } => {
+                super::sni_passthrough::spawn_tcp_passthrough(stream, prefix, upstream);
+                return Ok(None);
+            }
+            super::sni_passthrough::TcpSniAction::Local { prefix, marker } => {
+                (prefix, Some(marker))
+            }
+        }
+    } else {
+        (smallvec::SmallVec::new(), None)
+    };
     let allow_default_decoy = limit_setup
         && !stream
             .local_addr()
@@ -981,69 +925,95 @@ async fn accept_inner(
         && flags.camouflage_config().website_root.is_empty()
         && !flags.camouflage_config().sni_routing
         && (routing_secret(flags).is_some() || !flags.camouflage_config().tcp_decoy().is_empty());
-    let prefix = if passthrough_enforced {
-        let secret = routing_secret(flags).ok_or_else(|| {
-            TunnelError::InternalError(
-                "HTTP/2 decoy passthrough requires quic_admission_secret".to_owned(),
-            )
-        })?;
-        let (header, marker) = read_routing_probe(&mut stream).await?;
-        match marker {
-            Some(marker)
-                if valid_routing_cid_bytes(&marker, &secret, std::time::SystemTime::now()) =>
-            {
-                None
-            }
-            Some(marker) => match decoy_upstream(flags, allow_default_decoy).await? {
-                Some(upstream) => {
-                    let mut prefix = Vec::with_capacity(TCP_ROUTING_RECORD_LEN);
-                    prefix.extend_from_slice(&header);
-                    prefix.extend_from_slice(&marker);
-                    spawn_passthrough_tcp(stream, prefix, upstream, limiter);
-                    return Ok(None);
+    let prefix: smallvec::SmallVec<[u8; 16]> =
+        if classified_marker == Some(super::sni_passthrough::TcpRoutingMarker::Verified) {
+            pre_read_prefix
+        } else if passthrough_enforced {
+            if let Some(_marker) = classified_marker {
+                // `classify_tcp_connection` already checked the routing marker and
+                // non-matching SNI; unauthenticated probes still go to decoy or drop.
+                match decoy_upstream(flags, allow_default_decoy).await? {
+                    Some(upstream) => {
+                        spawn_passthrough_tcp(stream, pre_read_prefix.into_vec(), upstream, limiter);
+                        return Ok(None);
+                    }
+                    None => {
+                        return Err(TunnelError::InvalidProtocol(
+                            "unauthenticated HTTP/2 probe dropped".to_owned(),
+                        ));
+                    }
                 }
-                None => {
+            }
+            let secret = routing_secret(flags).ok_or_else(|| {
+                TunnelError::InternalError(
+                    "HTTP/2 decoy passthrough requires quic_admission_secret".to_owned(),
+                )
+            })?;
+            let (header, marker) = read_routing_probe(&mut stream).await?;
+            match marker {
+                Some(marker)
+                    if valid_routing_cid_bytes(&marker, &secret, std::time::SystemTime::now()) =>
+                {
+                    smallvec::SmallVec::new()
+                }
+                Some(marker) => match decoy_upstream(flags, allow_default_decoy).await? {
+                    Some(upstream) => {
+                        let mut prefix =
+                            Vec::with_capacity(super::sni_passthrough::TCP_ROUTING_RECORD_LEN);
+                        prefix.extend_from_slice(&header);
+                        prefix.extend_from_slice(&marker);
+                        spawn_passthrough_tcp(stream, prefix, upstream, limiter);
+                        return Ok(None);
+                    }
+                    None => {
+                        return Err(TunnelError::InvalidProtocol(
+                            "unauthenticated HTTP/2 probe dropped".to_owned(),
+                        ));
+                    }
+                },
+                None => match decoy_upstream(flags, allow_default_decoy).await? {
+                    Some(upstream) => {
+                        spawn_passthrough_tcp(stream, header.to_vec(), upstream, limiter);
+                        return Ok(None);
+                    }
+                    None => {
+                        return Err(TunnelError::InvalidProtocol(
+                            "unauthenticated HTTP/2 probe dropped".to_owned(),
+                        ));
+                    }
+                },
+            }
+        } else if classified_marker == Some(super::sni_passthrough::TcpRoutingMarker::Invalid) {
+            return Err(TunnelError::InvalidProtocol(
+                "invalid HTTP/2 routing marker".to_owned(),
+            ));
+        } else if classified_marker.is_some() {
+            pre_read_prefix
+        } else if (!allow_decoy_passthrough || limit_setup)
+            && let Some(secret) = routing_secret(flags)
+        {
+            // Strip an optional routing marker (e.g. from peers using default or explicit decoy) while
+            // replaying standard ClientHellos without splicing to decoy_upstream.
+            let (header, marker) = read_routing_probe(&mut stream).await?;
+            if let Some(marker) = marker {
+                if !valid_routing_cid_bytes(&marker, &secret, std::time::SystemTime::now()) {
                     return Err(TunnelError::InvalidProtocol(
-                        "unauthenticated HTTP/2 probe dropped".to_owned(),
+                        "invalid HTTP/2 routing marker".to_owned(),
                     ));
                 }
-            },
-            None => match decoy_upstream(flags, allow_default_decoy).await? {
-                Some(upstream) => {
-                    spawn_passthrough_tcp(stream, header.to_vec(), upstream, limiter);
-                    return Ok(None);
-                }
-                None => {
-                    return Err(TunnelError::InvalidProtocol(
-                        "unauthenticated HTTP/2 probe dropped".to_owned(),
-                    ));
-                }
-            },
-        }
-    } else if (!allow_decoy_passthrough || limit_setup)
-        && let Some(secret) = routing_secret(flags)
-    {
-        // Strip an optional routing marker (e.g. from peers using default or explicit decoy) while
-        // replaying standard ClientHellos without splicing to decoy_upstream.
-        let (header, marker) = read_routing_probe(&mut stream).await?;
-        if let Some(marker) = marker {
-            if !valid_routing_cid_bytes(&marker, &secret, std::time::SystemTime::now()) {
-                return Err(TunnelError::InvalidProtocol(
-                    "invalid HTTP/2 routing marker".to_owned(),
-                ));
+                smallvec::SmallVec::new()
+            } else {
+                smallvec::SmallVec::from_slice(&header)
             }
-            None
         } else {
-            Some(header)
-        }
-    } else {
-        None
-    };
+            smallvec::SmallVec::new()
+        };
     let underlay = super::tcp_socket::prepare(stream);
     let budget = underlay.send_budget();
-    let stream = match prefix {
-        Some(header) => PrefixedIo::new(header, underlay),
-        None => PrefixedIo::empty(underlay),
+    let stream = if prefix.is_empty() {
+        PrefixedIo::empty(underlay)
+    } else {
+        PrefixedIo::from_smallvec(prefix, underlay)
     };
     let tls = acceptor.accept(stream).await?;
     let binding = derive_http2_binding(|output| {
@@ -1529,7 +1499,7 @@ mod tests {
             u16::from_be_bytes([record[3], record[4]]) as usize,
             QUIC_ROUTING_CID_BYTES
         );
-        assert!(is_tcp_routing_record(record[..5].try_into().unwrap()));
+        assert!(is_tcp_routing_record(&record[..5]));
         // Live challenges.cloudflare.com ClientHello is ~1500 bytes (0x06xx),
         // never a 8-byte handshake record.
         assert!(!is_tcp_routing_record(&[0x16, 0x03, 0x01, 0x06, 0x07]));

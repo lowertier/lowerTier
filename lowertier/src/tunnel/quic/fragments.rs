@@ -354,30 +354,36 @@ impl DatagramFragments {
             self.retained_bytes += metadata_bytes;
         }
         let entry = self.pending.get_mut(&id).unwrap();
+        let last_idx = usize::from(index);
+        if entry.filled + 1 == entry.parts.len() {
+            let total_bytes = entry.payload_bytes + payload.len();
+            let assembled = self.remove(id)?;
+            if total_bytes < super::PEER_MANAGER_HEADER_SIZE {
+                return None;
+            }
+            // Fast-path the completing fragment directly into the output buffer
+            // without copying it into `entry.parts` first.
+            let _output_permit = self.governor.try_reserve_owned(total_bytes)?;
+            let mut out = BytesMut::with_capacity(total_bytes);
+            for (i, part) in assembled.parts.into_vec().into_iter().enumerate() {
+                if i == last_idx {
+                    out.extend_from_slice(&payload);
+                } else {
+                    out.extend_from_slice(&part?);
+                }
+            }
+            return Some(ZCPacket::new_from_buf(out, ZCPacketType::DummyTunnel));
+        }
         if !entry.permit.try_extend(payload.len()) {
             self.remove(id);
             return None;
         }
         // A small slice can pin a complete QUIC receive slab. Own only the retained bytes.
-        entry.parts[usize::from(index)] = Some(Bytes::copy_from_slice(&payload));
+        entry.parts[last_idx] = Some(Bytes::copy_from_slice(&payload));
         entry.filled += 1;
         entry.payload_bytes += payload.len();
         entry.retained_bytes += payload.len();
         self.retained_bytes += payload.len();
-        if entry.filled != entry.parts.len() {
-            return None;
-        }
-
-        let assembled = self.remove(id)?;
-        if assembled.payload_bytes < super::PEER_MANAGER_HEADER_SIZE {
-            return None;
-        }
-        // Reserve the assembly peak, then allocate once instead of growing while copying parts.
-        let _output_permit = self.governor.try_reserve_owned(assembled.payload_bytes)?;
-        let mut payload = BytesMut::with_capacity(assembled.payload_bytes);
-        for part in assembled.parts.into_vec() {
-            payload.extend_from_slice(&part?);
-        }
-        Some(ZCPacket::new_from_buf(payload, ZCPacketType::DummyTunnel))
+        None
     }
 }

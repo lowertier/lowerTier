@@ -205,18 +205,20 @@ impl DataPlaneUdpSocket {
             dst: addr,
             entry_type: UDP_ENTRY,
         };
-        try_insert_entry_and_increment_count(
-            &self.entries,
-            &self.entry_count,
-            key,
-            Socks5EntryData::Udp((
-                self.socket.clone(),
-                UdpClientKey {
-                    client_addr: self.local_addr,
-                    dst_addr: addr,
-                },
-            )),
-        );
+        if !self.entries.contains_key(&key) {
+            try_insert_entry_and_increment_count(
+                &self.entries,
+                &self.entry_count,
+                key,
+                Socks5EntryData::Udp((
+                    self.socket.clone(),
+                    UdpClientKey {
+                        client_addr: self.local_addr,
+                        dst_addr: addr,
+                    },
+                )),
+            );
+        }
         self.socket.send_to(buf, addr).await
     }
 

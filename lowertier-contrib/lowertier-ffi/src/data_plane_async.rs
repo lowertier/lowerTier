@@ -50,6 +50,8 @@ static DATA_PLANE_OPS: once_cell::sync::Lazy<DashMap<u64, Arc<DataPlaneAsyncOp>>
 #[cfg(feature = "ffi-dataplane")]
 const MAX_ASYNC_READ_LEN: u32 = 16 * 1024 * 1024;
 #[cfg(feature = "ffi-dataplane")]
+const MAX_ASYNC_READ_CHUNK_LEN: usize = 64 * 1024;
+#[cfg(feature = "ffi-dataplane")]
 const MAX_ASYNC_WRITE_LEN: u32 = std::ffi::c_int::MAX as u32;
 
 #[cfg(feature = "ffi-dataplane")]
@@ -781,7 +783,8 @@ async fn read_tcp(
     max_len: u32,
     timeout_ms: u64,
 ) -> Result<DataPlaneAsyncOpResult, String> {
-    let mut buf = vec![0; max_len as usize];
+    let read_len = (max_len as usize).min(MAX_ASYNC_READ_CHUNK_LEN);
+    let mut buf = vec![0; read_len];
     let mut rd = halves.read.lock().await;
     let n = run_io_with_cancel(
         &op.cancel_token,
@@ -1061,7 +1064,8 @@ pub(crate) unsafe fn data_plane_udp_recv_from_start(
         Some(handle),
     );
     runtime.spawn(async move {
-        let mut buf = vec![0; max_len as usize];
+        let recv_len = (max_len as usize).min(MAX_ASYNC_READ_CHUNK_LEN);
+        let mut buf = vec![0; recv_len];
         let result = run_io_with_cancel(
             &op.cancel_token,
             &close_token,

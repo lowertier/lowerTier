@@ -71,6 +71,8 @@ use url::Host;
 pub const DIRECT_CONNECTOR_SERVICE_ID: u32 = 1;
 pub const DIRECT_CONNECTOR_BLACKLIST_TIMEOUT_SEC: u64 = 300;
 const DIRECT_PROBE_GRACE_PERIOD: Duration = Duration::from_millis(1_500);
+const DIRECT_SECONDARY_CANDIDATE_STAGGER: Duration = Duration::from_millis(150);
+const DIRECT_MAX_CANDIDATE_STAGGER: Duration = Duration::from_millis(600);
 
 fn direct_protocol_priority(scheme: &str, configured_default: &str) -> u8 {
     if scheme == configured_default {
@@ -208,10 +210,20 @@ struct DirectConnectorManagerData {
     peer_black_list: timedmap::TimedMap<PeerId, ()>,
     next_scan: RetryBackoff<PeerId>,
     direct_handshake_locks: Mutex<HashMap<PeerId, Weak<Mutex<()>>>>,
+    mesh_seeds: Option<Arc<super::mesh_seeds::MeshSeedCache>>,
 }
 
 impl DirectConnectorManagerData {
+    #[cfg(test)]
     pub fn new(global_ctx: ArcGlobalCtx, peer_manager: Arc<PeerManager>) -> Self {
+        Self::new_with_mesh_seeds(global_ctx, peer_manager, None)
+    }
+
+    pub fn new_with_mesh_seeds(
+        global_ctx: ArcGlobalCtx,
+        peer_manager: Arc<PeerManager>,
+        mesh_seeds: Option<Arc<super::mesh_seeds::MeshSeedCache>>,
+    ) -> Self {
         Self {
             global_ctx,
             peer_manager,
@@ -219,6 +231,7 @@ impl DirectConnectorManagerData {
             peer_black_list: timedmap::TimedMap::new(),
             next_scan: RetryBackoff::default(),
             direct_handshake_locks: Mutex::new(HashMap::new()),
+            mesh_seeds,
         }
     }
 
@@ -245,6 +258,12 @@ impl DirectConnectorManagerData {
             return Ok(());
         }
         let connector = create_connector_by_url(&addr, &self.global_ctx, IpVersion::Both).await?;
+        if self
+            .peer_manager
+            .has_live_peer_connection_for_protocol(dst_peer_id, &protocol)
+        {
+            return Ok(());
+        }
         let tunnel = timeout(
             std::time::Duration::from_secs(10),
             self.peer_manager.connect_tunnel(connector),
@@ -301,6 +320,70 @@ impl DirectConnectorManagerData {
         ret
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn schedule_direct_connect_candidate(
+        self: &Arc<DirectConnectorManagerData>,
+        dst_peer_id: PeerId,
+        protocol: &str,
+        addr: String,
+        tasks: &mut JoinSet<Result<(), Error>>,
+        scheduled: &mut HashSet<String>,
+        active_index: &mut usize,
+        connected: &tokio::sync::watch::Sender<bool>,
+    ) {
+        if !scheduled.insert(addr.clone()) {
+            return;
+        }
+        let key = DstListenerUrlBlackListItem(dst_peer_id, addr.clone());
+        if !self.dst_listener_blacklist.ready(&key) {
+            return;
+        }
+        let stagger = if *active_index == 0 {
+            Duration::ZERO
+        } else {
+            DIRECT_SECONDARY_CANDIDATE_STAGGER
+                .saturating_mul(*active_index as u32)
+                .min(DIRECT_MAX_CANDIDATE_STAGGER)
+        };
+        *active_index += 1;
+        let data = self.clone();
+        let protocol = protocol.to_owned();
+        let connected_tx = connected.clone();
+        let mut connected_rx = connected.subscribe();
+        tasks.spawn(async move {
+            if !stagger.is_zero() {
+                if *connected_rx.borrow()
+                    || data
+                        .peer_manager
+                        .has_live_peer_connection_for_protocol(dst_peer_id, &protocol)
+                {
+                    return Ok(());
+                }
+                tokio::select! {
+                    _ = tokio::time::sleep(stagger) => {}
+                    _ = connected_rx.changed() => {}
+                }
+                if *connected_rx.borrow()
+                    || data
+                        .peer_manager
+                        .has_live_peer_connection_for_protocol(dst_peer_id, &protocol)
+                {
+                    return Ok(());
+                }
+            }
+            let ret = data.clone().try_connect_to_ip(dst_peer_id, addr).await;
+            if ret.is_ok()
+                && data
+                    .peer_manager
+                    .has_live_peer_connection_for_protocol(dst_peer_id, &protocol)
+            {
+                let _ = connected_tx.send_replace(true);
+            }
+            ret
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn spawn_direct_connect_task(
         self: &Arc<DirectConnectorManagerData>,
         dst_peer_id: PeerId,
@@ -308,6 +391,8 @@ impl DirectConnectorManagerData {
         listener: &url::Url,
         tasks: &mut JoinSet<Result<(), Error>>,
         scheduled: &mut HashSet<String>,
+        active_index: &mut usize,
+        connected: &tokio::sync::watch::Sender<bool>,
     ) {
         let policy = self.global_ctx.get_underlay_policy();
         if !direct_listener_allowed_before_resolution(&policy, listener) {
@@ -324,6 +409,7 @@ impl DirectConnectorManagerData {
         let listener_host = addrs.pop();
         tracing::info!(?listener_host, ?listener, "try direct connect to peer");
 
+        let protocol = listener.scheme();
         let is_udp = matches_protocol!(listener, Protocol::UDP);
         // Snapshot running listeners once; used for cheap port pre-checks before the
         // expensive should_deny_proxy call (which binds a socket per IP) in the
@@ -342,42 +428,43 @@ impl DirectConnectorManagerData {
                     // listener actually uses this port+protocol; otherwise the check
                     // can never return true.
                     let check_self = port_has_local_listener(s_addr.port());
-                    ip_list
+                    for ip in ip_list
                         .interface_ipv4s
                         .iter()
                         .chain(ip_list.public_ipv4.iter())
-                        .for_each(|ip| {
-                            let sock_addr = SocketAddr::new(
-                                IpAddr::V4(std::net::Ipv4Addr::from(ip.addr)),
-                                s_addr.port(),
+                    {
+                        let sock_addr = SocketAddr::new(
+                            IpAddr::V4(std::net::Ipv4Addr::from(ip.addr)),
+                            s_addr.port(),
+                        );
+                        if check_self && self.global_ctx.should_deny_proxy(&sock_addr, is_udp) {
+                            tracing::debug!(
+                                ?ip,
+                                ?listener,
+                                "skip self-connection (0.0.0.0 expansion)"
                             );
-                            if check_self && self.global_ctx.should_deny_proxy(&sock_addr, is_udp) {
-                                tracing::debug!(
-                                    ?ip,
-                                    ?listener,
-                                    "skip self-connection (0.0.0.0 expansion)"
-                                );
-                                return;
-                            }
-                            let mut addr = (*listener).clone();
-                            if addr.set_host(Some(ip.to_string().as_str())).is_ok() {
-                                if !scheduled.insert(addr.to_string()) {
-                                    return;
-                                }
-                                tasks.spawn(Self::try_connect_to_ip(
-                                    self.clone(),
-                                    dst_peer_id,
-                                    addr.to_string(),
-                                ));
-                            } else {
-                                tracing::error!(
-                                    ?ip,
-                                    ?listener,
-                                    ?dst_peer_id,
-                                    "failed to set host for interface ipv4"
-                                );
-                            }
-                        });
+                            continue;
+                        }
+                        let mut addr = (*listener).clone();
+                        if addr.set_host(Some(ip.to_string().as_str())).is_ok() {
+                            self.schedule_direct_connect_candidate(
+                                dst_peer_id,
+                                protocol,
+                                addr.to_string(),
+                                tasks,
+                                scheduled,
+                                active_index,
+                                connected,
+                            );
+                        } else {
+                            tracing::error!(
+                                ?ip,
+                                ?listener,
+                                ?dst_peer_id,
+                                "failed to set host for interface ipv4"
+                            );
+                        }
+                    }
                 } else if !s_addr.ip().is_loopback() || TESTING.load(Ordering::Relaxed) {
                     if self
                         .global_ctx
@@ -385,14 +472,15 @@ impl DirectConnectorManagerData {
                     {
                         tracing::debug!(?listener, "skip self-connection (specific IPv4)");
                     } else {
-                        if !scheduled.insert(listener.to_string()) {
-                            return;
-                        }
-                        tasks.spawn(Self::try_connect_to_ip(
-                            self.clone(),
+                        self.schedule_direct_connect_candidate(
                             dst_peer_id,
+                            protocol,
                             listener.to_string(),
-                        ));
+                            tasks,
+                            scheduled,
+                            active_index,
+                            connected,
+                        );
                     }
                 }
             }
@@ -402,43 +490,38 @@ impl DirectConnectorManagerData {
                     // Same port pre-check as IPv4: avoid binding per IP when no local
                     // listener uses this port+protocol.
                     let check_self = port_has_local_listener(s_addr.port());
-                    ip_list
+                    for ip in ip_list
                         .interface_ipv6s
                         .iter()
                         .chain(ip_list.public_ipv6.iter())
                         .filter_map(|x| Ipv6Addr::from_str(&x.to_string()).ok())
                         .filter(|x| is_usable_public_ipv6_candidate(x, &self.global_ctx))
-                        .collect::<HashSet<_>>()
-                        .iter()
-                        .for_each(|ip| {
-                            let sock_addr = SocketAddr::new(IpAddr::V6(*ip), s_addr.port());
-                            if check_self && self.global_ctx.should_deny_proxy(&sock_addr, is_udp) {
-                                tracing::debug!(
-                                    ?ip,
-                                    ?listener,
-                                    "skip self-connection (:: expansion)"
-                                );
-                                return;
-                            }
-                            let mut addr = (*listener).clone();
-                            if addr.set_host(Some(format!("[{}]", ip).as_str())).is_ok() {
-                                if !scheduled.insert(addr.to_string()) {
-                                    return;
-                                }
-                                tasks.spawn(Self::try_connect_to_ip(
-                                    self.clone(),
-                                    dst_peer_id,
-                                    addr.to_string(),
-                                ));
-                            } else {
-                                tracing::error!(
-                                    ?ip,
-                                    ?listener,
-                                    ?dst_peer_id,
-                                    "failed to set host for public ipv6"
-                                );
-                            }
-                        });
+                    {
+                        let sock_addr = SocketAddr::new(IpAddr::V6(ip), s_addr.port());
+                        if check_self && self.global_ctx.should_deny_proxy(&sock_addr, is_udp) {
+                            tracing::debug!(?ip, ?listener, "skip self-connection (:: expansion)");
+                            continue;
+                        }
+                        let mut addr = (*listener).clone();
+                        if addr.set_host(Some(format!("[{}]", ip).as_str())).is_ok() {
+                            self.schedule_direct_connect_candidate(
+                                dst_peer_id,
+                                protocol,
+                                addr.to_string(),
+                                tasks,
+                                scheduled,
+                                active_index,
+                                connected,
+                            );
+                        } else {
+                            tracing::error!(
+                                ?ip,
+                                ?listener,
+                                ?dst_peer_id,
+                                "failed to set host for public ipv6"
+                            );
+                        }
+                    }
                 } else if self.global_ctx.is_ip_lowertier_managed_ipv6(s_addr.ip()) {
                     tracing::debug!(
                         ?listener,
@@ -451,14 +534,15 @@ impl DirectConnectorManagerData {
                     {
                         tracing::debug!(?listener, "skip self-connection (specific IPv6)");
                     } else {
-                        if !scheduled.insert(listener.to_string()) {
-                            return;
-                        }
-                        tasks.spawn(Self::try_connect_to_ip(
-                            self.clone(),
+                        self.schedule_direct_connect_candidate(
                             dst_peer_id,
+                            protocol,
                             listener.to_string(),
-                        ));
+                            tasks,
+                            scheduled,
+                            active_index,
+                            connected,
+                        );
                     }
                 }
             }
@@ -522,6 +606,8 @@ impl DirectConnectorManagerData {
                 }
                 let mut tasks = JoinSet::new();
                 let mut scheduled = HashSet::new();
+                let mut active_index = 0usize;
+                let (connected_tx, _connected_rx) = tokio::sync::watch::channel(false);
                 for listener in &listeners {
                     data.spawn_direct_connect_task(
                         dst_peer_id,
@@ -529,6 +615,8 @@ impl DirectConnectorManagerData {
                         listener,
                         &mut tasks,
                         &mut scheduled,
+                        &mut active_index,
+                        &connected_tx,
                     )
                     .await;
                 }
@@ -576,6 +664,9 @@ impl DirectConnectorManagerData {
                 .with_context(|| format!("get ip list from peer {}", dst_peer_id))?;
 
             tracing::info!(ip_list = ?ip_list, dst_peer_id = ?dst_peer_id, "got ip list");
+            if let Some(mesh_seeds) = &self.mesh_seeds {
+                mesh_seeds.record_peer_ip_list(&ip_list);
+            }
 
             let ret = self
                 .do_try_direct_connect_internal(dst_peer_id, ip_list)
@@ -685,9 +776,18 @@ impl PeerTaskLauncher for DirectConnectorLauncher {
 
 impl DirectConnectorManager {
     pub fn new(global_ctx: ArcGlobalCtx, peer_manager: Arc<PeerManager>) -> Self {
-        let data = Arc::new(DirectConnectorManagerData::new(
+        Self::new_with_mesh_seeds(global_ctx, peer_manager, None)
+    }
+
+    pub(crate) fn new_with_mesh_seeds(
+        global_ctx: ArcGlobalCtx,
+        peer_manager: Arc<PeerManager>,
+        mesh_seeds: Option<Arc<super::mesh_seeds::MeshSeedCache>>,
+    ) -> Self {
+        let data = Arc::new(DirectConnectorManagerData::new_with_mesh_seeds(
             global_ctx.clone(),
             peer_manager.clone(),
+            mesh_seeds,
         ));
         let client = PeerTaskManager::new_with_external_signal(
             DirectConnectorLauncher(data.clone()),

@@ -268,17 +268,28 @@ pub(super) async fn http_announce_rotating(
     };
     let path = &target[url::Position::BeforePath..url::Position::AfterQuery];
     let response = if url.scheme() == "https" {
-        let mut roots = rustls::RootCertStore::empty();
-        roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
-        ensure!(!roots.is_empty(), "no system roots for HTTPS tracker");
-        let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            crate::common::pq_crypto::tls_provider(),
-        ))
-        .with_protocol_versions(&[&rustls::version::TLS13])?
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        static HTTPS_TLS_CONFIG: std::sync::OnceLock<Arc<rustls::ClientConfig>> =
+            std::sync::OnceLock::new();
+        let config = if let Some(cached) = HTTPS_TLS_CONFIG.get() {
+            cached.clone()
+        } else {
+            let built = tokio::task::spawn_blocking(|| -> Result<Arc<rustls::ClientConfig>> {
+                let roots = crate::tunnel::stealth_tls::native_root_store()
+                    .map_err(|e| anyhow::anyhow!("no system roots for HTTPS tracker: {e}"))?
+                    .clone();
+                let cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+                    crate::common::pq_crypto::tls_provider(),
+                ))
+                .with_protocol_versions(&[&rustls::version::TLS13])?
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+                Ok(Arc::new(cfg))
+            })
+            .await??;
+            HTTPS_TLS_CONFIG.get_or_init(|| built).clone()
+        };
         let name = rustls::pki_types::ServerName::try_from(host.to_owned())?;
-        let stream = tokio_rustls::TlsConnector::from(Arc::new(config))
+        let stream = tokio_rustls::TlsConnector::from(config)
             .connect(name, stream)
             .await?;
         http_get(stream, &authority, path).await?

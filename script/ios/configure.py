@@ -14,7 +14,9 @@ spec = json.loads(subprocess.check_output(
     ["ruby", "-rjson", "-ryaml", "-e", "puts JSON.generate(YAML.load_file(ARGV[0]))", str(project)],
     cwd=ROOT, text=True,
 ))
-bundle = json.loads((TAURI / "tauri.conf.json").read_text())["identifier"]
+tauri_conf = json.loads((TAURI / "tauri.conf.json").read_text())
+bundle = tauri_conf["identifier"]
+version = tauri_conf["version"]
 app_name = next(name for name, target in spec["targets"].items() if target["type"] == "application" and target["platform"] == "iOS")
 app = spec["targets"][app_name]
 base = app["settings"]["base"]
@@ -31,6 +33,8 @@ capabilities = {
     "keychain-access-groups": ["$(AppIdentifierPrefix)$(LOWTIER_BUNDLE_ID).shared"],
 }
 app["info"]["properties"].update(properties)
+app["info"]["properties"]["CFBundleShortVersionString"] = version
+app["info"]["properties"]["CFBundleVersion"] = version
 app["entitlements"] = {"path": "../../ios/App.entitlements", "properties": capabilities}
 dependencies = app["dependencies"]
 for dependency in [{"target": "LowTierPacketTunnel", "embed": True}, {"sdk": "NetworkExtension.framework"}]:
@@ -47,8 +51,8 @@ spec["targets"]["LowTierPacketTunnel"] = {
         "properties": {
             **properties,
             "CFBundleDisplayName": "LowTier VPN",
-            "CFBundleShortVersionString": "0.0.3",
-            "CFBundleVersion": "0.0.3",
+            "CFBundleShortVersionString": version,
+            "CFBundleVersion": version,
             "NSExtension": {
                 "NSExtensionPointIdentifier": "com.apple.networkextension.packet-tunnel",
                 "NSExtensionPrincipalClass": "$(PRODUCT_MODULE_NAME).PacketTunnelProvider",

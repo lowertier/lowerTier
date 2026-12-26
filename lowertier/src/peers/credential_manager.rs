@@ -1157,9 +1157,12 @@ impl CredentialManager {
         let Some(path) = &self.storage_path else {
             return;
         };
-        let store = self.credentials.lock().unwrap();
-        let Ok(json) = serde_json::to_string_pretty(&*store) else {
-            return;
+        let json = {
+            let store = self.credentials.lock().unwrap();
+            let Ok(json) = serde_json::to_string_pretty(&*store) else {
+                return;
+            };
+            json
         };
         if let Err(error) = Self::write_private_file(path, json.as_bytes()) {
             tracing::warn!(?error, "failed to save credentials to disk");

@@ -163,7 +163,7 @@ pub(crate) fn register(manager: &Arc<NetworkInstanceManager>) {
     let mut live = Vec::new();
     for instance in manager.iter() {
         let id = *instance.key();
-        let Some(service) = manager.get_instance_service(&id) else {
+        let Some(service) = instance.value().get_api_service() else {
             continue;
         };
         let Ok(peers) = service.peers() else { continue };

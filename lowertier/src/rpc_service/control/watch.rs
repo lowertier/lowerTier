@@ -51,35 +51,46 @@ impl ControlPlaneService {
         let mut l2 = vec![0; 5];
         let mut discovery = 0;
         let mut incarnation = 0;
+        let need_topology = resources
+            .iter()
+            .any(|r| matches!(r.as_str(), "peers" | "routes" | "relay"));
+        let need_l2 = resources.iter().any(|r| r == "l2");
+        let need_discovery = resources.iter().any(|r| r == "discovery");
         if let Some(instance) = instance {
             event = instance.context()?.control_generation();
             let peers = instance.peers()?;
             incarnation = peers.my_peer_id();
-            topology = peers.get_peer_map().forwarding_generation().await;
-            let counters = peers.l2_counters();
-            l2 = vec![
-                peers.l2_generation(),
-                counters.flood_drops,
-                counters.ingress_flood_drops,
-                counters.loop_drops,
-                counters.policy_drops,
-            ];
-            let mut sources = instance
-                .context()?
-                .discovery_sources()
-                .into_iter()
-                .map(|(socket, source)| {
-                    (
-                        socket,
-                        source.candidate_count(),
-                        source.has_live_connections(&peers),
-                    )
-                })
-                .collect::<Vec<_>>();
-            sources.sort_unstable();
-            let mut hash = std::collections::hash_map::DefaultHasher::new();
-            sources.hash(&mut hash);
-            discovery = hash.finish();
+            if need_topology {
+                topology = peers.get_peer_map().forwarding_generation().await;
+            }
+            if need_l2 {
+                let counters = peers.l2_counters();
+                l2 = vec![
+                    peers.l2_generation(),
+                    counters.flood_drops,
+                    counters.ingress_flood_drops,
+                    counters.loop_drops,
+                    counters.policy_drops,
+                ];
+            }
+            if need_discovery {
+                let mut sources = instance
+                    .context()?
+                    .discovery_sources()
+                    .into_iter()
+                    .map(|(socket, source)| {
+                        (
+                            socket,
+                            source.candidate_count(),
+                            source.has_live_connections(&peers),
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                sources.sort_unstable();
+                let mut hash = std::collections::hash_map::DefaultHasher::new();
+                sources.hash(&mut hash);
+                discovery = hash.finish();
+            }
         }
         let sampled_at = now_ms();
         let mut generations = BTreeMap::new();

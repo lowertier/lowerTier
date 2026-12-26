@@ -17,7 +17,13 @@ use super::{IpVersion, Tunnel, TunnelError, TunnelListener};
 
 const MAX_PENDING_ACCEPTS: usize = 32;
 const MAX_PENDING_ACCEPTS_PER_IP: usize = 4;
-type PendingAccept = BoxFuture<'static, (IpAddr, Result<Option<Box<dyn Tunnel>>, TunnelError>)>;
+
+enum AcceptedTcp {
+    Tunnel(Box<dyn Tunnel>),
+    Lane(super::tcp_lanes::PreparedLane),
+}
+
+type PendingAccept = BoxFuture<'static, (IpAddr, Result<Option<AcceptedTcp>, TunnelError>)>;
 
 pub struct TcpTunnelListener {
     addr: url::Url,
@@ -95,7 +101,12 @@ impl TcpTunnelListener {
         self.underlay_policy = underlay_policy;
     }
 
-    fn start_accept(&mut self, stream: TcpStream, remote: SocketAddr) -> Result<(), TunnelError> {
+    fn start_accept(
+        &mut self,
+        stream: TcpStream,
+        remote: SocketAddr,
+        lane_count: usize,
+    ) -> Result<(), TunnelError> {
         if let Some(context) = self.global_ctx.upgrade() {
             let flags = super::stealth_tls::ConnectIpAdmission::stream_flags(&context);
             if flags.camouflage_config() != self.flags.camouflage_config() {
@@ -123,9 +134,8 @@ impl TcpTunnelListener {
         let limit_setup = !self.local_service;
         *self.pending_by_ip.entry(ip).or_default() += 1;
         self.pending.get_mut().unwrap().push(Box::pin(async move {
-            (
-                ip,
-                super::http2::accept_with_limiter(
+            let result = async {
+                let Some(tunnel) = super::http2::accept_with_limiter(
                     stream,
                     &acceptor,
                     url,
@@ -133,8 +143,20 @@ impl TcpTunnelListener {
                     limiter,
                     limit_setup,
                 )
-                .await,
-            )
+                .await?
+                else {
+                    return Ok(None);
+                };
+                if lane_count > 1 {
+                    Ok(Some(AcceptedTcp::Lane(
+                        super::tcp_lanes::LaneListener::prepare(tunnel).await?,
+                    )))
+                } else {
+                    Ok(Some(AcceptedTcp::Tunnel(tunnel)))
+                }
+            }
+            .await;
+            (ip, result)
         }));
         Ok(())
     }
@@ -187,7 +209,7 @@ impl TunnelListener for TcpTunnelListener {
                 completed = pending.next(), if !pending.is_empty() => completed,
                 accepted = self.listener.as_ref().unwrap().accept() => {
                     let (stream, remote) = accepted?;
-                    if let Err(error) = self.start_accept(stream, remote) {
+                    if let Err(error) = self.start_accept(stream, remote, lane_count) {
                         tracing::debug!(?error, "HTTP/2 admission rejected");
                     }
                     continue;
@@ -204,18 +226,16 @@ impl TunnelListener for TcpTunnelListener {
                 }
             }
             match result {
-                Ok(Some(ret)) => {
-                    if lane_count > 1 {
-                        match self.lanes.get_mut().accept(ret, lane_count).await {
-                            Ok(Some(tunnel)) => return Ok(tunnel),
-                            Ok(None) => continue,
-                            Err(error) => {
-                                tracing::warn!(?error, "TCP lane join rejected");
-                                continue;
-                            }
+                Ok(Some(AcceptedTcp::Tunnel(ret))) => return Ok(ret),
+                Ok(Some(AcceptedTcp::Lane(lane))) => {
+                    match self.lanes.get_mut().accept_prepared(lane, lane_count).await {
+                        Ok(Some(tunnel)) => return Ok(tunnel),
+                        Ok(None) => continue,
+                        Err(error) => {
+                            tracing::warn!(?error, "TCP lane join rejected");
+                            continue;
                         }
                     }
-                    return Ok(ret);
                 }
                 Ok(None) => continue,
                 Err(error) => tracing::debug!(?error, "HTTP/2 admission failed"),

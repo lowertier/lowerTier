@@ -49,3 +49,22 @@ pub(super) fn capacity(
     );
     Ok(count)
 }
+
+pub(super) async fn capacity_async(
+    descriptors_per_candidate: usize,
+    stream_reserve: usize,
+    max_candidates: usize,
+) -> Result<usize> {
+    #[cfg(unix)]
+    {
+        tokio::task::spawn_blocking(move || {
+            capacity(descriptors_per_candidate, stream_reserve, max_candidates)
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("traversal capacity check failed: {error}"))?
+    }
+    #[cfg(not(unix))]
+    {
+        capacity(descriptors_per_candidate, stream_reserve, max_candidates)
+    }
+}

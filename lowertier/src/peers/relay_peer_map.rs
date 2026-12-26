@@ -517,7 +517,7 @@ struct RelayConfirmationIdentity {
 
 enum EnqueueResult {
     Queued,
-    Ready,
+    Ready(ZCPacket),
 }
 
 enum EnqueueBatchResult {
@@ -688,7 +688,7 @@ impl RelaySendState {
             )));
         }
         if self.phase() == RelaySendPhase::Ready {
-            return Ok(EnqueueResult::Ready);
+            return Ok(EnqueueResult::Ready(packet));
         }
         if queue.packets.len() + queue.in_flight >= MAX_PENDING_PACKETS_PER_PEER {
             return Err(Error::RouteError(Some(
@@ -2285,12 +2285,14 @@ impl RelayPeerMap {
             if state.phase() == RelaySendPhase::AwaitingSession {
                 let _ = self.ensure_session(dst_peer_id, policy.clone()).await;
             }
-            if matches!(
-                state.enqueue(msg.clone(), policy.clone(), authorization.clone(), None)?,
-                EnqueueResult::Queued
-            ) {
-                self.flush_pending_if_ready(dst_peer_id).await;
-                return Ok(());
+            match state.enqueue(msg, policy.clone(), authorization.clone(), None)? {
+                EnqueueResult::Queued => {
+                    self.flush_pending_if_ready(dst_peer_id).await;
+                    return Ok(());
+                }
+                EnqueueResult::Ready(ready_msg) => {
+                    msg = ready_msg;
+                }
             }
         }
 
@@ -2303,7 +2305,7 @@ impl RelayPeerMap {
                         self.flush_pending_if_ready(dst_peer_id).await;
                         return Ok(());
                     }
-                    EnqueueResult::Ready => {
+                    EnqueueResult::Ready(_) => {
                         return Err(Error::RouteError(Some(
                             "relay state became ready without a session".to_string(),
                         )));
@@ -2315,9 +2317,11 @@ impl RelayPeerMap {
         if let Some(state) = self.send_state(dst_peer_id)
             && state.phase() != RelaySendPhase::Ready
         {
-            match state.enqueue(msg.clone(), policy.clone(), authorization.clone(), None)? {
+            match state.enqueue(msg, policy.clone(), authorization.clone(), None)? {
                 EnqueueResult::Queued => return Ok(()),
-                EnqueueResult::Ready => {}
+                EnqueueResult::Ready(ready_msg) => {
+                    msg = ready_msg;
+                }
             }
         }
 

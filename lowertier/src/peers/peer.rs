@@ -353,6 +353,14 @@ impl Peer {
                 return Some(selected);
             }
         }
+        self.select_conn_via_flow_paths(policy, flow_hash)
+    }
+
+    fn select_conn_via_flow_paths(
+        &self,
+        policy: NextHopPolicy,
+        flow_hash: u64,
+    ) -> Option<ArcPeerConn> {
         let policy_flow = match policy {
             NextHopPolicy::ControlHop => flow_hash ^ (1_u64 << 61),
             NextHopPolicy::LeastHop => flow_hash,
@@ -464,7 +472,9 @@ impl Peer {
         stamp_critical_l2_control(&mut msg);
         stamp_packet_flow(&mut msg);
         let policy = Self::packet_connection_policy(&msg);
-        let flow_hash = classify_packet_flow(&msg).hash;
+        let flow_hash = msg
+            .flow_hash()
+            .unwrap_or_else(|| classify_packet_flow(&msg).hash);
         let parallel_mode = self.global_ctx.flags_arc().direct_parallel_mode();
         if parallel_mode != crate::common::config::DirectParallelMode::Off
             && self.conns.len() > 1
@@ -479,7 +489,7 @@ impl Peer {
                 return Ok(());
             }
         }
-        let Some(conn) = self.select_conn_for_flow(policy, flow_hash) else {
+        let Some(conn) = self.select_conn_via_flow_paths(policy, flow_hash) else {
             return Err(Error::PeerNoConnectionError(self.peer_node_id));
         };
         conn.send_msg(msg).await?;
@@ -514,7 +524,7 @@ impl Peer {
                         );
                         conns[idx].clone()
                     } else {
-                        let Some(conn) = self.select_conn_for_flow(policy, flow_hash) else {
+                        let Some(conn) = self.select_conn_via_flow_paths(policy, flow_hash) else {
                             return Err(Error::PeerNoConnectionError(self.peer_node_id));
                         };
                         conn

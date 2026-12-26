@@ -348,9 +348,15 @@ where
     }
 }
 
+enum LogCommand {
+    Write(Vec<u8>),
+    Flush,
+    Clear(std::sync::mpsc::SyncSender<io::Result<()>>),
+}
+
 #[derive(Debug, Clone)]
 pub struct FileAppenderWrapper {
-    appender: std::sync::Arc<parking_lot::Mutex<RollingFileAppenderBase>>,
+    tx: std::sync::mpsc::SyncSender<LogCommand>,
 }
 
 impl tracing_subscriber::fmt::MakeWriter<'_> for FileAppenderWrapper {
@@ -358,35 +364,80 @@ impl tracing_subscriber::fmt::MakeWriter<'_> for FileAppenderWrapper {
 
     fn make_writer(&self) -> Self::Writer {
         FileAppenderWriter {
-            appender: self.appender.clone(),
+            tx: self.tx.clone(),
         }
     }
 }
 
 impl FileAppenderWrapper {
-    pub fn new(appender: RollingFileAppenderBase) -> Self {
-        Self {
-            appender: std::sync::Arc::new(parking_lot::Mutex::new(appender)),
-        }
+    pub fn new(mut appender: RollingFileAppenderBase) -> Self {
+        // Dedicated bounded OS writer thread so tracing calls on Tokio workers
+        // never block on disk writes, directory scans, rotations, or trims.
+        let (tx, rx) = std::sync::mpsc::sync_channel::<LogCommand>(1024);
+        let _ = std::thread::Builder::new()
+            .name("lt-log-writer".into())
+            .spawn(move || {
+                let handle = |cmd: LogCommand,
+                              appender: &mut RollingFileAppenderBase,
+                              dirty: &mut bool| {
+                    match cmd {
+                        LogCommand::Write(buf) => {
+                            if appender.write_all(&buf).is_ok() {
+                                *dirty = true;
+                            }
+                        }
+                        LogCommand::Flush => {
+                            let _ = appender.flush();
+                            *dirty = false;
+                        }
+                        LogCommand::Clear(reply) => {
+                            let _ = reply.send(appender.clear());
+                            *dirty = false;
+                        }
+                    }
+                };
+                while let Ok(cmd) = rx.recv() {
+                    let mut dirty = false;
+                    handle(cmd, &mut appender, &mut dirty);
+                    while let Ok(next) = rx.try_recv() {
+                        handle(next, &mut appender, &mut dirty);
+                    }
+                    if dirty {
+                        let _ = appender.flush();
+                    }
+                }
+                let _ = appender.flush();
+            });
+        Self { tx }
     }
 
     pub fn clear(&self) -> io::Result<()> {
-        self.appender.lock().clear()
+        let (reply_tx, reply_rx) = std::sync::mpsc::sync_channel(1);
+        self.tx
+            .send(LogCommand::Clear(reply_tx))
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "log writer exited"))?;
+        reply_rx
+            .recv()
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "log writer exited"))?
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct FileAppenderWriter {
-    appender: std::sync::Arc<parking_lot::Mutex<RollingFileAppenderBase>>,
+    tx: std::sync::mpsc::SyncSender<LogCommand>,
 }
 
 impl std::io::Write for FileAppenderWriter {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.appender.lock().write(buf)
+        // Non-blocking handoff: drop gracefully under extreme burst rather than
+        // stalling a Tokio data-plane worker thread.
+        let _ = self.tx.try_send(LogCommand::Write(buf.to_vec()));
+        Ok(buf.len())
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        self.appender.lock().flush()
+        let _ = self.tx.try_send(LogCommand::Flush);
+        Ok(())
     }
 }
 

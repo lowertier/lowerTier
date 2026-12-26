@@ -66,8 +66,15 @@ fn matches_overlay_source_rule(rule: &RuleMessage, expected: &RuleMessage) -> bo
         })
 }
 
-fn overlay_source_rules(address: Ipv4Addr) -> Result<Vec<RuleMessage>, Error> {
-    let expected = overlay_source_rule(address);
+fn overlay_source_rules_for(addresses: &[Ipv4Addr]) -> Result<Vec<RuleMessage>, Error> {
+    if addresses.is_empty() {
+        return Ok(Vec::new());
+    }
+    let expected: Vec<RuleMessage> = addresses
+        .iter()
+        .copied()
+        .map(overlay_source_rule)
+        .collect();
     let mut query = RuleMessage::default();
     query.header.family = AddressFamily::Inet;
     let socket = send_netlink_req(
@@ -87,7 +94,9 @@ fn overlay_source_rules(address: Ipv4Addr) -> Result<Vec<RuleMessage>, Error> {
                     return Err(error.to_io().into());
                 }
                 NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewRule(rule))
-                    if matches_overlay_source_rule(&rule, &expected) =>
+                    if expected
+                        .iter()
+                        .any(|exp| matches_overlay_source_rule(&rule, exp)) =>
                 {
                     found.push(rule);
                 }
@@ -96,6 +105,17 @@ fn overlay_source_rules(address: Ipv4Addr) -> Result<Vec<RuleMessage>, Error> {
         }
     }
     Ok(found)
+}
+
+fn overlay_source_rules(address: Ipv4Addr) -> Result<Vec<RuleMessage>, Error> {
+    overlay_source_rules_for(&[address])
+}
+
+fn remove_overlay_source_rules(addresses: &[Ipv4Addr]) -> Result<(), Error> {
+    for rule in overlay_source_rules_for(addresses)? {
+        send_netlink_req_and_wait_one_resp(RouteNetlinkMessage::DelRule(rule), true)?;
+    }
+    Ok(())
 }
 
 fn update_overlay_source_rule(address: Ipv4Addr, remove: bool) -> Result<(), Error> {
@@ -111,6 +131,51 @@ fn update_overlay_source_rule(address: Ipv4Addr, remove: bool) -> Result<(), Err
         )?;
     }
     Ok(())
+}
+
+async fn run_blocking<F, T>(f: F) -> Result<T, Error>
+where
+    F: FnOnce() -> Result<T, Error> + Send + 'static,
+    T: Send + 'static,
+{
+    let caller_ns = std::fs::File::open("/proc/thread-self/ns/net").ok();
+    tokio::task::spawn_blocking(move || -> Result<T, Error> {
+        use std::os::fd::AsFd as _;
+        use std::os::unix::fs::MetadataExt as _;
+
+        let restore_ns = if let Some(target_ns) = caller_ns.as_ref() {
+            let current_ns = std::fs::File::open("/proc/thread-self/ns/net").ok();
+            let same_ns = match (
+                target_ns.metadata().ok(),
+                current_ns.as_ref().and_then(|file| file.metadata().ok()),
+            ) {
+                (Some(a), Some(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+                _ => true,
+            };
+            if !same_ns {
+                nix::sched::setns(target_ns.as_fd(), nix::sched::CloneFlags::CLONE_NEWNET)
+                    .map_err(std::io::Error::from)?;
+                current_ns
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        struct RestoreNetNs(Option<std::fs::File>);
+        impl Drop for RestoreNetNs {
+            fn drop(&mut self) {
+                if let Some(ns) = self.0.as_ref() {
+                    let _ = nix::sched::setns(ns.as_fd(), nix::sched::CloneFlags::CLONE_NEWNET);
+                }
+            }
+        }
+        let _restore = RestoreNetNs(restore_ns);
+        f()
+    })
+    .await
+    .map_err(|e| Error::AnyhowError(anyhow::anyhow!("netlink blocking task failed: {e}")))?
 }
 
 #[cfg(test)]
@@ -648,30 +713,34 @@ impl IfConfiguerTrait for NetlinkIfConfiger {
         cidr_prefix: u8,
         cost: Option<i32>,
     ) -> Result<(), Error> {
-        let mut message = RouteMessage::default();
+        let name = name.to_owned();
+        run_blocking(move || {
+            let mut message = RouteMessage::default();
 
-        message.header.table = RouteHeader::RT_TABLE_MAIN;
-        message.header.protocol = RouteProtocol::Static;
-        message.header.scope = RouteScope::Universe;
-        message.header.kind = RouteType::Unicast;
-        message.header.address_family = AddressFamily::Inet;
-        // metric
-        message
-            .attributes
-            .push(RouteAttribute::Priority(cost.unwrap_or(65535) as u32));
-        // output interface
-        message
-            .attributes
-            .push(RouteAttribute::Oif(NetlinkIfConfiger::get_interface_index(
-                name,
-            )?));
-        // source address
-        message.header.destination_prefix_length = cidr_prefix;
-        message
-            .attributes
-            .push(RouteAttribute::Destination(RouteAddress::Inet(address)));
+            message.header.table = RouteHeader::RT_TABLE_MAIN;
+            message.header.protocol = RouteProtocol::Static;
+            message.header.scope = RouteScope::Universe;
+            message.header.kind = RouteType::Unicast;
+            message.header.address_family = AddressFamily::Inet;
+            // metric
+            message
+                .attributes
+                .push(RouteAttribute::Priority(cost.unwrap_or(65535) as u32));
+            // output interface
+            message
+                .attributes
+                .push(RouteAttribute::Oif(NetlinkIfConfiger::get_interface_index(
+                    &name,
+                )?));
+            // source address
+            message.header.destination_prefix_length = cidr_prefix;
+            message
+                .attributes
+                .push(RouteAttribute::Destination(RouteAddress::Inet(address)));
 
-        send_netlink_req_and_wait_one_resp(RouteNetlinkMessage::NewRoute(message), false)
+            send_netlink_req_and_wait_one_resp(RouteNetlinkMessage::NewRoute(message), false)
+        })
+        .await
     }
 
     async fn remove_ipv4_route(
@@ -680,21 +749,25 @@ impl IfConfiguerTrait for NetlinkIfConfiger {
         address: Ipv4Addr,
         cidr_prefix: u8,
     ) -> Result<(), Error> {
-        let routes = Self::list_routes()?;
-        let ifidx = NetlinkIfConfiger::get_interface_index(name)?;
+        let name = name.to_owned();
+        run_blocking(move || {
+            let routes = Self::list_routes()?;
+            let ifidx = NetlinkIfConfiger::get_interface_index(&name)?;
 
-        for msg in routes {
-            let other_route = RouteIdentity::from(&msg);
-            if other_route.destination == std::net::IpAddr::V4(address)
-                && other_route.prefix == cidr_prefix
-                && other_route.ifindex == Some(ifidx)
-            {
-                send_netlink_req_and_wait_one_resp(RouteNetlinkMessage::DelRoute(msg), true)?;
-                return Ok(());
+            for msg in routes {
+                let other_route = RouteIdentity::from(&msg);
+                if other_route.destination == std::net::IpAddr::V4(address)
+                    && other_route.prefix == cidr_prefix
+                    && other_route.ifindex == Some(ifidx)
+                {
+                    send_netlink_req_and_wait_one_resp(RouteNetlinkMessage::DelRoute(msg), true)?;
+                    return Ok(());
+                }
             }
-        }
 
-        Ok(())
+            Ok(())
+        })
+        .await
     }
 
     async fn add_ipv4_ip(
@@ -703,69 +776,89 @@ impl IfConfiguerTrait for NetlinkIfConfiger {
         address: Ipv4Addr,
         cidr_prefix: u8,
     ) -> Result<(), Error> {
-        let mut message = AddressMessage::default();
+        let name = name.to_owned();
+        run_blocking(move || {
+            let mut message = AddressMessage::default();
 
-        message.header.prefix_len = cidr_prefix;
-        message.header.index = NetlinkIfConfiger::get_interface_index(name)?;
-        message.header.family = AddressFamily::Inet;
+            message.header.prefix_len = cidr_prefix;
+            message.header.index = NetlinkIfConfiger::get_interface_index(&name)?;
+            message.header.family = AddressFamily::Inet;
 
-        message
-            .attributes
-            .push(AddressAttribute::Address(std::net::IpAddr::V4(address)));
-
-        // for IPv4 the IFA_LOCAL address can be set to the same value as
-        // IFA_ADDRESS
-        message
-            .attributes
-            .push(AddressAttribute::Local(std::net::IpAddr::V4(address)));
-
-        // set the IFA_BROADCAST address as well
-        if cidr_prefix == 32 {
             message
                 .attributes
-                .push(AddressAttribute::Broadcast(address));
-        } else {
-            let ip_addr = u32::from(address);
-            let brd = Ipv4Addr::from((0xffff_ffff_u32) >> u32::from(cidr_prefix) | ip_addr);
-            message.attributes.push(AddressAttribute::Broadcast(brd));
-        };
+                .push(AddressAttribute::Address(std::net::IpAddr::V4(address)));
 
-        send_netlink_req_and_wait_one_resp::<RouteNetlinkMessage>(
-            RouteNetlinkMessage::NewAddress(message),
-            false,
-        )?;
-        update_overlay_source_rule(address, false)
+            // for IPv4 the IFA_LOCAL address can be set to the same value as
+            // IFA_ADDRESS
+            message
+                .attributes
+                .push(AddressAttribute::Local(std::net::IpAddr::V4(address)));
+
+            // set the IFA_BROADCAST address as well
+            if cidr_prefix == 32 {
+                message
+                    .attributes
+                    .push(AddressAttribute::Broadcast(address));
+            } else {
+                let ip_addr = u32::from(address);
+                let brd = Ipv4Addr::from((0xffff_ffff_u32) >> u32::from(cidr_prefix) | ip_addr);
+                message.attributes.push(AddressAttribute::Broadcast(brd));
+            };
+
+            send_netlink_req_and_wait_one_resp::<RouteNetlinkMessage>(
+                RouteNetlinkMessage::NewAddress(message),
+                false,
+            )?;
+            update_overlay_source_rule(address, false)
+        })
+        .await
     }
 
     async fn set_link_status(&self, name: &str, up: bool) -> Result<(), Error> {
-        let mut flags = Self::get_flags(name)?;
-        flags.set(InterfaceFlags::IFF_UP, up);
-        Self::set_flags(name, flags)?;
-        Ok(())
+        let name = name.to_owned();
+        run_blocking(move || {
+            let mut flags = Self::get_flags(&name)?;
+            flags.set(InterfaceFlags::IFF_UP, up);
+            Self::set_flags(&name, flags)?;
+            Ok(())
+        })
+        .await
     }
 
     async fn remove_ip(&self, name: &str, ip: Option<Ipv4Inet>) -> Result<(), Error> {
-        if let Some(ip) = ip {
-            let prefix_len = Self::get_prefix_len(name, ip.address())?;
-            Self::remove_one_ip(name, ip.address(), prefix_len)?;
-            update_overlay_source_rule(ip.address(), true)?;
-        } else {
-            let addrs = Self::list_addresses(name)?;
-            for addr in addrs {
-                if let IpAddr::V4(ipv4) = addr.address() {
-                    Self::remove_one_ip(name, ipv4, addr.network_length())?;
-                    update_overlay_source_rule(ipv4, true)?;
+        let name = name.to_owned();
+        run_blocking(move || {
+            if let Some(ip) = ip {
+                let prefix_len = Self::get_prefix_len(&name, ip.address())?;
+                Self::remove_one_ip(&name, ip.address(), prefix_len)?;
+                update_overlay_source_rule(ip.address(), true)?;
+            } else {
+                let addrs = Self::list_addresses(&name)?;
+                let mut removed_ipv4s = Vec::new();
+                for addr in addrs {
+                    if let IpAddr::V4(ipv4) = addr.address() {
+                        if let Err(err) = Self::remove_one_ip(&name, ipv4, addr.network_length()) {
+                            let _ = remove_overlay_source_rules(&removed_ipv4s);
+                            return Err(err);
+                        }
+                        removed_ipv4s.push(ipv4);
+                    }
                 }
+                remove_overlay_source_rules(&removed_ipv4s)?;
             }
-        }
 
-        Ok(())
+            Ok(())
+        })
+        .await
     }
 
     async fn set_mtu(&self, name: &str, mtu: u32) -> Result<(), Error> {
-        Self::mtu_op(name, SIOCSIFMTU, mtu as libc::c_int)?;
-
-        Ok(())
+        let name = name.to_owned();
+        run_blocking(move || {
+            Self::mtu_op(&name, SIOCSIFMTU, mtu as libc::c_int)?;
+            Ok(())
+        })
+        .await
     }
 
     async fn add_ipv6_ip(
@@ -774,38 +867,46 @@ impl IfConfiguerTrait for NetlinkIfConfiger {
         address: std::net::Ipv6Addr,
         cidr_prefix: u8,
     ) -> Result<(), Error> {
-        let mut message = AddressMessage::default();
+        let name = name.to_owned();
+        run_blocking(move || {
+            let mut message = AddressMessage::default();
 
-        message.header.prefix_len = cidr_prefix;
-        message.header.index = NetlinkIfConfiger::get_interface_index(name)?;
-        message.header.family = AddressFamily::Inet6;
+            message.header.prefix_len = cidr_prefix;
+            message.header.index = NetlinkIfConfiger::get_interface_index(&name)?;
+            message.header.family = AddressFamily::Inet6;
 
-        message
-            .attributes
-            .push(AddressAttribute::Address(std::net::IpAddr::V6(address)));
+            message
+                .attributes
+                .push(AddressAttribute::Address(std::net::IpAddr::V6(address)));
 
-        // For IPv6, we don't need IFA_LOCAL or IFA_BROADCAST
-        send_netlink_req_and_wait_one_resp::<RouteNetlinkMessage>(
-            RouteNetlinkMessage::NewAddress(message),
-            false,
-        )
+            // For IPv6, we don't need IFA_LOCAL or IFA_BROADCAST
+            send_netlink_req_and_wait_one_resp::<RouteNetlinkMessage>(
+                RouteNetlinkMessage::NewAddress(message),
+                false,
+            )
+        })
+        .await
     }
 
     async fn remove_ipv6(&self, name: &str, ip: Option<Ipv6Inet>) -> Result<(), Error> {
-        if let Some(ipv6) = ip {
-            let prefix_len = Self::get_prefix_len_ipv6(name, ipv6.address())?;
-            Self::remove_one_ipv6(name, ipv6.address(), prefix_len)?;
-        } else {
-            let addrs = Self::list_addresses(name)?;
-            for addr in addrs {
-                if let IpAddr::V6(ipv6) = addr.address() {
-                    let prefix_len = addr.network_length();
-                    Self::remove_one_ipv6(name, ipv6, prefix_len)?;
+        let name = name.to_owned();
+        run_blocking(move || {
+            if let Some(ipv6) = ip {
+                let prefix_len = Self::get_prefix_len_ipv6(&name, ipv6.address())?;
+                Self::remove_one_ipv6(&name, ipv6.address(), prefix_len)?;
+            } else {
+                let addrs = Self::list_addresses(&name)?;
+                for addr in addrs {
+                    if let IpAddr::V6(ipv6) = addr.address() {
+                        let prefix_len = addr.network_length();
+                        Self::remove_one_ipv6(&name, ipv6, prefix_len)?;
+                    }
                 }
             }
-        }
 
-        Ok(())
+            Ok(())
+        })
+        .await
     }
 
     async fn add_ipv6_route(
@@ -815,32 +916,36 @@ impl IfConfiguerTrait for NetlinkIfConfiger {
         cidr_prefix: u8,
         cost: Option<i32>,
     ) -> Result<(), Error> {
-        let mut message = RouteMessage::default();
+        let name = name.to_owned();
+        run_blocking(move || {
+            let mut message = RouteMessage::default();
 
-        message.header.address_family = AddressFamily::Inet6;
-        message.header.destination_prefix_length = cidr_prefix;
-        message.header.table = RouteHeader::RT_TABLE_MAIN;
-        message.header.protocol = RouteProtocol::Static;
-        message.header.scope = RouteScope::Universe;
-        message.header.kind = RouteType::Unicast;
+            message.header.address_family = AddressFamily::Inet6;
+            message.header.destination_prefix_length = cidr_prefix;
+            message.header.table = RouteHeader::RT_TABLE_MAIN;
+            message.header.protocol = RouteProtocol::Static;
+            message.header.scope = RouteScope::Universe;
+            message.header.kind = RouteType::Unicast;
 
-        message
-            .attributes
-            .push(RouteAttribute::Priority(cost.unwrap_or(65535) as u32));
-
-        message
-            .attributes
-            .push(RouteAttribute::Oif(NetlinkIfConfiger::get_interface_index(
-                name,
-            )?));
-
-        if cidr_prefix != 0 {
             message
                 .attributes
-                .push(RouteAttribute::Destination(RouteAddress::Inet6(address)));
-        }
+                .push(RouteAttribute::Priority(cost.unwrap_or(65535) as u32));
 
-        send_netlink_req_and_wait_one_resp(RouteNetlinkMessage::NewRoute(message), false)
+            message
+                .attributes
+                .push(RouteAttribute::Oif(NetlinkIfConfiger::get_interface_index(
+                    &name,
+                )?));
+
+            if cidr_prefix != 0 {
+                message
+                    .attributes
+                    .push(RouteAttribute::Destination(RouteAddress::Inet6(address)));
+            }
+
+            send_netlink_req_and_wait_one_resp(RouteNetlinkMessage::NewRoute(message), false)
+        })
+        .await
     }
 
     async fn remove_ipv6_route(
@@ -849,20 +954,24 @@ impl IfConfiguerTrait for NetlinkIfConfiger {
         address: std::net::Ipv6Addr,
         cidr_prefix: u8,
     ) -> Result<(), Error> {
-        let routes = Self::list_route_messages(AddressFamily::Inet6)?;
-        let ifidx = NetlinkIfConfiger::get_interface_index(name)?;
+        let name = name.to_owned();
+        run_blocking(move || {
+            let routes = Self::list_route_messages(AddressFamily::Inet6)?;
+            let ifidx = NetlinkIfConfiger::get_interface_index(&name)?;
 
-        for msg in routes {
-            let other_route = RouteIdentity::from(&msg);
-            if other_route.destination == std::net::IpAddr::V6(address)
-                && other_route.prefix == cidr_prefix
-                && other_route.ifindex == Some(ifidx)
-            {
-                send_netlink_req_and_wait_one_resp(RouteNetlinkMessage::DelRoute(msg), true)?;
-                return Ok(());
+            for msg in routes {
+                let other_route = RouteIdentity::from(&msg);
+                if other_route.destination == std::net::IpAddr::V6(address)
+                    && other_route.prefix == cidr_prefix
+                    && other_route.ifindex == Some(ifidx)
+                {
+                    send_netlink_req_and_wait_one_resp(RouteNetlinkMessage::DelRoute(msg), true)?;
+                    return Ok(());
+                }
             }
-        }
 
-        Ok(())
+            Ok(())
+        })
+        .await
     }
 }

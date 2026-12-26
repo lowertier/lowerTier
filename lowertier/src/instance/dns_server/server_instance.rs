@@ -656,10 +656,19 @@ impl MagicDnsServerInstance {
     }
 
     pub async fn clean_env(&self) {
-        if let Some(configer) = &self.data.system_config {
-            let ret = configer.close();
-            if let Err(e) = ret {
-                tracing::error!("Failed to close system config: {:?}", e);
+        if self.data.system_config.is_some() {
+            let data_clone = self.data.clone();
+            let close_ret = tokio::task::spawn_blocking(move || {
+                data_clone
+                    .system_config
+                    .as_ref()
+                    .map(|configer| configer.close())
+            })
+            .await;
+            match close_ret {
+                Ok(Some(Err(e))) => tracing::error!("Failed to close system config: {:?}", e),
+                Err(e) => tracing::error!("Failed to join system config close task: {:?}", e),
+                _ => {}
             }
             if !self.tun_inet.contains(&self.data.fake_ip)
                 && let Some(tun_dev_name) = &self.data.tun_dev

@@ -35,6 +35,7 @@ pub mod mpsc;
 pub mod packet_def;
 pub(crate) mod queue_feedback;
 pub mod ring;
+pub(crate) mod sni_passthrough;
 pub mod stats;
 pub mod stream_proxy;
 pub mod tcp;

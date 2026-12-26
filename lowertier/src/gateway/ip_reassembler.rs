@@ -195,9 +195,11 @@ impl IpReassembler {
     }
 
     pub fn remove_expired_packets(&self) {
+        if self.packets.is_empty() {
+            return;
+        }
         let timeout = self.timeout;
         self.packets.retain(|_, v| v.timestamp.elapsed() <= timeout);
-        self.packets.shrink_to_fit();
     }
 }
 

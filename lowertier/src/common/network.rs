@@ -310,6 +310,9 @@ pub async fn local_ipv6() -> std::io::Result<std::net::Ipv6Addr> {
 
 pub struct IPCollector {
     cached_ip_list: Arc<RwLock<GetIpListResponse>>,
+    cached_inventory: Arc<
+        RwLock<Option<(std::time::Instant, u64, Vec<crate::proto::api::instance::NetworkInterfaceInfo>)>>,
+    >,
     collect_ip_task: Mutex<JoinSet<()>>,
     net_ns: NetNS,
     stun_info_collector: Arc<Box<dyn StunInfoCollectorTrait>>,
@@ -342,11 +345,18 @@ impl IPCollector {
     pub(crate) async fn collect_interface_inventory(
         &self,
     ) -> Vec<crate::proto::api::instance::NetworkInterfaceInfo> {
+        let current_epoch = self.policy_epoch.load(Ordering::Acquire);
+        {
+            let guard = self.cached_inventory.read().await;
+            if let Some((fetched_at, epoch, items)) = guard.as_ref()
+                && *epoch == current_epoch
+                && fetched_at.elapsed() < std::time::Duration::from_secs(5)
+            {
+                return items.clone();
+            }
+        }
         let interfaces = Self::collect_interfaces(self.net_ns.clone(), true).await;
-        let (default_v4, default_v6) = {
-            let _g = self.net_ns.guard();
-            (local_ipv4().await.ok(), local_ipv6().await.ok())
-        };
+        let (default_v4, default_v6) = Self::detect_default_local_ips(self.net_ns.clone()).await;
         let mut items = Vec::new();
         for iface in interfaces {
             let mut v4s = Vec::new();
@@ -401,6 +411,8 @@ impl IPCollector {
                 .cmp(&a.is_default)
                 .then_with(|| a.name.cmp(&b.name))
         });
+        *self.cached_inventory.write().await =
+            Some((std::time::Instant::now(), current_epoch, items.clone()));
         items
     }
 
@@ -411,6 +423,7 @@ impl IPCollector {
     ) -> Self {
         Self {
             cached_ip_list: Arc::new(RwLock::new(GetIpListResponse::default())),
+            cached_inventory: Arc::new(RwLock::new(None)),
             collect_ip_task: Mutex::new(JoinSet::new()),
             net_ns,
             stun_info_collector: Arc::new(Box::new(stun_info_collector)),
@@ -527,26 +540,72 @@ impl IPCollector {
         self.cached_ip_list.read().await.deref().clone()
     }
 
-    pub async fn collect_interfaces(net_ns: NetNS, filter: bool) -> Vec<NetworkInterface> {
-        let _g = net_ns.guard();
-        #[cfg(target_os = "windows")]
-        let ifaces = Self::collect_interfaces_windows();
-        #[cfg(not(target_os = "windows"))]
-        let ifaces = pnet::datalink::interfaces();
-        let mut ret = vec![];
+    async fn collect_raw_interfaces(net_ns: NetNS) -> Vec<NetworkInterface> {
+        tokio::task::spawn_blocking(move || {
+            let _g = net_ns.guard();
+            #[cfg(target_os = "windows")]
+            {
+                Self::collect_interfaces_windows()
+            }
+            #[cfg(not(target_os = "windows"))]
+            {
+                pnet::datalink::interfaces()
+            }
+        })
+        .await
+        .unwrap_or_default()
+    }
+
+    async fn detect_default_local_ips(
+        net_ns: NetNS,
+    ) -> (Option<std::net::Ipv4Addr>, Option<std::net::Ipv6Addr>) {
+        tokio::task::spawn_blocking(move || {
+            let _g = net_ns.guard();
+            let v4 = std::net::UdpSocket::bind("0.0.0.0:0")
+                .and_then(|s| {
+                    s.connect("8.8.8.8:80")?;
+                    s.local_addr()
+                })
+                .ok()
+                .and_then(|addr| match addr.ip() {
+                    IpAddr::V4(ip) => Some(ip),
+                    IpAddr::V6(_) => None,
+                });
+            let v6 = std::net::UdpSocket::bind("[::]:0")
+                .and_then(|s| {
+                    s.connect("[2001:4860:4860:0000:0000:0000:0000:8888]:80")?;
+                    s.local_addr()
+                })
+                .ok()
+                .and_then(|addr| match addr.ip() {
+                    IpAddr::V6(ip) => Some(ip),
+                    IpAddr::V4(_) => None,
+                });
+            (v4, v6)
+        })
+        .await
+        .unwrap_or((None, None))
+    }
+
+    async fn filter_interfaces(ifaces: &[NetworkInterface]) -> Vec<NetworkInterface> {
+        let mut ret = Vec::with_capacity(ifaces.len());
         for iface in ifaces {
             let f = InterfaceFilter {
                 iface: iface.clone(),
             };
-
-            if filter && !f.filter_iface().await {
-                continue;
+            if f.filter_iface().await {
+                ret.push(iface.clone());
             }
-
-            ret.push(iface);
         }
-
         ret
+    }
+
+    pub async fn collect_interfaces(net_ns: NetNS, filter: bool) -> Vec<NetworkInterface> {
+        let ifaces = Self::collect_raw_interfaces(net_ns).await;
+        if !filter {
+            return ifaces;
+        }
+        Self::filter_interfaces(&ifaces).await
     }
 
     #[cfg(target_os = "windows")]
@@ -636,39 +695,32 @@ impl IPCollector {
     ) -> GetIpListResponse {
         let mut ret = GetIpListResponse::default();
 
-        let ipv4_interfaces = Self::collect_interfaces(net_ns.clone(), true).await;
-        let all_interfaces = Self::collect_interfaces(net_ns.clone(), false).await;
-        // When the user explicitly ranked outgoing interfaces via `underlay.interfaces`,
-        // inspect all host interfaces (so explicitly selected virtual/VLAN/PPP links work)
-        // and strictly preserve their exact configured rank order.
-        let v4_source_ifaces = if policy.allowed_interfaces().is_empty() {
-            &ipv4_interfaces
+        // Enumerate OS interfaces once; apply the IPv4 interface filter only
+        // when `underlay.interfaces` is unset (otherwise preserve exact user rank).
+        let all_interfaces = Self::collect_raw_interfaces(net_ns.clone()).await;
+        let filtered_v4_interfaces = if policy.allowed_interfaces().is_empty() {
+            Some(Self::filter_interfaces(&all_interfaces).await)
         } else {
-            &all_interfaces
+            None
         };
+        let v4_source_ifaces = filtered_v4_interfaces
+            .as_deref()
+            .unwrap_or(&all_interfaces);
         let (mut ipv4, _) = allowed_interface_ips(v4_source_ifaces, &policy);
         let (_, mut ipv6) = allowed_interface_ips(&all_interfaces, &policy);
 
         if policy.allowed_interfaces().is_empty() {
-            let _g = net_ns.guard();
-            let default_v4 = match local_ipv4().await {
-                Ok(v4_addr) => {
-                    tracing::trace!("got local ipv4: {}", v4_addr);
-                    fallback_source_allowed(v4_addr.into(), &all_interfaces, &policy)
-                        .then_some(v4_addr)
-                }
-                Err(_) => None,
-            };
+            let (raw_v4, raw_v6) = Self::detect_default_local_ips(net_ns).await;
+            let default_v4 = raw_v4.filter(|v4_addr| {
+                tracing::trace!("got local ipv4: {}", v4_addr);
+                fallback_source_allowed((*v4_addr).into(), &all_interfaces, &policy)
+            });
             prioritize_default_source(&mut ipv4, default_v4);
 
-            let default_v6 = match local_ipv6().await {
-                Ok(v6_addr) => {
-                    tracing::trace!("got local ipv6: {}", v6_addr);
-                    fallback_source_allowed(v6_addr.into(), &all_interfaces, &policy)
-                        .then_some(v6_addr)
-                }
-                Err(_) => None,
-            };
+            let default_v6 = raw_v6.filter(|v6_addr| {
+                tracing::trace!("got local ipv6: {}", v6_addr);
+                fallback_source_allowed((*v6_addr).into(), &all_interfaces, &policy)
+            });
             prioritize_default_source(&mut ipv6, default_v6);
         }
 

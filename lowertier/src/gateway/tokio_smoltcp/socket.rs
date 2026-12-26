@@ -166,26 +166,64 @@ impl AsyncRead for TcpStream {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        let mut socket = self.reactor.get_socket::<tcp::Socket>(*self.handle);
-        if !socket.may_recv() {
-            return Poll::Ready(Ok(()));
-        }
-        if socket.can_recv() {
+        let (read, smoothed_rtt, recv_capacity, recv_capacity_limit) = {
+            let mut socket = self.reactor.get_socket::<tcp::Socket>(*self.handle);
+            if !socket.may_recv() {
+                return Poll::Ready(Ok(()));
+            }
+            if !socket.can_recv() {
+                socket.register_recv_waker(cx.waker());
+                return Poll::Pending;
+            }
+            let to_read = socket.recv_queue().min(buf.remaining());
             let read = socket
-                .recv_slice(buf.initialize_unfilled())
+                .recv_slice(buf.initialize_unfilled_to(to_read))
                 .map_err(map_err)?;
-            self.handle
-                .2
-                .as_ref()
-                .unwrap()
-                .lock()
-                .received(&mut socket, read);
-            self.reactor.notify();
-            buf.advance(read);
-            return Poll::Ready(Ok(()));
+            (
+                read,
+                socket.smoothed_rtt(),
+                socket.recv_capacity(),
+                socket.recv_capacity_limit(),
+            )
+        };
+
+        let buffers = self.handle.2.as_ref().unwrap();
+        let growth = buffers.lock().plan_recv_growth(
+            smoothed_rtt,
+            recv_capacity,
+            recv_capacity_limit,
+            read,
+        );
+        if let Some(plan) = growth {
+            let mut storage = Some(vec![0; plan.target]);
+            let grown = {
+                let mut socket = self.reactor.get_socket::<tcp::Socket>(*self.handle);
+                if plan.target > socket.recv_capacity()
+                    && plan.target <= socket.recv_capacity_limit()
+                {
+                    tracing::debug!(
+                        target: "CORE::TCP_BUFFER",
+                        direction = "receive",
+                        old_bytes = socket.recv_capacity(),
+                        new_bytes = plan.target,
+                        rtt_us = plan.rtt.as_micros(),
+                        "TCP buffer growth"
+                    );
+                    socket.grow_recv_buffer(storage.take().unwrap());
+                    true
+                } else {
+                    false
+                }
+            };
+            drop(storage);
+            if grown {
+                buffers.lock().commit_recv_growth(plan.permit);
+            }
         }
-        socket.register_recv_waker(cx.waker());
-        Poll::Pending
+
+        self.reactor.notify();
+        buf.advance(read);
+        Poll::Ready(Ok(()))
     }
 }
 
@@ -195,18 +233,50 @@ impl AsyncWrite for TcpStream {
         cx: &mut Context<'_>,
         buf: &[u8],
     ) -> Poll<Result<usize, io::Error>> {
-        let mut socket = self.reactor.get_socket::<tcp::Socket>(*self.handle);
-        if !socket.may_send() {
-            return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+        let (written, smoothed_rtt, send_capacity) = {
+            let mut socket = self.reactor.get_socket::<tcp::Socket>(*self.handle);
+            if !socket.may_send() {
+                return Poll::Ready(Err(io::ErrorKind::BrokenPipe.into()));
+            }
+            if !socket.can_send() {
+                socket.register_send_waker(cx.waker());
+                return Poll::Pending;
+            }
+            let written = socket.send_slice(buf).map_err(map_err)?;
+            (written, socket.smoothed_rtt(), socket.send_capacity())
+        };
+
+        let buffers = self.handle.2.as_ref().unwrap();
+        let growth = buffers
+            .lock()
+            .plan_send_growth(smoothed_rtt, send_capacity, written);
+        if let Some(plan) = growth {
+            let mut storage = Some(vec![0; plan.target]);
+            let grown = {
+                let mut socket = self.reactor.get_socket::<tcp::Socket>(*self.handle);
+                if plan.target > socket.send_capacity() {
+                    tracing::debug!(
+                        target: "CORE::TCP_BUFFER",
+                        direction = "send",
+                        old_bytes = socket.send_capacity(),
+                        new_bytes = plan.target,
+                        rtt_us = plan.rtt.as_micros(),
+                        "TCP buffer growth"
+                    );
+                    socket.grow_send_buffer(storage.take().unwrap());
+                    true
+                } else {
+                    false
+                }
+            };
+            drop(storage);
+            if grown {
+                buffers.lock().commit_send_growth(plan.permit);
+            }
         }
-        if socket.can_send() {
-            let r = socket.send_slice(buf).map_err(map_err)?;
-            self.handle.2.as_ref().unwrap().lock().sent(&mut socket, r);
-            self.reactor.notify();
-            return Poll::Ready(Ok(r));
-        }
-        socket.register_send_waker(cx.waker());
-        Poll::Pending
+
+        self.reactor.notify();
+        Poll::Ready(Ok(written))
     }
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), io::Error>> {
         let mut socket = self.reactor.get_socket::<tcp::Socket>(*self.handle);
