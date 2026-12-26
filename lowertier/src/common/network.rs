@@ -37,6 +37,33 @@ pub(crate) fn local_mapped_addrs(
         .filter(move |mapped| mapped.ip() == local.ip() && mapped.port() != 0 && *mapped != local)
 }
 
+fn apply_explicit_bind_addrs<T: Copy + PartialEq + Into<IpAddr>>(
+    detected: Vec<T>,
+    explicit: &[T],
+    interfaces: &[NetworkInterface],
+    policy: &UnderlayPolicy,
+) -> Vec<T> {
+    if explicit.is_empty() {
+        return detected;
+    }
+    let mut ranked = Vec::with_capacity(explicit.len());
+    for &target in explicit {
+        let target_ip: IpAddr = target.into();
+        if detected.contains(&target) {
+            ranked.push(target);
+        } else if policy.allowed_interfaces().is_empty()
+            && !interfaces
+                .iter()
+                .any(|iface| iface.ips.iter().any(|net| net.ip() == target_ip))
+        {
+            // Keep manually configured bind IPs not belonging to a denied interface
+            // (e.g. aliases or pre-configured addresses).
+            ranked.push(target);
+        }
+    }
+    ranked
+}
+
 fn allowed_interface_ips(
     interfaces: &[NetworkInterface],
     policy: &UnderlayPolicy,
@@ -94,45 +121,8 @@ fn allowed_interface_ips(
         }
     }
 
-    if !policy.allowed_ipv4_addrs().is_empty() {
-        let mut ranked_v4 = Vec::with_capacity(policy.allowed_ipv4_addrs().len());
-        for &target in policy.allowed_ipv4_addrs() {
-            if ipv4.contains(&target) {
-                ranked_v4.push(target);
-            } else if policy.allowed_interfaces().is_empty()
-                && !interfaces.iter().any(|iface| {
-                    iface
-                        .ips
-                        .iter()
-                        .any(|net| net.ip() == IpAddr::V4(target))
-                })
-            {
-                // Keep manually configured bind IPs not belonging to a denied interface
-                // (e.g. aliases or pre-configured addresses).
-                ranked_v4.push(target);
-            }
-        }
-        ipv4 = ranked_v4;
-    }
-
-    if !policy.allowed_ipv6_addrs().is_empty() {
-        let mut ranked_v6 = Vec::with_capacity(policy.allowed_ipv6_addrs().len());
-        for &target in policy.allowed_ipv6_addrs() {
-            if ipv6.contains(&target) {
-                ranked_v6.push(target);
-            } else if policy.allowed_interfaces().is_empty()
-                && !interfaces.iter().any(|iface| {
-                    iface
-                        .ips
-                        .iter()
-                        .any(|net| net.ip() == IpAddr::V6(target))
-                })
-            {
-                ranked_v6.push(target);
-            }
-        }
-        ipv6 = ranked_v6;
-    }
+    let ipv4 = apply_explicit_bind_addrs(ipv4, policy.allowed_ipv4_addrs(), interfaces, policy);
+    let ipv6 = apply_explicit_bind_addrs(ipv6, policy.allowed_ipv6_addrs(), interfaces, policy);
 
     (ipv4, ipv6)
 }
@@ -771,11 +761,13 @@ impl IPCollector {
         } else {
             None
         };
-        let v4_source_ifaces = filtered_v4_interfaces
-            .as_deref()
-            .unwrap_or(&all_interfaces);
-        let (mut ipv4, _) = allowed_interface_ips(v4_source_ifaces, &policy);
-        let (_, mut ipv6) = allowed_interface_ips(&all_interfaces, &policy);
+        let (mut ipv4, mut ipv6) = if let Some(filtered_v4) = filtered_v4_interfaces.as_deref() {
+            let (v4, _) = allowed_interface_ips(filtered_v4, &policy);
+            let (_, v6) = allowed_interface_ips(&all_interfaces, &policy);
+            (v4, v6)
+        } else {
+            allowed_interface_ips(&all_interfaces, &policy)
+        };
 
         if auto_v4 || auto_v6 {
             let (raw_v4, raw_v6) = Self::detect_default_local_ips(net_ns).await;
@@ -903,7 +895,7 @@ mod tests {
         ];
 
         // Single interface selection excludes all others.
-        let single = UnderlayPolicy::with_allowed(&["en0".into()], &[], &[]).unwrap();
+        let single = UnderlayPolicy::with_rules(&["en0".into()], &[], &[], &[]).unwrap();
         assert_eq!(
             allowed_interface_ips(&interfaces, &single).0,
             vec![Ipv4Addr::new(10, 44, 0, 18)]
@@ -911,7 +903,7 @@ mod tests {
 
         // Multiple ranked interfaces strictly follow user rank order, excluding unselected ones.
         let ranked =
-            UnderlayPolicy::with_allowed(&["en1".into(), "pppoe0".into()], &[], &[]).unwrap();
+            UnderlayPolicy::with_rules(&["en1".into(), "pppoe0".into()], &[], &[], &[]).unwrap();
         assert_eq!(
             allowed_interface_ips(&interfaces, &ranked).0,
             vec![

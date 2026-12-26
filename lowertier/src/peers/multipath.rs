@@ -461,9 +461,61 @@ const DIRECT_FLOW_ACTIVE_WINDOW: Duration = Duration::from_secs(2);
 const DIRECT_AUTO_QUEUE_PRESSURE_BYTES: usize = 256 * 1024;
 const DIRECT_LATENCY_SLACK_US: u64 = 25_000;
 const DIRECT_AUTO_LATENCY_SLACK_US: u64 = 5_000;
-const DIRECT_LATENCY_BUCKET_US: u32 = 10_000;
+pub(crate) const DIRECT_LATENCY_BUCKET_US: u32 = 10_000;
 pub(crate) const DIRECT_DEGRADED_LOSS_PPM: u32 = 300_000;
 const DIRECT_PRIMARY_RTT_PENALTY_SLACK_US: u64 = 20_000;
+
+pub(crate) fn direct_primary_rtt_ceiling_us(min_healthy_lat_us: u64) -> u64 {
+    if min_healthy_lat_us > 0 && min_healthy_lat_us < u64::MAX {
+        min_healthy_lat_us
+            .saturating_mul(3)
+            .saturating_div(2)
+            .saturating_add(DIRECT_PRIMARY_RTT_PENALTY_SLACK_US)
+    } else {
+        u64::MAX
+    }
+}
+
+#[derive(Clone, Copy)]
+struct DirectCandidateSummary {
+    any_healthy: bool,
+    any_unsaturated: bool,
+    min_healthy_lat: u64,
+    max_speed: u64,
+    all_healthy_have_speed: bool,
+}
+
+fn summarize_direct_candidates(slice: &[DirectConnCandidate]) -> DirectCandidateSummary {
+    let any_healthy = slice.iter().any(|c| c.loss_ppm < DIRECT_DEGRADED_LOSS_PPM);
+    let any_unsaturated = slice
+        .iter()
+        .any(|c| !c.saturated && (!any_healthy || c.loss_ppm < DIRECT_DEGRADED_LOSS_PPM));
+    let mut min_healthy_lat = u64::MAX;
+    let mut max_speed = 0_u64;
+    let mut all_healthy_have_speed = true;
+    for c in slice {
+        if any_healthy && c.loss_ppm >= DIRECT_DEGRADED_LOSS_PPM {
+            continue;
+        }
+        if any_unsaturated && c.saturated {
+            continue;
+        }
+        if c.latency_us > 0 {
+            min_healthy_lat = min_healthy_lat.min(u64::from(c.latency_us));
+        }
+        max_speed = max_speed.max(c.speed_bps);
+        if c.speed_bps == 0 {
+            all_healthy_have_speed = false;
+        }
+    }
+    DirectCandidateSummary {
+        any_healthy,
+        any_unsaturated,
+        min_healthy_lat,
+        max_speed,
+        all_healthy_have_speed,
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub struct DirectConnCandidate {
@@ -515,39 +567,11 @@ impl DirectMultipathScheduler {
         }
     }
 
-    fn best_primary_index(candidates: &[DirectConnCandidate], count: usize) -> usize {
-        let slice = &candidates[..count];
-        let any_healthy = slice.iter().any(|c| c.loss_ppm < DIRECT_DEGRADED_LOSS_PPM);
-        let any_unsaturated = slice
-            .iter()
-            .any(|c| !c.saturated && (!any_healthy || c.loss_ppm < DIRECT_DEGRADED_LOSS_PPM));
-        let mut min_healthy_lat = u64::MAX;
-        for c in slice {
-            if any_healthy && c.loss_ppm >= DIRECT_DEGRADED_LOSS_PPM {
-                continue;
-            }
-            if any_unsaturated && c.saturated {
-                continue;
-            }
-            if c.latency_us > 0 {
-                min_healthy_lat = min_healthy_lat.min(u64::from(c.latency_us));
-            }
-        }
-        let rtt_penalty_ceiling = if min_healthy_lat < u64::MAX {
-            min_healthy_lat
-                .saturating_mul(3)
-                .saturating_div(2)
-                .saturating_add(DIRECT_PRIMARY_RTT_PENALTY_SLACK_US)
-        } else {
-            u64::MAX
-        };
-        let all_healthy_have_speed = slice
-            .iter()
-            .filter(|c| {
-                (!any_healthy || c.loss_ppm < DIRECT_DEGRADED_LOSS_PPM)
-                    && (!any_unsaturated || !c.saturated)
-            })
-            .all(|c| c.speed_bps > 0);
+    fn best_primary_index(
+        slice: &[DirectConnCandidate],
+        summary: DirectCandidateSummary,
+    ) -> usize {
+        let rtt_penalty_ceiling = direct_primary_rtt_ceiling_us(summary.min_healthy_lat);
 
         let mut best_idx = 0;
         let mut best_key = (
@@ -564,11 +588,11 @@ impl DirectMultipathScheduler {
             PeerConnId::nil(),
         );
         for (i, c) in slice.iter().enumerate() {
-            let is_degraded = any_healthy && c.loss_ppm >= DIRECT_DEGRADED_LOSS_PPM;
-            let is_saturated = any_unsaturated && c.saturated;
+            let is_degraded = summary.any_healthy && c.loss_ppm >= DIRECT_DEGRADED_LOSS_PPM;
+            let is_saturated = summary.any_unsaturated && c.saturated;
             let is_much_slower_rtt =
                 c.latency_us > 0 && u64::from(c.latency_us) > rtt_penalty_ceiling;
-            let speed_key = if all_healthy_have_speed {
+            let speed_key = if summary.all_healthy_have_speed {
                 c.speed_bps
             } else {
                 0
@@ -661,34 +685,18 @@ impl DirectMultipathScheduler {
             return 0;
         }
 
-        let primary_idx = Self::best_primary_index(candidates, count);
+        let slice = &candidates[..count];
+        let summary = summarize_direct_candidates(slice);
+        let primary_idx = Self::best_primary_index(slice, summary);
         if mode == DirectParallelMode::Off {
             return primary_idx;
         }
 
-        let primary = candidates[primary_idx];
-        let any_healthy = candidates
-            .iter()
-            .take(count)
-            .any(|c| c.loss_ppm < DIRECT_DEGRADED_LOSS_PPM);
-        let any_unsaturated = candidates
-            .iter()
-            .take(count)
-            .any(|c| !c.saturated && (!any_healthy || c.loss_ppm < DIRECT_DEGRADED_LOSS_PPM));
-        let mut min_lat = u64::MAX;
-        let mut max_speed = 0_u64;
-        for c in candidates.iter().take(count) {
-            if any_healthy && c.loss_ppm >= DIRECT_DEGRADED_LOSS_PPM {
-                continue;
-            }
-            if any_unsaturated && c.saturated {
-                continue;
-            }
-            if c.latency_us > 0 {
-                min_lat = min_lat.min(u64::from(c.latency_us));
-            }
-            max_speed = max_speed.max(c.speed_bps);
-        }
+        let primary = slice[primary_idx];
+        let any_healthy = summary.any_healthy;
+        let any_unsaturated = summary.any_unsaturated;
+        let min_lat = summary.min_healthy_lat;
+        let max_speed = summary.max_speed;
 
         let (lat_ceiling, speed_floor) = match mode {
             DirectParallelMode::Auto => (

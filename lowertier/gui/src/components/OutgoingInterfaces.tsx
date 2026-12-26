@@ -362,9 +362,10 @@ export default function OutgoingInterfaces(props: Props) {
     event.preventDefault();
     const name = customName().trim();
     if (!name) return;
-    commit(selectInterface(selected(), name));
+    const next = selectInterface(selected(), name);
+    commit(next);
     setCustomName("");
-    announce(`Added ${name} at rank ${selectInterface(selected(), name).length}.`, 120);
+    announce(`Added ${name} at rank ${next.length}.`, 120);
   };
 
   const ipsSummary = (info?: HostInterface) => {

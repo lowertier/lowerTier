@@ -316,91 +316,61 @@ impl Peer {
     }
 
     fn best_connection(&self, policy: NextHopPolicy) -> Option<ArcPeerConn> {
+        use crate::peers::multipath::{
+            DIRECT_DEGRADED_LOSS_PPM, DIRECT_LATENCY_BUCKET_US, direct_primary_rtt_ceiling_us,
+        };
         let now = std::time::Instant::now();
         let flags = self.global_ctx.flags_arc();
         let preferred_protocol = flags.default_protocol.as_str();
         let current_conn_id = self.default_conn_id.load();
         let (primary_v4, primary_v6) = self.global_ctx.get_ip_collector().primary_local_ips();
+        let use_speed = matches!(policy, NextHopPolicy::MaxGoodput | NextHopPolicy::LeastHop);
         let min_healthy_lat = self
             .conns
             .iter()
             .filter(|entry| {
                 !entry.value().is_closed()
-                    && entry.value().routing_loss_ppm()
-                        < crate::peers::multipath::DIRECT_DEGRADED_LOSS_PPM
+                    && entry.value().routing_loss_ppm() < DIRECT_DEGRADED_LOSS_PPM
             })
             .map(|entry| entry.value().effective_latency_us())
             .filter(|&lat| lat > 0)
             .min()
             .unwrap_or(0);
-        let rtt_ceiling = if min_healthy_lat > 0 {
-            u64::from(min_healthy_lat)
-                .saturating_mul(3)
-                .saturating_div(2)
-                .saturating_add(20_000)
-        } else {
-            u64::MAX
-        };
-        match policy {
-            NextHopPolicy::MaxGoodput | NextHopPolicy::LeastHop => self
-                .conns
-                .iter()
-                .filter(|entry| !entry.value().is_closed())
-                .min_by_key(|entry| {
-                    let conn = entry.value();
-                    let loss_ppm = conn.routing_loss_ppm();
-                    let degraded = loss_ppm >= crate::peers::multipath::DIRECT_DEGRADED_LOSS_PPM;
-                    let latency_us = conn.effective_latency_us();
-                    let much_slower_rtt = latency_us > 0 && u64::from(latency_us) > rtt_ceiling;
-                    let source_rank = Self::source_rank_for_conn(conn, primary_v4, primary_v6);
-                    let preferred_rank = Self::preferred_rank_for_conn(conn, preferred_protocol);
-                    let speed = conn
-                        .fresh_speed_sample(now)
-                        .filter(|sample| sample.delivery_bps > 0);
-                    (
-                        degraded,
-                        much_slower_rtt,
-                        source_rank,
-                        preferred_rank,
-                        speed.is_none(),
-                        std::cmp::Reverse(
-                            speed.map(|sample| sample.delivery_bps).unwrap_or_default(),
-                        ),
-                        latency_us == 0,
-                        latency_us / 10_000,
-                        loss_ppm / 5_000,
-                        latency_us,
-                        conn.get_conn_id() != current_conn_id,
-                        conn.get_conn_id(),
-                    )
-                })
-                .map(|entry| entry.value().clone()),
-            NextHopPolicy::LeastCost | NextHopPolicy::ControlHop => self
-                .conns
-                .iter()
-                .filter(|entry| !entry.value().is_closed())
-                .min_by_key(|entry| {
-                    let conn = entry.value();
-                    let loss_ppm = conn.routing_loss_ppm();
-                    let degraded = loss_ppm >= crate::peers::multipath::DIRECT_DEGRADED_LOSS_PPM;
-                    let latency_us = conn.effective_latency_us();
-                    let much_slower_rtt = latency_us > 0 && u64::from(latency_us) > rtt_ceiling;
-                    let source_rank = Self::source_rank_for_conn(conn, primary_v4, primary_v6);
-                    let preferred_rank = Self::preferred_rank_for_conn(conn, preferred_protocol);
-                    (
-                        degraded,
-                        much_slower_rtt,
-                        source_rank,
-                        preferred_rank,
-                        latency_us == 0,
-                        latency_us / 10_000,
-                        latency_us,
-                        conn.get_conn_id() != current_conn_id,
-                        conn.get_conn_id(),
-                    )
-                })
-                .map(|entry| entry.value().clone()),
-        }
+        let rtt_ceiling = direct_primary_rtt_ceiling_us(u64::from(min_healthy_lat));
+
+        self.conns
+            .iter()
+            .filter(|entry| !entry.value().is_closed())
+            .min_by_key(|entry| {
+                let conn = entry.value();
+                let loss_ppm = conn.routing_loss_ppm();
+                let degraded = loss_ppm >= DIRECT_DEGRADED_LOSS_PPM;
+                let latency_us = conn.effective_latency_us();
+                let much_slower_rtt = latency_us > 0 && u64::from(latency_us) > rtt_ceiling;
+                let source_rank = Self::source_rank_for_conn(conn, primary_v4, primary_v6);
+                let preferred_rank = Self::preferred_rank_for_conn(conn, preferred_protocol);
+                let speed = use_speed
+                    .then(|| {
+                        conn.fresh_speed_sample(now)
+                            .filter(|sample| sample.delivery_bps > 0)
+                    })
+                    .flatten();
+                (
+                    degraded,
+                    much_slower_rtt,
+                    source_rank,
+                    preferred_rank,
+                    use_speed && speed.is_none(),
+                    std::cmp::Reverse(speed.map_or(0, |sample| sample.delivery_bps)),
+                    latency_us == 0,
+                    latency_us / DIRECT_LATENCY_BUCKET_US,
+                    if use_speed { loss_ppm / 50_000 } else { 0 },
+                    latency_us,
+                    conn.get_conn_id() != current_conn_id,
+                    conn.get_conn_id(),
+                )
+            })
+            .map(|entry| entry.value().clone())
     }
 
     pub(crate) fn select_conn_for_flow(
@@ -505,8 +475,7 @@ impl Peer {
         let flags = self.global_ctx.flags_arc();
         let preferred_protocol = flags.default_protocol.as_str();
         let (primary_v4, primary_v6) = self.global_ctx.get_ip_collector().primary_local_ips();
-        let mut conns = SmallVec::<[ArcPeerConn; 8]>::new();
-        let mut candidates = SmallVec::<[DirectConnCandidate; 8]>::new();
+        let mut entries = SmallVec::<[(ArcPeerConn, DirectConnCandidate); 8]>::new();
         for entry in self.conns.iter() {
             let conn = entry.value();
             if conn.is_closed() {
@@ -519,8 +488,7 @@ impl Peer {
             let preferred_rank = Self::preferred_rank_for_conn(conn, preferred_protocol);
             let loss_ppm = conn.routing_loss_ppm();
             let source_rank = Self::source_rank_for_conn(conn, primary_v4, primary_v6);
-            conns.push(conn.clone());
-            candidates.push(DirectConnCandidate {
+            let candidate = DirectConnCandidate {
                 conn_id: conn.get_conn_id(),
                 queued_bytes: snap.queued_bytes,
                 drain_rate_bps: snap.drain_rate_bps,
@@ -530,15 +498,18 @@ impl Peer {
                 preferred_rank,
                 loss_ppm,
                 source_rank,
-            });
+            };
+            entries.push((conn.clone(), candidate));
         }
-        // Stable deterministic ordering by conn_id so flow assignments do not
-        // fluctuate across DashMap iterations.
-        let mut order: SmallVec<[usize; 8]> = (0..conns.len()).collect();
-        order.sort_unstable_by_key(|&i| candidates[i].conn_id);
-        let sorted_conns = order.iter().map(|&i| conns[i].clone()).collect();
-        let sorted_candidates = order.iter().map(|&i| candidates[i]).collect();
-        (sorted_conns, sorted_candidates)
+        // Stable deterministic ordering by conn_id in place (single Arc clone per conn).
+        entries.sort_unstable_by_key(|(_, candidate)| candidate.conn_id);
+        let mut conns = SmallVec::with_capacity(entries.len());
+        let mut candidates = SmallVec::with_capacity(entries.len());
+        for (conn, candidate) in entries {
+            conns.push(conn);
+            candidates.push(candidate);
+        }
+        (conns, candidates)
     }
 
     pub async fn send_msg(&self, mut msg: ZCPacket) -> Result<(), Error> {
@@ -584,12 +555,25 @@ impl Peer {
             let (conns, candidates) = self.collect_live_direct_candidates();
             if conns.len() > 1 {
                 let mut grouped: SmallVec<[(ArcPeerConn, PacketBatch); 4]> = SmallVec::new();
+                let mut last_choice: Option<(bool, NextHopPolicy, u64, PeerConnId)> = None;
                 for packet in batch {
                     let policy = Self::packet_connection_policy(&packet);
                     let flow_hash = packet
                         .flow_hash()
                         .unwrap_or_else(|| classify_packet_flow(&packet).hash);
-                    let chosen_conn = if self.packet_is_direct_multipath_data(&packet, &policy) {
+                    let is_multipath = self.packet_is_direct_multipath_data(&packet, &policy);
+                    if let Some((prev_mp, ref prev_policy, prev_hash, prev_conn_id)) = last_choice
+                        && prev_mp == is_multipath
+                        && *prev_policy == policy
+                        && prev_hash == flow_hash
+                        && let Some((_, target_batch)) = grouped
+                            .iter_mut()
+                            .find(|(c, _)| c.get_conn_id() == prev_conn_id)
+                    {
+                        let _ = target_batch.try_push(packet);
+                        continue;
+                    }
+                    let chosen_conn = if is_multipath {
                         let idx = self.direct_multipath.assign_flow(
                             &candidates,
                             flow_hash,
@@ -597,12 +581,15 @@ impl Peer {
                         );
                         conns[idx].clone()
                     } else {
-                        let Some(conn) = self.select_conn_via_flow_paths(policy, flow_hash) else {
+                        let Some(conn) =
+                            self.select_conn_via_flow_paths(policy.clone(), flow_hash)
+                        else {
                             return Err(Error::PeerNoConnectionError(self.peer_node_id));
                         };
                         conn
                     };
                     let conn_id = chosen_conn.get_conn_id();
+                    last_choice = Some((is_multipath, policy, flow_hash, conn_id));
                     if let Some((_, target_batch)) =
                         grouped.iter_mut().find(|(c, _)| c.get_conn_id() == conn_id)
                     {
@@ -626,7 +613,9 @@ impl Peer {
         }
         let first = batch.first().expect("a non-singleton batch is not empty");
         let policy = Self::packet_connection_policy(first);
-        let flow_hash = classify_packet_flow(first).hash;
+        let flow_hash = first
+            .flow_hash()
+            .unwrap_or_else(|| classify_packet_flow(first).hash);
         let Some(conn) = self.select_conn_for_flow(policy, flow_hash) else {
             return Err(Error::PeerNoConnectionError(self.peer_node_id));
         };

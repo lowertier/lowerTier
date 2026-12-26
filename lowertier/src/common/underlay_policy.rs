@@ -28,17 +28,17 @@ pub struct UnderlayPolicy {
     denied_cidrs: Vec<IpCidr>,
 }
 
+fn cidr_contains(cidr: &IpCidr, addr: IpAddr) -> bool {
+    match (cidr, addr) {
+        (IpCidr::V4(cidr), IpAddr::V4(addr)) => cidr.contains(&addr),
+        (IpCidr::V6(cidr), IpAddr::V6(addr)) => cidr.contains(&addr),
+        _ => false,
+    }
+}
+
 impl UnderlayPolicy {
     pub fn new(denied_interfaces: &[String], denied_cidrs: &[String]) -> Result<Self> {
         Self::with_rules(&[], &[], denied_interfaces, denied_cidrs)
-    }
-
-    pub fn with_allowed(
-        allowed_interfaces: &[String],
-        denied_interfaces: &[String],
-        denied_cidrs: &[String],
-    ) -> Result<Self> {
-        Self::with_rules(allowed_interfaces, &[], denied_interfaces, denied_cidrs)
     }
 
     pub fn with_rules(
@@ -102,11 +102,7 @@ impl UnderlayPolicy {
                 seen_addrs.insert(addr),
                 "duplicate underlay.addresses entry {addr}"
             );
-            if let Some(cidr) = denied_cidrs.iter().find(|cidr| match (cidr, addr) {
-                (IpCidr::V4(cidr), IpAddr::V4(addr)) => cidr.contains(&addr),
-                (IpCidr::V6(cidr), IpAddr::V6(addr)) => cidr.contains(&addr),
-                _ => false,
-            }) {
+            if let Some(cidr) = denied_cidrs.iter().find(|cidr| cidr_contains(cidr, addr)) {
                 anyhow::bail!(
                     "address {addr} in underlay.addresses matches underlay.deny_cidrs rule {cidr}"
                 );
@@ -228,11 +224,9 @@ impl UnderlayPolicy {
     }
 
     pub fn denied_ip_rule(&self, addr: IpAddr) -> Option<&IpCidr> {
-        self.denied_cidrs.iter().find(|cidr| match (cidr, addr) {
-            (IpCidr::V4(cidr), IpAddr::V4(addr)) => cidr.contains(&addr),
-            (IpCidr::V6(cidr), IpAddr::V6(addr)) => cidr.contains(&addr),
-            _ => false,
-        })
+        self.denied_cidrs
+            .iter()
+            .find(|cidr| cidr_contains(cidr, addr))
     }
 
     pub fn allows_local_endpoint(&self, interface: Option<&str>, addr: IpAddr) -> bool {
@@ -253,7 +247,7 @@ mod tests {
 
     #[test]
     fn allowed_interfaces_supports_single_multiple_and_ranked_selection() {
-        let single = UnderlayPolicy::with_allowed(&["en0".into()], &[], &[]).unwrap();
+        let single = UnderlayPolicy::with_rules(&["en0".into()], &[], &[], &[]).unwrap();
         assert!(single.is_active());
         assert!(!single.strict_deny_active());
         assert!(single.has_interface_rules());
@@ -265,16 +259,17 @@ mod tests {
         assert_eq!(single.denied_interface_rule("en1"), Some("en1"));
 
         let ranked =
-            UnderlayPolicy::with_allowed(&["wan0".into(), "pppoe0".into()], &[], &[]).unwrap();
+            UnderlayPolicy::with_rules(&["wan0".into(), "pppoe0".into()], &[], &[], &[])
+                .unwrap();
         assert_eq!(ranked.interface_rank("wan0"), Some(0));
         assert_eq!(ranked.interface_rank("pppoe0"), Some(1));
         assert!(!ranked.allows_interface("eth2"));
         assert!(ranked.allows_local_endpoint(Some("pppoe0"), "192.0.2.20".parse().unwrap()));
         assert!(!ranked.allows_local_endpoint(Some("eth2"), "10.0.0.2".parse().unwrap()));
 
-        assert!(UnderlayPolicy::with_allowed(&["en0".into(), "en0".into()], &[], &[]).is_err());
-        assert!(UnderlayPolicy::with_allowed(&["".into()], &[], &[]).is_err());
-        assert!(UnderlayPolicy::with_allowed(&["en0".into()], &["en0".into()], &[]).is_err());
+        assert!(UnderlayPolicy::with_rules(&["en0".into(), "en0".into()], &[], &[], &[]).is_err());
+        assert!(UnderlayPolicy::with_rules(&["".into()], &[], &[], &[]).is_err());
+        assert!(UnderlayPolicy::with_rules(&["en0".into()], &[], &["en0".into()], &[]).is_err());
     }
 
     #[test]
