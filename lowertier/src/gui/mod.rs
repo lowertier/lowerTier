@@ -386,8 +386,8 @@ impl Server {
     }
 
     async fn snapshot(&self, client: &Client) -> Result<Value> {
-        let (view, routes, paths, subnets, offline_machines) = tokio::join!(
-            status::fetch(client),
+        let view = status::fetch(client).await?;
+        let (routes, paths, subnets, offline_machines) = tokio::join!(
             client.rpc.list_routes(
                 client.controller(),
                 ListRoutesRequest {
@@ -413,7 +413,6 @@ impl Server {
             ),
             self.offline_machines(client),
         );
-        let view = view?;
         let routes = routes?;
         if let Some(error) = routes.error {
             return Err(error.into());

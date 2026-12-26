@@ -155,7 +155,24 @@ const MAX_RPC_MERGER_BYTES_PER_SESSION: usize = 256 * 1024;
 const MAX_RPC_TIMEOUT_MS: u64 = 120_000;
 const MAX_RPC_TASKS: usize = 64;
 const MAX_RPC_TASKS_PER_PEER: usize = 16;
-const MAX_RPC_TASKS_PER_SESSION: usize = 8;
+const MAX_RPC_TASKS_PER_SESSION: usize = 16;
+const MAX_LOCAL_RPC_TASKS: usize = 32;
+
+fn rpc_peer_task_limit(peer_id: PeerId) -> usize {
+    if peer_id == LOCAL_RPC_BUDGET_PEER_ID {
+        MAX_LOCAL_RPC_TASKS
+    } else {
+        MAX_RPC_TASKS_PER_PEER
+    }
+}
+
+fn rpc_session_task_limit(peer_id: PeerId) -> usize {
+    if peer_id == LOCAL_RPC_BUDGET_PEER_ID {
+        MAX_LOCAL_RPC_TASKS
+    } else {
+        MAX_RPC_TASKS_PER_SESSION
+    }
+}
 
 impl MergerBudget {
     fn reserve(&mut self, session: &MergerSessionKey, new_transaction: bool, bytes: usize) -> bool {
@@ -818,11 +835,12 @@ impl Server {
                         );
                         continue;
                     };
+                    let peer_limit = rpc_peer_task_limit(task_session.peer_id);
                     let entry = rpc_peer_task_semaphores.entry(task_session.peer_id);
                     let result = match entry {
                         Entry::Occupied(entry) => entry.get().clone().try_acquire_owned(),
                         Entry::Vacant(entry) => entry
-                            .insert(Arc::new(Semaphore::new(MAX_RPC_TASKS_PER_PEER)))
+                            .insert(Arc::new(Semaphore::new(peer_limit)))
                             .clone()
                             .try_acquire_owned(),
                     };
@@ -838,11 +856,12 @@ impl Server {
                             continue;
                         }
                     };
+                    let session_limit = rpc_session_task_limit(task_session.peer_id);
                     let entry = rpc_session_task_semaphores.entry(task_session.clone());
                     let result = match entry {
                         Entry::Occupied(entry) => entry.get().clone().try_acquire_owned(),
                         Entry::Vacant(entry) => entry
-                            .insert(Arc::new(Semaphore::new(MAX_RPC_TASKS_PER_SESSION)))
+                            .insert(Arc::new(Semaphore::new(session_limit)))
                             .clone()
                             .try_acquire_owned(),
                     };
@@ -915,12 +934,12 @@ impl Server {
                     }
                 }
                 packet_mergers.shrink_to_fit();
-                rpc_peer_task_semaphores.retain(|_, semaphore| {
-                    semaphore.available_permits() < MAX_RPC_TASKS_PER_PEER
+                rpc_peer_task_semaphores.retain(|peer_id, semaphore| {
+                    semaphore.available_permits() < rpc_peer_task_limit(*peer_id)
                         || Arc::strong_count(semaphore) > 1
                 });
-                rpc_session_task_semaphores.retain(|_, semaphore| {
-                    semaphore.available_permits() < MAX_RPC_TASKS_PER_SESSION
+                rpc_session_task_semaphores.retain(|session, semaphore| {
+                    semaphore.available_permits() < rpc_session_task_limit(session.peer_id)
                         || Arc::strong_count(semaphore) > 1
                 });
             }
@@ -1132,5 +1151,28 @@ impl Server {
 
     pub fn close(&self) {
         self.transport.lock().unwrap().close();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rpc_task_limits_allow_gui_snapshot_and_local_control_bursts() {
+        assert_eq!(
+            rpc_peer_task_limit(LOCAL_RPC_BUDGET_PEER_ID),
+            MAX_LOCAL_RPC_TASKS
+        );
+        assert_eq!(
+            rpc_session_task_limit(LOCAL_RPC_BUDGET_PEER_ID),
+            MAX_LOCAL_RPC_TASKS
+        );
+        assert!(rpc_session_task_limit(LOCAL_RPC_BUDGET_PEER_ID) >= 16);
+        assert!(rpc_session_task_limit(LOCAL_RPC_BUDGET_PEER_ID) <= MAX_RPC_TASKS);
+        assert_eq!(rpc_peer_task_limit(42), MAX_RPC_TASKS_PER_PEER);
+        assert_eq!(rpc_session_task_limit(42), MAX_RPC_TASKS_PER_SESSION);
+        assert!(rpc_session_task_limit(42) >= 12);
+        assert!(rpc_session_task_limit(42) <= rpc_peer_task_limit(42));
     }
 }
