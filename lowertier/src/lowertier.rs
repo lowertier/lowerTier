@@ -9,8 +9,8 @@ static GLOBAL_MIMALLOC: MiMalloc = MiMalloc;
 fn low_memory_host() -> bool {
     #[cfg(any(target_os = "linux", target_os = "android"))]
     {
-        let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
-        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        let pages = unsafe { nix::libc::sysconf(nix::libc::_SC_PHYS_PAGES) };
+        let page_size = unsafe { nix::libc::sysconf(nix::libc::_SC_PAGESIZE) };
         if pages > 0 && page_size > 0 {
             let total = (pages as u64).saturating_mul(page_size as u64);
             return total <= 2 * 1024 * 1024 * 1024;
