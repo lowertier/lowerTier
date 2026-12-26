@@ -1,7 +1,10 @@
 use std::{
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     ops::Deref,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
 };
 
 use arc_swap::ArcSwap;
@@ -38,15 +41,29 @@ fn allowed_interface_ips(
     interfaces: &[NetworkInterface],
     policy: &UnderlayPolicy,
 ) -> (Vec<Ipv4Addr>, Vec<Ipv6Addr>) {
+    let mut ordered: Vec<&NetworkInterface> = interfaces
+        .iter()
+        .filter(|interface| {
+            let allowed = policy.allows_interface(&interface.name);
+            if !allowed {
+                tracing::debug!(interface = %interface.name, "underlay policy removed interface");
+            }
+            allowed
+        })
+        .collect();
+    if !policy.allowed_interfaces().is_empty() {
+        ordered.sort_by_key(|interface| {
+            (
+                policy.interface_rank(&interface.name).unwrap_or(usize::MAX),
+                interface.name.as_str(),
+            )
+        });
+    }
+
     let mut ipv4 = Vec::new();
     let mut ipv6 = Vec::new();
 
-    for interface in interfaces {
-        if !policy.allows_interface(&interface.name) {
-            tracing::debug!(interface = %interface.name, "underlay policy removed interface");
-            continue;
-        }
-
+    for interface in ordered {
         for network in &interface.ips {
             let addr = network.ip();
             if !policy.allows_ip(addr) {
@@ -297,9 +314,15 @@ pub struct IPCollector {
     net_ns: NetNS,
     stun_info_collector: Arc<Box<dyn StunInfoCollectorTrait>>,
     underlay_policy: Arc<ArcSwap<UnderlayPolicy>>,
+    policy_epoch: Arc<AtomicU64>,
+    cached_epoch: Arc<AtomicU64>,
 }
 
 impl IPCollector {
+    pub(crate) fn invalidate_cache(&self) {
+        self.policy_epoch.fetch_add(1, Ordering::Release);
+    }
+
     pub(crate) async fn collect_current_bind_addrs(&self) -> GetIpListResponse {
         Self::do_collect_local_ip_addrs(self.net_ns.clone(), self.underlay_policy.load_full()).await
     }
@@ -314,6 +337,73 @@ impl IPCollector {
         }
     }
 
+    /// Return eligible host interfaces with their IPv4/IPv6 addresses and OS default-route flag
+    /// so the CLI and Web UI can present an interactive outgoing interface picker and ranker.
+    pub(crate) async fn collect_interface_inventory(
+        &self,
+    ) -> Vec<crate::proto::api::instance::NetworkInterfaceInfo> {
+        let interfaces = Self::collect_interfaces(self.net_ns.clone(), true).await;
+        let (default_v4, default_v6) = {
+            let _g = self.net_ns.guard();
+            (local_ipv4().await.ok(), local_ipv6().await.ok())
+        };
+        let mut items = Vec::new();
+        for iface in interfaces {
+            let mut v4s = Vec::new();
+            let mut v6s = Vec::new();
+            let mut is_default = false;
+            for network in &iface.ips {
+                match network.ip() {
+                    IpAddr::V4(addr)
+                        if !addr.is_loopback()
+                            && !addr.is_multicast()
+                            && !addr.is_unspecified() =>
+                    {
+                        if default_v4 == Some(addr) {
+                            is_default = true;
+                        }
+                        let text = addr.to_string();
+                        if !v4s.contains(&text) {
+                            v4s.push(text);
+                        }
+                    }
+                    IpAddr::V6(addr)
+                        if !addr.is_loopback()
+                            && !addr.is_multicast()
+                            && !addr.is_unspecified()
+                            && !addr.is_unicast_link_local() =>
+                    {
+                        if default_v6 == Some(addr) {
+                            is_default = true;
+                        }
+                        let text = addr.to_string();
+                        if !v6s.contains(&text) {
+                            v6s.push(text);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if v4s.is_empty() && v6s.is_empty() {
+                continue;
+            }
+            let is_up = iface.is_up();
+            items.push(crate::proto::api::instance::NetworkInterfaceInfo {
+                name: iface.name,
+                ipv4_addrs: v4s,
+                ipv6_addrs: v6s,
+                is_default,
+                is_up,
+            });
+        }
+        items.sort_by(|a, b| {
+            b.is_default
+                .cmp(&a.is_default)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        items
+    }
+
     pub fn new<T: StunInfoCollectorTrait + 'static>(
         net_ns: NetNS,
         stun_info_collector: T,
@@ -325,11 +415,14 @@ impl IPCollector {
             net_ns,
             stun_info_collector: Arc::new(Box::new(stun_info_collector)),
             underlay_policy,
+            policy_epoch: Arc::new(AtomicU64::new(0)),
+            cached_epoch: Arc::new(AtomicU64::new(0)),
         }
     }
 
     pub async fn collect_ip_addrs(&self) -> GetIpListResponse {
         let mut task = self.collect_ip_task.lock().await;
+        let current_epoch = self.policy_epoch.load(Ordering::Acquire);
         if task.is_empty() {
             let cached_ip_list = self.cached_ip_list.clone();
             *cached_ip_list.write().await = Self::do_collect_local_ip_addrs(
@@ -337,26 +430,33 @@ impl IPCollector {
                 self.underlay_policy.load_full(),
             )
             .await;
+            self.cached_epoch.store(current_epoch, Ordering::Release);
             let net_ns = self.net_ns.clone();
             let stun_info_collector = self.stun_info_collector.clone();
             let cached_ip_list = self.cached_ip_list.clone();
             let underlay_policy = self.underlay_policy.clone();
+            let policy_epoch = self.policy_epoch.clone();
+            let cached_epoch = self.cached_epoch.clone();
             task.spawn(async move {
                 let mut last_fetch_iface_time = std::time::Instant::now();
                 loop {
-                    let mut refreshed_ifaces =
-                        if last_fetch_iface_time.elapsed().as_secs() > CACHED_IP_LIST_TIMEOUT_SEC {
-                            last_fetch_iface_time = std::time::Instant::now();
-                            Some(
-                                Self::do_collect_local_ip_addrs(
-                                    net_ns.clone(),
-                                    underlay_policy.load_full(),
-                                )
-                                .await,
+                    let target_epoch = policy_epoch.load(Ordering::Acquire);
+                    let policy_dirty = cached_epoch.load(Ordering::Acquire) != target_epoch;
+                    let mut refreshed_ifaces = if policy_dirty
+                        || last_fetch_iface_time.elapsed().as_secs() > CACHED_IP_LIST_TIMEOUT_SEC
+                    {
+                        last_fetch_iface_time = std::time::Instant::now();
+                        cached_epoch.store(target_epoch, Ordering::Release);
+                        Some(
+                            Self::do_collect_local_ip_addrs(
+                                net_ns.clone(),
+                                underlay_policy.load_full(),
                             )
-                        } else {
-                            None
-                        };
+                            .await,
+                        )
+                    } else {
+                        None
+                    };
 
                     let stun_info = stun_info_collector.get_stun_info();
                     let mut public_v4 = None;
@@ -410,6 +510,18 @@ impl IPCollector {
                     tokio::time::sleep(std::time::Duration::from_secs(sleep_sec)).await;
                 }
             });
+        } else if self.cached_epoch.load(Ordering::Acquire) != current_epoch {
+            // Policy changed live: refresh interface addresses immediately while preserving STUN IPs.
+            let mut refreshed = Self::do_collect_local_ip_addrs(
+                self.net_ns.clone(),
+                self.underlay_policy.load_full(),
+            )
+            .await;
+            let mut guard = self.cached_ip_list.write().await;
+            refreshed.public_ipv4 = guard.public_ipv4;
+            refreshed.public_ipv6 = guard.public_ipv6;
+            *guard = refreshed;
+            self.cached_epoch.store(current_epoch, Ordering::Release);
         }
 
         self.cached_ip_list.read().await.deref().clone()
@@ -526,27 +638,39 @@ impl IPCollector {
 
         let ipv4_interfaces = Self::collect_interfaces(net_ns.clone(), true).await;
         let all_interfaces = Self::collect_interfaces(net_ns.clone(), false).await;
-        let (mut ipv4, _) = allowed_interface_ips(&ipv4_interfaces, &policy);
+        // When the user explicitly ranked outgoing interfaces via `underlay.interfaces`,
+        // inspect all host interfaces (so explicitly selected virtual/VLAN/PPP links work)
+        // and strictly preserve their exact configured rank order.
+        let v4_source_ifaces = if policy.allowed_interfaces().is_empty() {
+            &ipv4_interfaces
+        } else {
+            &all_interfaces
+        };
+        let (mut ipv4, _) = allowed_interface_ips(v4_source_ifaces, &policy);
         let (_, mut ipv6) = allowed_interface_ips(&all_interfaces, &policy);
 
-        let _g = net_ns.guard();
-        let default_v4 = match local_ipv4().await {
-            Ok(v4_addr) => {
-                tracing::trace!("got local ipv4: {}", v4_addr);
-                fallback_source_allowed(v4_addr.into(), &all_interfaces, &policy).then_some(v4_addr)
-            }
-            Err(_) => None,
-        };
-        prioritize_default_source(&mut ipv4, default_v4);
+        if policy.allowed_interfaces().is_empty() {
+            let _g = net_ns.guard();
+            let default_v4 = match local_ipv4().await {
+                Ok(v4_addr) => {
+                    tracing::trace!("got local ipv4: {}", v4_addr);
+                    fallback_source_allowed(v4_addr.into(), &all_interfaces, &policy)
+                        .then_some(v4_addr)
+                }
+                Err(_) => None,
+            };
+            prioritize_default_source(&mut ipv4, default_v4);
 
-        let default_v6 = match local_ipv6().await {
-            Ok(v6_addr) => {
-                tracing::trace!("got local ipv6: {}", v6_addr);
-                fallback_source_allowed(v6_addr.into(), &all_interfaces, &policy).then_some(v6_addr)
-            }
-            Err(_) => None,
-        };
-        prioritize_default_source(&mut ipv6, default_v6);
+            let default_v6 = match local_ipv6().await {
+                Ok(v6_addr) => {
+                    tracing::trace!("got local ipv6: {}", v6_addr);
+                    fallback_source_allowed(v6_addr.into(), &all_interfaces, &policy)
+                        .then_some(v6_addr)
+                }
+                Err(_) => None,
+            };
+            prioritize_default_source(&mut ipv6, default_v6);
+        }
 
         ret.interface_ipv4s = ipv4.into_iter().map(Into::into).collect();
         ret.interface_ipv6s = ipv6.into_iter().map(Into::into).collect();
@@ -643,6 +767,33 @@ mod tests {
                 Ipv4Addr::new(192, 168, 64, 23),
                 Ipv4Addr::new(58, 147, 224, 220),
                 Ipv4Addr::new(172, 16, 0, 2),
+            ]
+        );
+    }
+
+    #[test]
+    fn ranked_underlay_interfaces_filter_and_preserve_exact_user_order() {
+        let interfaces = [
+            iface("en0", &["172.25.3.118/16"]),
+            iface("en1", &["172.25.3.114/16"]),
+            iface("pppoe-bbd", &["58.147.224.220/32"]),
+        ];
+
+        // Single interface selection excludes all others.
+        let single = UnderlayPolicy::with_allowed(&["en0".into()], &[], &[]).unwrap();
+        assert_eq!(
+            allowed_interface_ips(&interfaces, &single).0,
+            vec![Ipv4Addr::new(172, 25, 3, 118)]
+        );
+
+        // Multiple ranked interfaces strictly follow user rank order, excluding unselected ones.
+        let ranked =
+            UnderlayPolicy::with_allowed(&["en1".into(), "pppoe-bbd".into()], &[], &[]).unwrap();
+        assert_eq!(
+            allowed_interface_ips(&interfaces, &ranked).0,
+            vec![
+                Ipv4Addr::new(172, 25, 3, 114),
+                Ipv4Addr::new(58, 147, 224, 220),
             ]
         );
     }

@@ -524,7 +524,7 @@ impl ManualConnectorManager {
     ) -> Result<(), Error> {
         tracing::info!("reconnect: {}", dead_url);
 
-        let mut ip_versions = if data.global_ctx.get_underlay_policy().is_active() {
+        let mut ip_versions = if data.global_ctx.get_underlay_policy().strict_deny_active() {
             Self::strict_reconnect_ip_versions(&dead_url)
         } else {
             vec![]

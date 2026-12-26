@@ -826,8 +826,12 @@ impl GlobalCtx {
         let flags = config_fs.get_flags();
         validate_flags(&flags).expect("configuration flags must be valid");
         let underlay_policy = Arc::new(ArcSwap::new(Arc::new(
-            UnderlayPolicy::new(&flags.underlay_deny_interfaces, &flags.underlay_deny_cidrs)
-                .expect("underlay policy was validated"),
+            UnderlayPolicy::with_allowed(
+                &flags.underlay_interfaces,
+                &flags.underlay_deny_interfaces,
+                &flags.underlay_deny_cidrs,
+            )
+            .expect("underlay policy was validated"),
         )));
         let udp_nat = crate::common::config::transport_protocol_enabled(&flags, "quic");
         let tcp_nat = crate::common::config::transport_protocol_enabled(&flags, "h2")
@@ -1502,9 +1506,13 @@ impl GlobalCtx {
             tracing::error!(?error, "rejected invalid runtime flags");
             return;
         }
-        let policy =
-            UnderlayPolicy::new(&flags.underlay_deny_interfaces, &flags.underlay_deny_cidrs)
-                .expect("underlay policy was validated");
+        let policy = UnderlayPolicy::with_allowed(
+            &flags.underlay_interfaces,
+            &flags.underlay_deny_interfaces,
+            &flags.underlay_deny_cidrs,
+        )
+        .expect("underlay policy was validated");
+        let policy_changed = **self.underlay_policy.load() != policy;
         let mut paths = self.path_runtimes.lock().unwrap();
         self.config.set_flags(flags.clone());
         self.process_memory_governor.configure(flags.memory_bytes());
@@ -1513,6 +1521,9 @@ impl GlobalCtx {
             self.base_feature_flags.load(),
         ));
         self.underlay_policy.store(Arc::new(policy));
+        if policy_changed && let Some(ip_collector) = self.ip_collector.lock().unwrap().as_ref() {
+            ip_collector.invalidate_cache();
+        }
         self.transit_budget
             .lock()
             .unwrap()

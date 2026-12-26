@@ -471,3 +471,51 @@ export function tidyDelegatePool(pool: DelegatePoolConfig): DelegatePoolConfig {
   if (assignments.length) out.assignments = assignments;
   return out;
 }
+
+export interface HostInterface {
+  name: string;
+  ipv4_addrs?: string[];
+  ipv6_addrs?: string[];
+  is_default?: boolean;
+  is_up?: boolean;
+}
+
+export function normalizeInterfaceList(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item !== "string") continue;
+    const name = item.trim();
+    if (!name || seen.has(name)) continue;
+    seen.add(name);
+    out.push(name);
+  }
+  return out;
+}
+
+export function selectSingleInterface(name: string): string[] {
+  const trimmed = name.trim();
+  return trimmed ? [trimmed] : [];
+}
+
+export function selectInterface(list: readonly string[], name: string): string[] {
+  const trimmed = name.trim();
+  if (!trimmed || list.includes(trimmed)) return [...list];
+  return [...list, trimmed];
+}
+
+export function removeInterface(list: readonly string[], name: string): string[] {
+  return list.filter((item) => item !== name);
+}
+
+export function moveInterface(list: readonly string[], fromIndex: number, toIndex: number): string[] {
+  if (list.length < 2) return [...list];
+  const from = Math.max(0, Math.min(list.length - 1, fromIndex));
+  const to = Math.max(0, Math.min(list.length - 1, toIndex));
+  if (from === to) return [...list];
+  const next = [...list];
+  const [moved] = next.splice(from, 1);
+  next.splice(to, 0, moved);
+  return next;
+}

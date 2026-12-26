@@ -396,7 +396,7 @@ pub async fn create_connector_by_url(
     let scheme = IpScheme::try_from(&url)
         .map_err(|_| TunnelError::InvalidProtocol(url.scheme().to_owned()))?;
     let underlay_policy = global_ctx.get_underlay_policy();
-    if underlay_policy.is_active() && !url_has_ip_literal_host(&url) {
+    if underlay_policy.strict_deny_active() && !url_has_ip_literal_host(&url) {
         return Err(TunnelError::UnderlayPolicyDenied(format!(
             "strict underlay policy requires a literal IP peer address: {url}"
         ))

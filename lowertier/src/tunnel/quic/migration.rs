@@ -320,30 +320,50 @@ pub(super) async fn migrate_client_paths(
             let address = path.conn.remote_address();
             let remote = SocketAddr::new(address.ip().to_canonical(), address.port());
             let source = if ensure_remote_allowed(&policy, remote).is_ok() {
-                let selected = {
-                    let _namespace = ctx.net_ns.guard();
-                    probe_source(remote, socket_mark).and_then(|source| {
-                        local_allowed(&policy, SocketAddr::new(source, 0), interfaces)?;
-                        Ok(source)
-                    })
+                let ranked_preferred = if !policy.allowed_interfaces().is_empty() {
+                    let addrs = ctx.get_ip_collector().collect_current_bind_addrs().await;
+                    if remote.is_ipv4() {
+                        addrs
+                            .interface_ipv4s
+                            .first()
+                            .map(|source| IpAddr::V4((*source).into()))
+                    } else {
+                        addrs
+                            .interface_ipv6s
+                            .first()
+                            .map(|source| IpAddr::V6((*source).into()))
+                    }
+                } else {
+                    None
                 };
-                match selected {
-                    Ok(source) => Some(source),
-                    Err(_) => {
-                        let interfaces = ctx
-                            .get_ip_collector()
-                            .collect_current_interface_addrs()
-                            .await;
-                        if remote.is_ipv4() {
-                            interfaces
-                                .interface_ipv4s
-                                .first()
-                                .map(|source| IpAddr::V4((*source).into()))
-                        } else {
-                            interfaces
-                                .interface_ipv6s
-                                .first()
-                                .map(|source| IpAddr::V6((*source).into()))
+                if ranked_preferred.is_some() {
+                    ranked_preferred
+                } else {
+                    let selected = {
+                        let _namespace = ctx.net_ns.guard();
+                        probe_source(remote, socket_mark).and_then(|source| {
+                            local_allowed(&policy, SocketAddr::new(source, 0), interfaces)?;
+                            Ok(source)
+                        })
+                    };
+                    match selected {
+                        Ok(source) => Some(source),
+                        Err(_) => {
+                            let interfaces = ctx
+                                .get_ip_collector()
+                                .collect_current_interface_addrs()
+                                .await;
+                            if remote.is_ipv4() {
+                                interfaces
+                                    .interface_ipv4s
+                                    .first()
+                                    .map(|source| IpAddr::V4((*source).into()))
+                            } else {
+                                interfaces
+                                    .interface_ipv6s
+                                    .first()
+                                    .map(|source| IpAddr::V6((*source).into()))
+                            }
                         }
                     }
                 }

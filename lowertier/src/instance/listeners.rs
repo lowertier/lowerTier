@@ -30,7 +30,7 @@ fn expand_strict_listener_urls(
     enable_ipv6: bool,
     policy: &UnderlayPolicy,
 ) -> Result<Vec<url::Url>, Error> {
-    if !policy.is_active() {
+    if !policy.strict_deny_active() {
         return Ok(vec![listener.clone()]);
     }
 
@@ -320,7 +320,7 @@ impl<H: TunnelHandlerForListener + Send + Sync + 'static + Debug> ListenerManage
     pub async fn prepare_listeners(&mut self) -> Result<(), Error> {
         let policy = self.global_ctx.get_underlay_policy();
         let flags = self.global_ctx.get_flags();
-        let (allowed_ipv4s, allowed_ipv6s) = if policy.is_active() {
+        let (allowed_ipv4s, allowed_ipv6s) = if policy.strict_deny_active() {
             let addresses = self.global_ctx.get_ip_collector().collect_ip_addrs().await;
             (
                 addresses
@@ -342,7 +342,7 @@ impl<H: TunnelHandlerForListener + Send + Sync + 'static + Debug> ListenerManage
         for l in configured_listeners.iter() {
             let l = l.clone();
 
-            if policy.is_active() {
+            if policy.strict_deny_active() {
                 let strict_listeners = expand_strict_listener_urls(
                     &l,
                     &allowed_ipv4s,

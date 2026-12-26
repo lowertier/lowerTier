@@ -135,7 +135,7 @@ async fn resolve_mapped_listener_addrs(listener: &url::Url) -> Result<Vec<Socket
 }
 
 fn direct_listener_allowed_before_resolution(policy: &UnderlayPolicy, listener: &url::Url) -> bool {
-    !policy.is_active() || super::url_has_ip_literal_host(listener)
+    !policy.strict_deny_active() || super::url_has_ip_literal_host(listener)
 }
 
 fn is_usable_public_ipv6_candidate(ip: &Ipv6Addr, global_ctx: &ArcGlobalCtx) -> bool {

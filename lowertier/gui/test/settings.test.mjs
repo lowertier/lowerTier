@@ -6,15 +6,20 @@ import {
   credentialChanges,
   guiChanges,
   guiRules,
+  moveInterface,
+  normalizeInterfaceList,
   optionPatch,
   overlaySubnet,
   parseAssignmentEntry,
   parseIpCidr,
   pathUsesGroup,
   poolCapacity,
+  removeInterface,
   renameGroupInPath,
   ROUTING_PATHS,
   secretChanges,
+  selectInterface,
+  selectSingleInterface,
   stageFromNodes,
   stageNodes,
   suggestNextPoolSlot,
@@ -166,4 +171,24 @@ test("IPv4 and IPv6 CIDR parsing, delegation pool math, and ROUTING_PATHS dedupl
   for (const path of ["export", "delegate", "address.accept_delegated", "routes.manual", "proxy.system_forward", "nat.p2p", "limits.max_direct_peers"]) {
     assert.equal(ROUTING_PATHS.has(path), true, `missing ${path} in ROUTING_PATHS`);
   }
+});
+
+test("outgoing interface selection supports single, multiple, and ranked reorder", () => {
+  assert.deepEqual(normalizeInterfaceList([" en0 ", "", "en1", "en0", "pppoe-bbd"]), [
+    "en0",
+    "en1",
+    "pppoe-bbd",
+  ]);
+  assert.deepEqual(selectSingleInterface(" en0 "), ["en0"]);
+  let list = selectInterface(["en0"], "en1");
+  list = selectInterface(list, "pppoe-bbd");
+  list = selectInterface(list, "en1");
+  assert.deepEqual(list, ["en0", "en1", "pppoe-bbd"]);
+
+  // Dragging bottom item to rank #1 and moving #1 down preserves exact order.
+  assert.deepEqual(moveInterface(list, 2, 0), ["pppoe-bbd", "en0", "en1"]);
+  assert.deepEqual(moveInterface(list, 0, 1), ["en1", "en0", "pppoe-bbd"]);
+  assert.deepEqual(moveInterface(list, 1, 1), ["en0", "en1", "pppoe-bbd"]);
+
+  assert.deepEqual(removeInterface(list, "en1"), ["en0", "pppoe-bbd"]);
 });

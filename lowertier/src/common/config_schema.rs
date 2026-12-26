@@ -614,6 +614,14 @@ pub static OPTIONS: &[OptionSpec] = &[
         "TCP STUN servers.",
     ),
     opt(
+        "underlay.interfaces",
+        StrList,
+        To("flags.underlay_interfaces"),
+        NewConnections,
+        "",
+        "Ordered outgoing underlay interfaces in priority rank order. Empty uses all eligible interfaces with the OS default route first.",
+    ),
+    opt(
         "underlay.deny_interfaces",
         StrList,
         To("flags.underlay_deny_interfaces"),
@@ -2047,6 +2055,26 @@ mod tests {
                 .get_flags()
                 .direct_parallel,
             "auto"
+        );
+        let ranked =
+            TomlConfigLoader::new_from_str("[underlay]\ninterfaces = [\"en0\", \"en1\"]\n")
+                .unwrap();
+        let ranked_restored = TomlConfigLoader::new_from_str(&ranked.dump()).unwrap();
+        assert_eq!(ranked.get_flags().underlay_interfaces, ["en0", "en1"]);
+        assert_eq!(
+            ranked_restored.get_flags().underlay_interfaces,
+            ["en0", "en1"]
+        );
+        assert_eq!(lookup("underlay.interfaces").unwrap().apply, NewConnections);
+        assert!(
+            TomlConfigLoader::new_from_str("[underlay]\ninterfaces = [\"en0\", \"en0\"]\n")
+                .is_err()
+        );
+        assert!(
+            TomlConfigLoader::new_from_str(
+                "[underlay]\ninterfaces = [\"en0\"]\ndeny_interfaces = [\"en0\"]\n"
+            )
+            .is_err()
         );
     }
 

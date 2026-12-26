@@ -69,7 +69,7 @@ fn select_stun_bind_addrs<'a>(
     port: u16,
 ) -> Vec<SocketAddr> {
     let mut seen = BTreeSet::new();
-    let mut selected = Vec::new();
+    let mut ranked: Vec<(usize, SocketAddr)> = Vec::new();
     for (interface, ip) in candidates {
         if ip.is_ipv6() != ipv6
             || ip.is_unspecified()
@@ -81,10 +81,14 @@ fn select_stun_bind_addrs<'a>(
         }
         let addr = SocketAddr::new(ip, port);
         if seen.insert(addr) {
-            selected.push(addr);
+            let rank = policy.interface_rank(interface).unwrap_or(usize::MAX);
+            ranked.push((rank, addr));
         }
     }
-    selected
+    if !policy.allowed_interfaces().is_empty() {
+        ranked.sort_by_key(|(rank, _)| *rank);
+    }
+    ranked.into_iter().map(|(_, addr)| addr).collect()
 }
 
 fn stun_bind_addrs(
@@ -686,7 +690,7 @@ impl UdpNatTypeDetector {
         udp: Arc<UdpSocket>,
     ) -> Result<StunNatTypeDetectResult, Error> {
         let mut stun_servers = vec![];
-        let hosts = if self.underlay_policy.is_active() {
+        let hosts = if self.underlay_policy.strict_deny_active() {
             strict_stun_hosts(self.stun_server_hosts.clone())
         } else {
             self.stun_server_hosts.clone()
@@ -939,7 +943,7 @@ impl TcpNatTypeDetector {
         bind_addrs: &[SocketAddr],
     ) -> Result<StunNatTypeDetectResult, Error> {
         let mut stun_servers = vec![];
-        let hosts = if self.underlay_policy.is_active() {
+        let hosts = if self.underlay_policy.strict_deny_active() {
             strict_stun_hosts(self.stun_server_hosts.clone())
         } else {
             self.stun_server_hosts.clone()
@@ -1111,7 +1115,7 @@ impl StunInfoCollector {
             .unwrap_or_default();
 
         if stun_servers.is_empty() {
-            let hosts = if policy.is_active() {
+            let hosts = if policy.strict_deny_active() {
                 strict_stun_hosts(self.stun_servers.read().unwrap().clone())
             } else {
                 self.stun_servers.read().unwrap().clone()
@@ -1302,7 +1306,7 @@ impl StunInfoCollectorTrait for StunInfoCollector {
             crate::tunnel::common::ensure_local_allowed(&policy, local)?;
         }
         let hosts = self.tcp_stun_servers.read().unwrap().clone();
-        let hosts = if policy.is_active() {
+        let hosts = if policy.strict_deny_active() {
             strict_stun_hosts(hosts)
         } else {
             hosts
@@ -1361,7 +1365,7 @@ impl StunInfoCollectorTrait for StunInfoCollector {
 
         if stun_servers.is_empty() {
             let policy = self.underlay_policy.load_full();
-            let hosts = if policy.is_active() {
+            let hosts = if policy.strict_deny_active() {
                 strict_stun_hosts(self.tcp_stun_servers.read().unwrap().clone())
             } else {
                 self.tcp_stun_servers.read().unwrap().clone()
@@ -1497,7 +1501,7 @@ impl StunInfoCollector {
         servers: &[String],
         underlay_policy: Arc<UnderlayPolicy>,
     ) -> Option<Ipv6Addr> {
-        let hosts = if underlay_policy.is_active() {
+        let hosts = if underlay_policy.strict_deny_active() {
             strict_stun_hosts(servers.to_vec())
         } else {
             servers.to_vec()

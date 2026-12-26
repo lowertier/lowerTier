@@ -2,10 +2,11 @@ import { For, Index, Match, Show, Switch as Pick, createEffect, createMemo, crea
 import { createStore, produce } from "solid-js/store";
 import { fromToml, rpc, toToml, type Doc } from "../api";
 import { Segmented, Switch } from "../components/controls";
+import OutgoingInterfaces from "../components/OutgoingInterfaces";
 import { apply, busy, config, configured, loadSchema, lookup, readDefaultBootstrapPeers, restartPending, say, schema, writeDefaultBootstrapPeers, type OptionSpec } from "../config";
 import { words } from "../format";
 import { selection, snapshot } from "../store";
-import { credentialChanges, guiChanges, guiRules, overlaySubnet, REDACTED, ROUTING_PATHS, secretChanges, secretSource, type Changes, type GuiRule, type SecretSource } from "../settingsModel";
+import { credentialChanges, guiChanges, guiRules, overlaySubnet, REDACTED, ROUTING_PATHS, secretChanges, secretSource, type Changes, type GuiRule, type HostInterface, type SecretSource } from "../settingsModel";
 
 const ORDER = ["node", "network", "identity", "address", "tun", "transport", "peer", "nat", "underlay", "discovery", "relay", "routes", "export", "delegate", "proxy", "forward", "dns", "acl", "camouflage", "limits", "l2", "log", "control", "gui"];
 export const PAGES = ["general", "keys", "access", "connectivity", "advanced"] as const;
@@ -36,6 +37,7 @@ const LAYOUT: Record<Exclude<Page, "advanced">, [string, string[]][]> = {
     ["Control channel", ["control.default", "control.allow", "control.token_group"]],
   ],
   connectivity: [
+    ["Outgoing interfaces", ["underlay.interfaces"]],
     ["Listeners", ["transport.listen", "transport.advertise", "transport.protocols", "transport.prefer", "transport.parallel"]],
     ["Bootstrap peers", ["peer"]],
     ["NAT traversal", ["nat.udp_punch", "nat.tcp_punch", "nat.stun", "nat.stun_v6"]],
@@ -69,6 +71,7 @@ const LABELS: Record<string, string> = {
   "transport.protocols": "Protocols",
   "transport.prefer": "Preferred protocol",
   "transport.parallel": "Parallel connections",
+  "underlay.interfaces": "Outgoing interfaces",
   peer: "Bootstrap peers",
   "nat.udp_punch": "UDP hole punching",
   "nat.tcp_punch": "TCP hole punching",
@@ -353,6 +356,18 @@ export default function Settings(props: { page: Page; onPage: (page: Page) => vo
   };
 
   const Option = (props: { option: OptionSpec }) => <Pick fallback={<Row option={props.option} />}>
+    <Match when={props.option.path === "underlay.interfaces"}>
+      <OutgoingInterfaces
+        value={draft("underlay.interfaces")}
+        configured={configured("underlay.interfaces")}
+        edited={"underlay.interfaces" in pending}
+        hostInterfaces={(snapshot()?.node?.network_interfaces ?? []) as HostInterface[]}
+        applyLabel={props.option.apply}
+        restartPending={restartPending("underlay.interfaces")}
+        onChange={(next) => edit("underlay.interfaces", next)}
+        onUndo={() => undo(["underlay.interfaces"])}
+      />
+    </Match>
     <Match when={props.option.path === "peer"}><BootstrapPeers option={props.option} /></Match>
     <Match when={props.option.path === "network.secret"}><Authentication /></Match>
     <Match when={props.option.path === "network.credential_file"}><Row option={props.option} label="Issued credential store" help="Stores credentials issued by this machine. This file does not supply a credential for joining the network." /></Match>

@@ -253,9 +253,14 @@ impl ControlPlaneService {
     ) -> anyhow::Result<GetNodeResponse> {
         let (_, instance) = self.resolve(request.meta.as_ref())?;
         let node = instance.peers()?.get_my_info().await;
+        let network_interfaces = match instance.context() {
+            Ok(ctx) => ctx.get_ip_collector().collect_interface_inventory().await,
+            Err(_) => Vec::new(),
+        };
         Ok(GetNodeResponse {
             node: Some(node),
             snapshot: Some(self.snapshot(&instance).await?),
+            network_interfaces,
             ..Default::default()
         })
     }

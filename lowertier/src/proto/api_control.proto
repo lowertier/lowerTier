@@ -55,7 +55,7 @@ message InstanceSnapshot {
 message ListInstancesResponse { ApiError error = 1; repeated InstanceSnapshot instances = 2; }
 
 message GetNodeRequest { RequestMeta meta = 1; }
-message GetNodeResponse { ApiError error = 1; SnapshotMeta snapshot = 2; api.instance.NodeInfo node = 3; }
+message GetNodeResponse { ApiError error = 1; SnapshotMeta snapshot = 2; api.instance.NodeInfo node = 3; repeated api.instance.NetworkInterfaceInfo network_interfaces = 4; }
 
 message PeerSnapshot {
   bytes peer_key = 1;

@@ -161,6 +161,9 @@ message FlagsInConfig {
   string quic_tcp_proxy = 84;
   // Parallel direct-connection flow balancing across healthy transports: auto, on, or off.
   string direct_parallel = 85;
+  // Optional ordered allowlist of local outgoing underlay interfaces in priority rank order.
+  // Empty uses all eligible interfaces with the OS default route first.
+  repeated string underlay_interfaces = 86;
 }
 
 enum RelayPolicy { hop = 0; latency = 1; goodput = 2; }
