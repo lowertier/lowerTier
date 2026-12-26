@@ -56,7 +56,7 @@ export default function Machines(props: {
       if (filter() === "offline" && row.online) return false;
       if (filter() === "attention" && !attention(row)) return false;
       const note = noteFor(row.key)?.text ?? "";
-      return !text || `${row.name} ${row.hostname} ${row.address} ${row.transport} ${row.version} ${note}`.toLowerCase().includes(text);
+      return !text || `${row.name} ${row.hostname} ${row.address} ${row.addressV6} ${row.transport} ${row.version} ${note}`.toLowerCase().includes(text);
     });
     if (sort() === "rtt") return [...found].sort((a, b) => (a.rtt ?? Infinity) - (b.rtt ?? Infinity));
     if (sort() === "traffic") return [...found].sort((a, b) => b.rx + b.tx - (a.rx + a.tx));
@@ -64,7 +64,7 @@ export default function Machines(props: {
   });
   const showSelf = () => {
     const text = query().trim().toLowerCase();
-    return filter() === "all" && (!text || `${node().hostname ?? ""} ${node().ipv4_addr ?? ""}`.toLowerCase().includes(text));
+    return filter() === "all" && (!text || `${node().hostname ?? ""} ${node().ipv4_addr ?? ""} ${node().ipv6_addr ?? ""}`.toLowerCase().includes(text));
   };
   const direct = () => peers().filter((row) => row.direct).length;
   const offlineCount = () => machines().filter((row) => !row.online).length;
@@ -179,10 +179,19 @@ export default function Machines(props: {
                   </div>
                 </td>
                 <td>
-                  <Show when={node().ipv4_addr} fallback={<span class="sub">no address</span>}>
-                    <Copy text={bareAddress(node().ipv4_addr)} label="Copy this machine's address" class="address">
-                      <span class="mono">{bareAddress(node().ipv4_addr)}</span>
-                    </Copy>
+                  <Show when={node().ipv4_addr || node().ipv6_addr} fallback={<span class="sub">no address</span>}>
+                    <div class="addr-stack">
+                      <Show when={node().ipv4_addr}>
+                        <Copy text={bareAddress(node().ipv4_addr)} label="Copy this machine's IPv4 address" class="address">
+                          <span class="mono">{bareAddress(node().ipv4_addr)}</span>
+                        </Copy>
+                      </Show>
+                      <Show when={node().ipv6_addr}>
+                        <Copy text={bareAddress(node().ipv6_addr)} label={`Copy this machine's IPv6 address (${bareAddress(node().ipv6_addr)})`} class="address address-v6">
+                          <span class="mono">{bareAddress(node().ipv6_addr)}</span>
+                        </Copy>
+                      </Show>
+                    </div>
                   </Show>
                 </td>
                 <td>
@@ -206,7 +215,8 @@ export default function Machines(props: {
                     label="Actions for this machine"
                     items={[
                       { label: "Rename machine…", onSelect: () => props.onEdit(SELF, "name") },
-                      { label: "Copy address", onSelect: () => copy(bareAddress(node().ipv4_addr ?? ""), "the address"), disabled: !node().ipv4_addr },
+                      { label: "Copy IPv4 address", onSelect: () => copy(bareAddress(node().ipv4_addr ?? ""), "the IPv4 address"), disabled: !node().ipv4_addr },
+                      ...(node().ipv6_addr ? [{ label: "Copy IPv6 address", onSelect: () => copy(bareAddress(node().ipv6_addr ?? ""), "the IPv6 address") }] : []),
                       { label: "Copy public key", onSelect: () => copy(selfKey(), "the public key"), disabled: !selfKey() },
                       { label: "Add another machine…", onSelect: props.onAdd },
                     ]}
@@ -245,10 +255,19 @@ export default function Machines(props: {
                       </div>
                     </td>
                     <td>
-                      <Show when={row().address} fallback={<span class="sub">no address</span>}>
-                        <Copy text={bareAddress(row().address)} label={`Copy the address of ${row().name}`} class="address">
-                          <span class="mono">{bareAddress(row().address)}</span>
-                        </Copy>
+                      <Show when={row().address || row().addressV6} fallback={<span class="sub">no address</span>}>
+                        <div class="addr-stack">
+                          <Show when={row().address}>
+                            <Copy text={bareAddress(row().address)} label={`Copy the IPv4 address of ${row().name}`} class="address">
+                              <span class="mono">{bareAddress(row().address)}</span>
+                            </Copy>
+                          </Show>
+                          <Show when={row().addressV6}>
+                            <Copy text={bareAddress(row().addressV6)} label={`Copy the IPv6 address of ${row().name} (${bareAddress(row().addressV6)})`} class="address address-v6">
+                              <span class="mono">{bareAddress(row().addressV6)}</span>
+                            </Copy>
+                          </Show>
+                        </div>
                       </Show>
                     </td>
                     <td>
@@ -316,7 +335,8 @@ export default function Machines(props: {
                           ...(!row().online && row().machineId ? [{ label: "Forget offline record", onSelect: () => forget(row()), danger: true }] : []),
                           { label: "Rename…", onSelect: () => props.onEdit(row().id, "name") },
                           { label: note()?.text ? "Edit note…" : "Add note…", onSelect: () => props.onEdit(row().id, "text") },
-                          { label: "Copy address", onSelect: () => copy(bareAddress(row().address), "the address"), disabled: !row().address },
+                          { label: "Copy IPv4 address", onSelect: () => copy(bareAddress(row().address), "the IPv4 address"), disabled: !row().address },
+                          ...(row().addressV6 ? [{ label: "Copy IPv6 address", onSelect: () => copy(bareAddress(row().addressV6), "the IPv6 address") }] : []),
                           { label: "Copy public key", onSelect: () => copy(row().key, "the public key"), disabled: !row().key },
                           { label: "Path and details", onSelect: () => props.onSelect(row().id) },
                         ]}

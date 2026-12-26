@@ -897,7 +897,9 @@ impl IfConfiguerTrait for NetlinkIfConfiger {
             } else {
                 let addrs = Self::list_addresses(&name)?;
                 for addr in addrs {
-                    if let IpAddr::V6(ipv6) = addr.address() {
+                    if let IpAddr::V6(ipv6) = addr.address()
+                        && !ipv6.is_unicast_link_local()
+                    {
                         let prefix_len = addr.network_length();
                         Self::remove_one_ipv6(&name, ipv6, prefix_len)?;
                     }

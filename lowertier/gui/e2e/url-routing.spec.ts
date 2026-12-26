@@ -26,7 +26,14 @@ async function installFixture(page: import("@playwright/test").Page) {
     } else if (path === "nodes") {
       response = { nodes: [] };
     } else if (path === "schema") {
-      response = { options: [] };
+      response = {
+        options: [
+          { path: "node.hostname", kind: "string", type: "string", apply: "live", doc: "Hostname.", values: [], fields: [] },
+          { path: "address.dhcp", kind: "bool", type: "bool", apply: "instance restart", default: "false", doc: "Assign virtual IPv4 and IPv6 addresses automatically when not set explicitly.", values: [], fields: [] },
+          { path: "address.ipv6", kind: "string", type: "string", apply: "instance restart", default: "", doc: "Virtual IPv6 address.", values: [], fields: [] },
+          { path: "gui.enabled", kind: "bool", type: "bool", apply: "instance restart", default: "true", doc: "Enable GUI.", values: [], fields: [] },
+        ],
+      };
     } else if (path === "rpc/GetLogConfig") {
       response = { level: "info" };
     } else if (path === "rpc/ReadLogs") {
@@ -91,4 +98,19 @@ test("clicking tabs reflects in the URL and supports reload and browser back/for
 
   await page.goBack();
   await expect(page).toHaveURL(/\/settings\/general$/);
+
+  // Editing a setting and switching tabs must NOT trigger a native browser confirm/alert dialog
+  let nativeDialogs = 0;
+  page.on("dialog", async (d) => {
+    nativeDialogs++;
+    await d.dismiss();
+  });
+  await page.getByLabel("node.hostname").fill("renamed-node");
+  await expect(page.getByRole("region", { name: "Unsaved changes" })).toContainText("1 unsaved change");
+  await page.getByRole("link", { name: "Access", exact: true }).click();
+  await expect(page).toHaveURL(/\/settings\/access$/);
+  await expect(page.getByRole("region", { name: "Unsaved changes" })).toContainText("1 unsaved change");
+  expect(nativeDialogs).toBe(0);
+  await page.getByRole("button", { name: "Discard", exact: true }).click();
+  await expect(page.getByRole("region", { name: "Unsaved changes" })).toHaveCount(0);
 });

@@ -404,12 +404,43 @@ impl Instance {
                 }
 
                 let mut used_ipv4 = HashSet::new();
+                let mut used_ipv6: HashSet<cidr::Ipv6Inet> = HashSet::new();
                 for route in routes {
-                    let Some(peer_ipv4_addr) = route.ipv4_addr else {
-                        continue;
-                    };
+                    if let Some(peer_ipv4_addr) = route.ipv4_addr {
+                        used_ipv4.insert(peer_ipv4_addr.into());
+                    }
+                    if let Some(peer_ipv6_addr) = route.ipv6_addr {
+                        used_ipv6.insert(peer_ipv6_addr.into());
+                    }
+                }
 
-                    used_ipv4.insert(peer_ipv4_addr.into());
+                // Keep automatic intra-mesh IPv6 aligned with any /64 prefix advertised by peers
+                // and free of collisions, without overriding explicit static address.ipv6.
+                let mut ipv6_changed = false;
+                if !global_ctx_c.has_explicit_ipv6() && !global_ctx_c.config.is_ipv6_disabled() {
+                    let peer_v6_prefix = used_ipv6
+                        .iter()
+                        .find(|inet| inet.network_length() == 64)
+                        .map(|inet| inet.network());
+                    if let Some(mut candidate_v6) = global_ctx_c.resolve_auto_ipv6(peer_v6_prefix) {
+                        while used_ipv6.contains(&candidate_v6) {
+                            let mut octets = candidate_v6.address().octets();
+                            let next_host =
+                                u64::from_be_bytes(octets[8..16].try_into().unwrap())
+                                    .wrapping_add(1)
+                                    .max(1);
+                            octets[8..16].copy_from_slice(&next_host.to_be_bytes());
+                            candidate_v6 = cidr::Ipv6Inet::new(
+                                std::net::Ipv6Addr::from(octets),
+                                candidate_v6.network_length(),
+                            )
+                            .unwrap();
+                        }
+                        if global_ctx_c.get_ipv6() != Some(candidate_v6) {
+                            global_ctx_c.set_auto_ipv6(Some(candidate_v6));
+                            ipv6_changed = true;
+                        }
+                    }
                 }
 
                 let dhcp_inet = used_ipv4.iter().next().unwrap_or(&default_ipv4_addr);
@@ -417,6 +448,7 @@ impl Instance {
                 if let Some(ip) = current_dhcp_ip
                     && ip.network() == dhcp_inet.network()
                     && !used_ipv4.contains(&ip)
+                    && !ipv6_changed
                 {
                     continue;
                 }
@@ -428,7 +460,7 @@ impl Instance {
                         && !used_ipv4.contains(ip)
                 });
 
-                if current_dhcp_ip == candidate_ipv4_addr {
+                if current_dhcp_ip == candidate_ipv4_addr && !ipv6_changed {
                     continue;
                 }
 
@@ -519,10 +551,11 @@ impl Instance {
                         return;
                     };
 
+                    let current_ipv6 = peer_mgr.get_global_ctx().get_ipv6();
                     let mut new_nic_ctx =
                         NicCtx::new(peer_mgr.get_global_ctx(), &peer_mgr, close_notifier.clone());
 
-                    if let Err(e) = new_nic_ctx.run(ipv4_addr, ipv6_addr).await {
+                    if let Err(e) = new_nic_ctx.run(ipv4_addr, current_ipv6).await {
                         if let Some(output_tx) = output_tx.take() {
                             let _ = output_tx.send(Err(e));
                             return;
@@ -571,6 +604,10 @@ impl Instance {
     }
 
     pub async fn run(&mut self) -> Result<(), Error> {
+        if let Some(auto_v6) = self.global_ctx.resolve_auto_ipv6(None) {
+            self.global_ctx.set_auto_ipv6(Some(auto_v6));
+            tracing::info!(ipv6 = %auto_v6, "assigned automatic intra-mesh IPv6 ULA");
+        }
         self.prepare_delegation_config().await?;
         self.listener_manager
             .lock()
@@ -588,8 +625,9 @@ impl Instance {
             Self::clear_nic_ctx(self.nic_ctx.clone()).await;
 
             #[cfg(not(mobile))]
-            if self.global_ctx.config.get_flags().tun_mode()
-                == crate::common::config::TunMode::Kernel
+            if !self.global_ctx.config.get_dhcp()
+                && self.global_ctx.config.get_flags().tun_mode()
+                    == crate::common::config::TunMode::Kernel
             {
                 let (output_tx, output_rx) = oneshot::channel();
                 self.check_for_static_ip(output_tx);

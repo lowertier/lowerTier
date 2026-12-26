@@ -491,6 +491,7 @@ pub struct GlobalCtx {
 
     cached_ipv4: AtomicCell<Option<cidr::Ipv4Inet>>,
     cached_ipv6: AtomicCell<Option<cidr::Ipv6Inet>>,
+    auto_ipv6: AtomicCell<Option<cidr::Ipv6Inet>>,
     delegated_addrs: Mutex<Vec<DelegatedTunAddr>>,
     delegated_routes: Mutex<BTreeSet<cidr::IpCidr>>,
     multicast_membership_state: Mutex<MulticastMembershipState>,
@@ -909,6 +910,7 @@ impl GlobalCtx {
             transport_retries: Arc::default(),
             cached_ipv4: AtomicCell::new(None),
             cached_ipv6: AtomicCell::new(None),
+            auto_ipv6: AtomicCell::new(None),
             delegated_addrs: Mutex::new(Vec::new()),
             delegated_routes: Mutex::new(BTreeSet::new()),
             multicast_membership_state: Mutex::new(MulticastMembershipState::new()),
@@ -1198,11 +1200,19 @@ impl GlobalCtx {
         self.issue_event(GlobalCtxEvent::ConfigPatched);
     }
 
+    pub fn has_explicit_ipv6(&self) -> bool {
+        self.config.get_ipv6().is_some()
+    }
+
     pub fn get_ipv6(&self) -> Option<cidr::Ipv6Inet> {
         if let Some(ret) = self.cached_ipv6.load() {
             return Some(ret);
         }
-        let addr = self.config.get_ipv6();
+        let addr = self.config.get_ipv6().or_else(|| {
+            (!self.config.is_ipv6_disabled())
+                .then(|| self.auto_ipv6.load())
+                .flatten()
+        });
         self.cached_ipv6.store(addr);
         addr
     }
@@ -1210,6 +1220,34 @@ impl GlobalCtx {
     pub fn set_ipv6(&self, addr: Option<cidr::Ipv6Inet>) {
         self.config.set_ipv6(addr);
         self.cached_ipv6.store(None);
+    }
+
+    pub fn set_auto_ipv6(&self, addr: Option<cidr::Ipv6Inet>) {
+        self.auto_ipv6.store(addr);
+        self.cached_ipv6.store(None);
+    }
+
+    /// Derive a stable RFC 4193 intra-mesh IPv6 ULA (`/64`) for this node unless an explicit
+    /// static `address.ipv6` is set, `address.ipv6 = "off"`, or the node has no L3 overlay IP mode.
+    pub fn resolve_auto_ipv6(&self, prefix_override: Option<cidr::Ipv6Cidr>) -> Option<cidr::Ipv6Inet> {
+        if self.config.is_ipv6_disabled() || self.config.get_ipv6().is_some() {
+            return None;
+        }
+        if self.config.get_ipv4().is_none() && !self.config.get_dhcp() {
+            return None;
+        }
+        let secure_mode = self.config.get_secure_mode();
+        let pubkey_seed = secure_mode
+            .as_ref()
+            .and_then(|mode| mode.local_public_key.as_deref())
+            .filter(|k| !k.is_empty());
+        let id_bytes = self.id.as_bytes();
+        let node_seed = pubkey_seed.map(str::as_bytes).unwrap_or(id_bytes);
+        Some(derive_mesh_ipv6_ula(
+            &self.get_network_name(),
+            node_seed,
+            prefix_override,
+        ))
     }
 
     pub fn get_delegated_addrs(&self) -> Vec<DelegatedTunAddr> {
@@ -1999,5 +2037,109 @@ pub mod tests {
 
     pub fn get_mock_global_ctx() -> ArcGlobalCtx {
         get_mock_global_ctx_with_network(None)
+    }
+}
+
+/// Derive a deterministic RFC 4193 ULA `/64` address for a node within a mesh network.
+///
+/// Every node in the same network shares the same `/64` prefix (`fdXX:XXXX:XXXX:XXXX::/64`)
+/// unless a custom `/64` `prefix_override` is supplied, and receives a stable 64-bit
+/// interface identifier derived from its node identity seed.
+pub fn derive_mesh_ipv6_ula(
+    network_name: &str,
+    node_seed: &[u8],
+    prefix_override: Option<cidr::Ipv6Cidr>,
+) -> cidr::Ipv6Inet {
+    use sha2::Digest;
+
+    let mut bytes = [0u8; 16];
+    if let Some(prefix) = prefix_override.filter(|p| p.network_length() == 64) {
+        bytes[..8].copy_from_slice(&prefix.first_address().octets()[..8]);
+    } else {
+        let mut prefix_hasher = Sha256::new();
+        prefix_hasher.update(b"lowertier:intra-ipv6:prefix:v1\0");
+        prefix_hasher.update(network_name.as_bytes());
+        let prefix_digest = prefix_hasher.finalize();
+        bytes[0] = 0xfd;
+        bytes[1..8].copy_from_slice(&prefix_digest[..7]);
+    }
+
+    let mut host_hasher = Sha256::new();
+    host_hasher.update(b"lowertier:intra-ipv6:host:v1\0");
+    host_hasher.update(network_name.as_bytes());
+    host_hasher.update(b"\0");
+    host_hasher.update(node_seed);
+    let host_digest = host_hasher.finalize();
+    bytes[8..16].copy_from_slice(&host_digest[..8]);
+    // Avoid reserved all-zeros (subnet-router anycast) and all-ones interface IDs.
+    if bytes[8..16] == [0u8; 8] || bytes[8..16] == [0xffu8; 8] {
+        bytes[15] = 1;
+    }
+
+    cidr::Ipv6Inet::new(std::net::Ipv6Addr::from(bytes), 64).expect("valid /64 ULA")
+}
+
+#[cfg(test)]
+mod intra_ipv6_tests {
+    use super::*;
+    use crate::common::config::TomlConfigLoader;
+
+    #[test]
+    fn derive_mesh_ipv6_ula_shares_prefix_and_separates_nodes() {
+        let a = derive_mesh_ipv6_ula("lt-", b"node-a-pubkey", None);
+        let b = derive_mesh_ipv6_ula("lt-", b"node-b-pubkey", None);
+        let other_net = derive_mesh_ipv6_ula("office", b"node-a-pubkey", None);
+
+        assert_eq!(a.network_length(), 64);
+        assert_eq!(a.address().octets()[0], 0xfd);
+        assert_eq!(a.network(), b.network());
+        assert_ne!(a.address(), b.address());
+        assert_ne!(a.network(), other_net.network());
+        assert_eq!(a, derive_mesh_ipv6_ula("lt-", b"node-a-pubkey", None));
+
+        let custom: cidr::Ipv6Cidr = "fd12:3456:789a::/64".parse().unwrap();
+        let joined = derive_mesh_ipv6_ula("lt-", b"node-a-pubkey", Some(custom));
+        assert_eq!(joined.network(), custom);
+        assert_eq!(&joined.address().octets()[8..], &a.address().octets()[8..]);
+    }
+
+    #[test]
+    fn resolve_auto_ipv6_respects_explicit_static_and_off() {
+        let cfg = TomlConfigLoader::new_from_str(
+            "[network]\nname = \"mesh\"\nsecret = \"secret\"\n[address]\nipv4 = \"10.44.0.1/24\"\n",
+        )
+        .unwrap();
+        let ctx = GlobalCtx::new(cfg);
+        let auto = ctx.resolve_auto_ipv6(None).expect("auto ULA expected");
+        ctx.set_auto_ipv6(Some(auto));
+        assert_eq!(ctx.get_ipv6(), Some(auto));
+        assert!(!ctx.has_explicit_ipv6());
+
+        let cfg_off = TomlConfigLoader::new_from_str(
+            "[network]\nname = \"mesh\"\nsecret = \"secret\"\n[address]\nipv4 = \"10.44.0.1/24\"\nipv6 = \"off\"\n",
+        )
+        .unwrap();
+        let ctx_off = GlobalCtx::new(cfg_off);
+        assert_eq!(ctx_off.resolve_auto_ipv6(None), None);
+        assert_eq!(ctx_off.get_ipv6(), None);
+
+        let cfg_static = TomlConfigLoader::new_from_str(
+            "[network]\nname = \"mesh\"\nsecret = \"secret\"\n[address]\nipv4 = \"10.44.0.1/24\"\nipv6 = \"fd00:1::1/64\"\n",
+        )
+        .unwrap();
+        let ctx_static = GlobalCtx::new(cfg_static);
+        assert_eq!(ctx_static.resolve_auto_ipv6(None), None);
+        assert_eq!(
+            ctx_static.get_ipv6(),
+            Some("fd00:1::1/64".parse().unwrap())
+        );
+        assert!(ctx_static.has_explicit_ipv6());
+
+        let cfg_l2 = TomlConfigLoader::new_from_str(
+            "[network]\nname = \"mesh\"\nsecret = \"secret\"\n",
+        )
+        .unwrap();
+        let ctx_l2 = GlobalCtx::new(cfg_l2);
+        assert_eq!(ctx_l2.resolve_auto_ipv6(None), None);
     }
 }

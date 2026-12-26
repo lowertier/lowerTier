@@ -2147,9 +2147,20 @@ impl NicCtx {
             #[cfg(target_os = "windows")]
             self.start_windows_udp_broadcast_relay(ipv4_addr);
         }
-        // Assign IPv6 address if provided
+        // Assign IPv6 address if provided. Explicit static IPv6 errors fail startup; automatic
+        // intra-mesh ULA degrades cleanly if the host kernel has IPv6 disabled.
         if let Some(ipv6_addr) = ipv6_addr {
-            self.assign_ipv6_to_tun_device(ipv6_addr).await?;
+            if let Err(err) = self.assign_ipv6_to_tun_device(ipv6_addr).await {
+                if self.global_ctx.has_explicit_ipv6() {
+                    return Err(err);
+                }
+                tracing::warn!(
+                    ?ipv6_addr,
+                    ?err,
+                    "automatic intra-mesh IPv6 setup failed on host interface; continuing with IPv4 only"
+                );
+                self.global_ctx.set_auto_ipv6(None);
+            }
         }
 
         self.run_proxy_cidrs_route_updater().await?;

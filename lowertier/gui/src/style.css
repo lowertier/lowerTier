@@ -1,4 +1,9 @@
 @import "@ui-sdk/core/layer.css";
+@layer ui-sdk {
+  :where([data-slot][hidden]:not([hidden="until-found"])) {
+    display: none !important;
+  }
+}
 
 /* lowertier console. Clean white by day, near-black by night, one cobalt accent.
    Depth comes from tone and hairline edges, not shadows. */
@@ -992,6 +997,29 @@ td {
   overflow: hidden;
   color: var(--ink-2);
   font-size: 12.5px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+button.primary.danger {
+  background: var(--loss);
+  color: #ffffff;
+}
+
+.addr-stack {
+  display: grid;
+  gap: 1px;
+  justify-items: start;
+}
+
+.copy.address-v6 {
+  max-width: 196px;
+  font-size: 11.5px;
+  color: var(--muted);
+}
+
+.copy.address-v6 .mono {
+  overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }

@@ -147,7 +147,11 @@ function SelfDetail() {
           <dd class="mono">{node().ipv4_addr || NONE}</dd>
           <Show when={node().ipv6_addr}>
             <dt>IPv6 address</dt>
-            <dd class="mono">{node().ipv6_addr}</dd>
+            <dd>
+              <Copy text={bareAddress(node().ipv6_addr)} label="Copy IPv6 address" class="key">
+                <span class="mono">{node().ipv6_addr}</span>
+              </Copy>
+            </dd>
           </Show>
           <Show when={((node().delegated_leases ?? []) as Doc[]).length > 0}>
             <dt>Delegated IPs</dt>
@@ -332,6 +336,14 @@ export default function PeerDetail(props: { id: number; onClose: () => void; onE
                   </ul>
                 </Show>
                 <dl class="facts">
+                  <Show when={peer().addressV6}>
+                    <dt>IPv6 address</dt>
+                    <dd>
+                      <Copy text={bareAddress(peer().addressV6)} label={`Copy IPv6 address of ${peer().name}`} class="key">
+                        <span class="mono">{peer().addressV6}</span>
+                      </Copy>
+                    </dd>
+                  </Show>
                   <dt>Public key</dt>
                   <dd>
                     <Copy text={peer().key} label="Copy public key" class="key">

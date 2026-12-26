@@ -104,18 +104,21 @@ impl IfConfiguerTrait for MacIfConfiger {
         cidr_prefix: u8,
         cost: Option<i32>,
     ) -> Result<(), Error> {
-        let cmd = if let Some(cost) = cost {
+        let suffix = if let Some(cost) = cost {
             format!(
-                "route -n add -inet6 {}/{} -interface {} -hopcount {}",
+                "-inet6 {}/{} -interface {} -hopcount {}",
                 address, cidr_prefix, name, cost
             )
         } else {
-            format!(
-                "route -n add -inet6 {}/{} -interface {}",
-                address, cidr_prefix, name
-            )
+            format!("-inet6 {}/{} -interface {}", address, cidr_prefix, name)
         };
-        run_shell_cmd(cmd.as_str()).await
+        match run_shell_cmd(&format!("route -n add {suffix}")).await {
+            Ok(()) => Ok(()),
+            Err(Error::ShellCommandError(msg)) if msg.contains("File exists") => {
+                run_shell_cmd(&format!("route -n change {suffix}")).await
+            }
+            Err(err) => Err(err),
+        }
     }
 
     async fn remove_ipv6_route(

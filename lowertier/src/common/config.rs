@@ -471,6 +471,9 @@ pub trait ConfigLoader: Send + Sync {
 
     fn get_ipv6(&self) -> Option<cidr::Ipv6Inet>;
     fn set_ipv6(&self, addr: Option<cidr::Ipv6Inet>);
+    fn is_ipv6_disabled(&self) -> bool {
+        false
+    }
 
     fn get_accept_delegated(&self) -> bool;
     fn set_accept_delegated(&self, enabled: bool);
@@ -1910,6 +1913,15 @@ impl ConfigLoader for TomlConfigLoader {
 
     fn set_ipv6(&self, addr: Option<cidr::Ipv6Inet>) {
         self.config.lock().unwrap().ipv6 = addr.map(|addr| addr.to_string());
+    }
+
+    fn is_ipv6_disabled(&self) -> bool {
+        self.config
+            .lock()
+            .unwrap()
+            .ipv6
+            .as_deref()
+            .is_some_and(|s| s.trim().eq_ignore_ascii_case("off"))
     }
 
     fn get_accept_delegated(&self) -> bool {

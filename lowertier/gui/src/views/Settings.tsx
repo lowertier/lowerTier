@@ -1,7 +1,7 @@
 import { For, Match, Show, Switch as Pick, createEffect, createMemo, createSignal, createStore, onSettled } from "solid-js";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@ui-sdk/solid/collapsible";
 import { fromToml, rpc, toToml, type Doc } from "../api";
-import { Segmented, Switch } from "../components/controls";
+import { Dialog, Segmented, Switch } from "../components/controls";
 import BindAddresses from "../components/BindAddresses";
 import OutgoingInterfaces from "../components/OutgoingInterfaces";
 import { apply, busy, config, configured, loadSchema, lookup, readDefaultBootstrapPeers, restartPending, say, schema, writeDefaultBootstrapPeers, type OptionSpec } from "../config";
@@ -139,8 +139,20 @@ export default function Settings(props: { page: Page; onPage: (page: Page) => vo
   const subnet = () => overlaySubnet(draft("address.ipv4") || snapshot()?.node?.node?.ipv4_addr);
   const accessRules = () => access() ?? guiRules(configured("gui.allow"), configured("gui.open"));
   const changed = () => Object.keys(pending).length + (access() ? 1 : 0);
+  const sameValue = (a: unknown, b: unknown) => {
+    if (Object.is(a, b)) return true;
+    if (a == null && b == null) return true;
+    try {
+      return JSON.stringify(a) === JSON.stringify(b);
+    } catch {
+      return false;
+    }
+  };
   const editMany = (changes: Changes) => setPending((state) => {
-    Object.assign(state, changes);
+    for (const [path, value] of Object.entries(changes)) {
+      if (sameValue(value, configured(path))) delete state[path];
+      else state[path] = value;
+    }
   });
   const undo = (paths: string[]) => setPending((state) => {
     paths.forEach((path) => delete state[path]);
@@ -148,7 +160,8 @@ export default function Settings(props: { page: Page; onPage: (page: Page) => vo
   const edit = (path: string, value: unknown) => {
     if (path === "network.credential") editMany(credentialChanges(String(value)));
     else setPending((state) => {
-      state[path] = value;
+      if (sameValue(value, configured(path))) delete state[path];
+      else state[path] = value;
     });
   };
   const discard = () => {
@@ -217,18 +230,28 @@ export default function Settings(props: { page: Page; onPage: (page: Page) => vo
     </span>
   );
 
-  const Row = (props: { option: OptionSpec; label?: string; help?: string; resetLabel?: string }) => {
+  const Row = (props: { option: OptionSpec; label?: string; help?: string; resetLabel?: string; placeholder?: string }) => {
     const path = props.option.path;
     const value = () => configured(path);
     const edited = () => path in pending;
     const name = path.split(".").slice(1).join(".") || path;
+    const defaultPlaceholder = () => {
+      if (props.placeholder) return props.placeholder;
+      if (path === "address.ipv6") {
+        const activeV6 = snapshot()?.node?.node?.ipv6_addr;
+        return activeV6 ? `Auto (${activeV6})` : "Auto (intra-mesh ULA)";
+      }
+      return props.option.secret
+        ? (value() === REDACTED ? "Set, unchanged" : props.resetLabel ?? "Not set")
+        : props.option.default || (props.option.type === "string" ? "Not set" : props.option.type);
+    };
     return (
       <div class={["row", { edited: edited() }]}>
         <div class="label"><b>{props.label ?? LABELS[path] ?? words(name)}</b><code>{path}</code><p>{props.help ?? props.option.doc}</p></div>
         <div class={["control", { column: ["list", "intlist", "tables", "table"].includes(props.option.kind) }]}>
           <Pick fallback={
             <input type={props.option.secret ? "password" : "text"} autocomplete="off" spellcheck={false} aria-label={path}
-              placeholder={props.option.secret ? (value() === REDACTED ? "Set, unchanged" : props.resetLabel ?? "Not set") : props.option.default || (props.option.type === "string" ? "Not set" : props.option.type)}
+              placeholder={defaultPlaceholder()}
               value={props.option.secret ? (edited() ? draft(path) ?? "" : "") : edited() ? draft(path) ?? "" : text(props.option, value())}
               onInput={(event) => edit(path, event.currentTarget.value)} />
           }>
@@ -422,7 +445,6 @@ export default function Settings(props: { page: Page; onPage: (page: Page) => vo
               onClick={(event) => {
                 if (!shouldInterceptClick(event)) return;
                 event.preventDefault();
-                if (changed() && page !== props.page && !confirm("Discard unsaved changes?")) return;
                 props.onPage(page);
               }}
             >
@@ -513,13 +535,21 @@ function JoinCodes(props: { onAddMachine: () => void }) {
     },
   );
 
-  const revoke = async (id: string) => {
-    if (!confirm(`Revoke credential ${id}? Machines using it lose admission.`)) return;
+  const [revoking, setRevoking] = createSignal<string | null>(null);
+  const [revokeBusy, setRevokeBusy] = createSignal(false);
+
+  const confirmRevoke = async () => {
+    const id = revoking();
+    if (!id) return;
+    setRevokeBusy(true);
     try {
       const response = await rpc("RevokeCredential", { credential_id: id });
       say(response.revoked ? "The credential is revoked." : "The credential was already gone.");
+      setRevoking(null);
     } catch (caught) {
       say(caught instanceof Error ? caught.message : String(caught), true);
+    } finally {
+      setRevokeBusy(false);
     }
     void load();
   };
@@ -544,7 +574,7 @@ function JoinCodes(props: { onAddMachine: () => void }) {
                       <td>{(item.groups ?? []).join(", ") || "–"}</td>
                       <td>{item.expiry_unix ? new Date(item.expiry_unix * 1000).toLocaleString() : "–"}</td>
                       <td>{item.reusable === false ? "single machine" : "reusable"}</td>
-                      <td class="actions"><button type="button" class="link danger" onClick={() => revoke(item.credential_id)}>Revoke</button></td>
+                      <td class="actions"><button type="button" class="link danger" onClick={() => setRevoking(item.credential_id)}>Revoke</button></td>
                     </tr>}</For>
                   </tbody>
                 </table>
@@ -552,6 +582,25 @@ function JoinCodes(props: { onAddMachine: () => void }) {
             </Show>
           </Show>
         </div>
+      </Show>
+      <Show when={revoking()}>
+        {(id) => (
+          <Dialog title="Revoke credential" onClose={() => !revokeBusy() && setRevoking(null)}>
+            <div class="edit-form">
+              <p class="hint">
+                Revoke credential <code class="mono">{id()}</code>? Machines using it will lose network admission.
+              </p>
+              <div class="row-actions">
+                <button type="button" class="primary danger" disabled={revokeBusy()} onClick={confirmRevoke}>
+                  {revokeBusy() ? "Revoking…" : "Revoke credential"}
+                </button>
+                <button type="button" class="link" disabled={revokeBusy()} onClick={() => setRevoking(null)}>
+                  Cancel
+                </button>
+              </div>
+            </div>
+          </Dialog>
+        )}
       </Show>
     </section>
   );

@@ -419,7 +419,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         To("ipv6"),
         Restart,
         "",
-        "Virtual IPv6 address with prefix.",
+        "Virtual IPv6 address with prefix, \"auto\" for automatic intra-mesh ULA, or \"off\" to disable.",
     ),
     opt(
         "address.dhcp",
@@ -427,7 +427,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         To("dhcp"),
         Restart,
         "false",
-        "Choose a free virtual IPv4 address automatically.",
+        "Assign virtual IPv4 and IPv6 addresses automatically when not set explicitly.",
     ),
     opt(
         "address.accept_delegated",
