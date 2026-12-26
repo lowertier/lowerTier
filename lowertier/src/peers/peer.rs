@@ -405,6 +405,8 @@ impl Peer {
         SmallVec<[DirectConnCandidate; 8]>,
     ) {
         let now = std::time::Instant::now();
+        let flags = self.global_ctx.flags_arc();
+        let preferred_protocol = flags.default_protocol.as_str();
         let mut conns = SmallVec::<[ArcPeerConn; 8]>::new();
         let mut candidates = SmallVec::<[DirectConnCandidate; 8]>::new();
         for entry in self.conns.iter() {
@@ -416,6 +418,13 @@ impl Peer {
             let speed_bps = conn
                 .fresh_speed_sample(now)
                 .map_or(0, |sample| sample.delivery_bps);
+            let preferred_rank = match conn.tunnel_type() {
+                Some(proto) if proto == preferred_protocol => 0,
+                Some("quic") => 1,
+                Some("wss") => 2,
+                Some("h2") => 3,
+                _ => 4,
+            };
             conns.push(conn.clone());
             candidates.push(DirectConnCandidate {
                 conn_id: conn.get_conn_id(),
@@ -424,10 +433,11 @@ impl Peer {
                 saturated: snap.saturated,
                 latency_us,
                 speed_bps,
+                preferred_rank,
             });
         }
-        // Stable deterministic ordering by conn_id so burstlet stickiness and
-        // round-robin indices do not fluctuate across DashMap iterations.
+        // Stable deterministic ordering by conn_id so flow assignments do not
+        // fluctuate across DashMap iterations.
         let mut order: SmallVec<[usize; 8]> = (0..conns.len()).collect();
         order.sort_unstable_by_key(|&i| candidates[i].conn_id);
         let sorted_conns = order.iter().map(|&i| conns[i].clone()).collect();
@@ -443,12 +453,7 @@ impl Peer {
         if self.conns.len() > 1 && self.packet_is_direct_multipath_data(&msg, &policy) {
             let (conns, candidates) = self.collect_live_direct_candidates();
             if conns.len() > 1 {
-                let (idx, mp_seq) =
-                    self.direct_multipath
-                        .assign_packet(&candidates, flow_hash, msg.buf_len());
-                if let Some(seq) = mp_seq {
-                    msg.multipath_seq = Some(seq);
-                }
+                let idx = self.direct_multipath.assign_flow(&candidates, flow_hash);
                 conns[idx].send_msg(msg).await?;
                 return Ok(());
             }
@@ -474,20 +479,13 @@ impl Peer {
             let (conns, candidates) = self.collect_live_direct_candidates();
             if conns.len() > 1 {
                 let mut grouped: SmallVec<[(ArcPeerConn, PacketBatch); 4]> = SmallVec::new();
-                for mut packet in batch {
+                for packet in batch {
                     let policy = Self::packet_connection_policy(&packet);
                     let flow_hash = packet
                         .flow_hash()
                         .unwrap_or_else(|| classify_packet_flow(&packet).hash);
                     let chosen_conn = if self.packet_is_direct_multipath_data(&packet, &policy) {
-                        let (idx, mp_seq) = self.direct_multipath.assign_packet(
-                            &candidates,
-                            flow_hash,
-                            packet.buf_len(),
-                        );
-                        if let Some(seq) = mp_seq {
-                            packet.multipath_seq = Some(seq);
-                        }
+                        let idx = self.direct_multipath.assign_flow(&candidates, flow_hash);
                         conns[idx].clone()
                     } else {
                         let Some(conn) = self.select_conn_for_flow(policy, flow_hash) else {

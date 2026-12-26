@@ -56,10 +56,8 @@ const CONNECT_IP_PATH: &str = "/.well-known/masque/ip/%2A/%2A/";
 const HTTP2_TRANSPORT_BINDING_LABEL: &[u8] = b"EXPORTER-LowTier-Http2-PeerConn-v1";
 const HTTP2_TRANSPORT_BINDING_CONTEXT: &[u8] =
     b"Noise_XXhfs_25519+MLKEM768_ChaChaPoly_SHA256|peerconn-v4|h2";
-// 8 ms * 650 Mbit is 0.65 MiB. Unique from_owner slabs in a 16 MiB
-// window blow the 20 MiB process RSS cap. 2 MiB is still 3x that BDP.
-const HTTP2_STREAM_WINDOW: u32 = 2 * 1024 * 1024;
-const HTTP2_CONN_WINDOW: u32 = 4 * 1024 * 1024;
+const HTTP2_STREAM_WINDOW: u32 = 4 * 1024 * 1024;
+const HTTP2_CONN_WINDOW: u32 = 8 * 1024 * 1024;
 const HTTP2_MAX_FRAME: u32 = 256 * 1024;
 // h2 flushes TLS after every DATA frame. Match the TLS record / SETTINGS
 // default so each flush carries a full record instead of one overlay packet.
@@ -68,17 +66,17 @@ const TCP_MTU_BYTES: usize = 2000;
 
 fn window_sizes() -> (u32, u32) {
     let budget = crate::common::global_ctx::global_process_memory_governor().limit();
-    if budget <= 64 * 1024 * 1024 {
-        return (256 * 1024, 512 * 1024);
+    if budget <= 20 * 1024 * 1024 {
+        return (512 * 1024, 1024 * 1024);
     }
-    if budget <= 192 * 1024 * 1024 {
-        return (1024 * 1024, 2 * 1024 * 1024);
+    if budget <= 64 * 1024 * 1024 {
+        return (2 * 1024 * 1024, 4 * 1024 * 1024);
     }
     // WINDOW_UPDATE is batched; leave credit for data sent during its round trip.
     let scale = if cfg!(target_os = "linux")
         && std::env::var_os("LOWTIER_ENABLE_TCP_LARGE_BUFFERS").is_some()
     {
-        4
+        2
     } else {
         1
     };

@@ -101,8 +101,8 @@ const QUIC_MIN_CONNECTION_RECEIVE_WINDOW_BYTES: u64 = 512 * 1024;
 const QUIC_CONNECTION_RECEIVE_WINDOW_BYTES: u64 = 16 * 1024 * 1024;
 const QUIC_MAX_CONNECTION_RECEIVE_WINDOW_BYTES: u64 = 32 * 1024 * 1024;
 const QUIC_CONNECTION_SEND_WINDOW_BYTES: u64 = 8 * 1024 * 1024;
-const QUIC_LOW_MEMORY_BUDGET_BYTES: usize = 64 * 1024 * 1024;
-const QUIC_MEDIUM_MEMORY_BUDGET_BYTES: usize = 192 * 1024 * 1024;
+const QUIC_LOW_MEMORY_BUDGET_BYTES: usize = 20 * 1024 * 1024;
+const QUIC_MEDIUM_MEMORY_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 const QUIC_PENDING_ACCEPT_BUFFER_BYTES: u64 = 256 * 1024;
 // Idle loopback RSS grew by about 260 KiB per endpoint. Allow approximately four times that amount.
 // This charge bounds admission, not peak RSS when connections fill their windows together.
@@ -1236,9 +1236,9 @@ fn quic_buffer_profile(flags: &Flags, memory_budget_bytes: usize) -> QuicBufferP
         QuicBufferProfile {
             stream_receive_window,
             receive_window,
-            send_window: 2 * 1024 * 1024,
-            datagram_receive_buffer: 1024 * 1024,
-            datagram_send_buffer: 512 * 1024,
+            send_window: 4 * 1024 * 1024,
+            datagram_receive_buffer: 2 * 1024 * 1024,
+            datagram_send_buffer: 1024 * 1024,
         }
     } else {
         let stream_receive_window = if explicit_small_stream {
@@ -7696,18 +7696,20 @@ mod pacing_configuration_tests {
     #[test]
     fn quic_buffer_profile_scales_down_for_embedded_budgets_and_respects_small_windows() {
         let mut flags = crate::common::config::gen_default_flags();
-        let embedded = quic_buffer_profile(&flags, 32 * 1024 * 1024);
+        let embedded = quic_buffer_profile(&flags, 16 * 1024 * 1024);
         assert_eq!(embedded.stream_receive_window, 1024 * 1024);
         assert_eq!(embedded.receive_window, 2 * 1024 * 1024);
         assert_eq!(embedded.datagram_receive_buffer, 512 * 1024);
         assert_eq!(embedded.datagram_send_buffer, 256 * 1024);
 
-        let router = quic_buffer_profile(&flags, 128 * 1024 * 1024);
-        assert_eq!(router.stream_receive_window, 2 * 1024 * 1024);
-        assert_eq!(router.receive_window, 4 * 1024 * 1024);
-        assert_eq!(router.datagram_receive_buffer, 1024 * 1024);
+        let small_vps = quic_buffer_profile(&flags, 48 * 1024 * 1024);
+        assert_eq!(small_vps.stream_receive_window, 2 * 1024 * 1024);
+        assert_eq!(small_vps.receive_window, 4 * 1024 * 1024);
+        assert_eq!(small_vps.send_window, 4 * 1024 * 1024);
+        assert_eq!(small_vps.datagram_receive_buffer, 2 * 1024 * 1024);
+        assert_eq!(small_vps.datagram_send_buffer, 1024 * 1024);
 
-        let server = quic_buffer_profile(&flags, 512 * 1024 * 1024);
+        let server = quic_buffer_profile(&flags, 256 * 1024 * 1024);
         assert_eq!(
             server.stream_receive_window,
             QUIC_STREAM_RECEIVE_WINDOW_BYTES
@@ -7721,7 +7723,7 @@ mod pacing_configuration_tests {
         // Explicit small windows must never be clamped upward to 8 MiB / 16 MiB.
         flags.quic_initial_receive_window = 512 * 1024;
         flags.quic_receive_window = 1024 * 1024;
-        let explicit_small = quic_buffer_profile(&flags, 512 * 1024 * 1024);
+        let explicit_small = quic_buffer_profile(&flags, 256 * 1024 * 1024);
         assert_eq!(explicit_small.stream_receive_window, 512 * 1024);
         assert_eq!(explicit_small.receive_window, 1024 * 1024);
     }

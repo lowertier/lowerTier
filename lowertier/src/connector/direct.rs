@@ -840,23 +840,24 @@ mod tests {
             let a = create_mock_peer_manager_secure("direct-mp".into(), "secret".into()).await;
             let b = create_mock_peer_manager_secure("direct-mp".into(), "secret".into()).await;
 
-            struct SeqCapture(mpsc::UnboundedSender<u32>);
+            struct FlowSeqCapture(mpsc::UnboundedSender<(u16, u32)>);
             #[async_trait::async_trait]
-            impl PeerPacketFilter for SeqCapture {
+            impl PeerPacketFilter for FlowSeqCapture {
                 async fn try_process_packet_from_peer(&self, packet: ZCPacket) -> Option<ZCPacket> {
                     if packet
                         .peer_manager_header()
                         .is_some_and(|h| h.packet_type == PacketType::Data as u8)
                         && packet.payload().len() >= 32
                     {
+                        let flow = u16::from_be_bytes(packet.payload()[20..22].try_into().unwrap());
                         let seq = u32::from_le_bytes(packet.payload()[28..32].try_into().unwrap());
-                        let _ = self.0.send(seq);
+                        let _ = self.0.send((flow, seq));
                     }
                     Some(packet)
                 }
             }
             let (rx_tx, mut rx_rx) = mpsc::unbounded_channel();
-            b.add_packet_process_pipeline(Box::new(SeqCapture(rx_tx)))
+            b.add_packet_process_pipeline(Box::new(FlowSeqCapture(rx_tx)))
                 .await;
 
             let mut servers = JoinSet::new();
@@ -912,36 +913,50 @@ mod tests {
                 })
                 .collect();
 
-            // Send 192 single-flow IPv4+UDP packets (constant 5-tuple, seq in UDP payload) in batches of 32.
-            const TOTAL: u32 = 192;
-            let mut batch = crate::tunnel::batch::PacketBatch::with_capacity(32);
-            for seq in 0..TOTAL {
-                let mut payload = vec![0_u8; 64];
-                payload[0] = 0x45; // IPv4 header
-                payload[9] = 17; // UDP
-                payload[12..16].copy_from_slice(&[10, 0, 0, 1]);
-                payload[16..20].copy_from_slice(&[10, 0, 0, 2]);
-                payload[20..24].copy_from_slice(&[0x12, 0x34, 0x56, 0x78]); // fixed UDP src/dst ports
-                payload[28..32].copy_from_slice(&seq.to_le_bytes());
-                let mut pkt = ZCPacket::new_with_payload(&payload);
-                pkt.fill_peer_manager_hdr(a.my_peer_id(), b.my_peer_id(), PacketType::Data as u8);
-                batch.try_push(pkt).unwrap();
-                if batch.len() == 32 {
-                    peer.send_msg_batch(std::mem::replace(
-                        &mut batch,
-                        crate::tunnel::batch::PacketBatch::with_capacity(32),
-                    ))
-                    .await
-                    .unwrap();
+            // Send 6 concurrent flows x 32 packets (= 192 packets) and verify all 3
+            // protocols carry traffic in parallel while every flow stays strictly in order.
+            const FLOWS: u16 = 6;
+            const PER_FLOW: u32 = 32;
+            const TOTAL: usize = (FLOWS as usize) * (PER_FLOW as usize);
+            let mut batch = crate::tunnel::batch::PacketBatch::with_capacity(24);
+            for seq in 0..PER_FLOW {
+                for flow in 0..FLOWS {
+                    let mut payload = vec![0_u8; 64];
+                    payload[0] = 0x45; // IPv4 header
+                    payload[9] = 17; // UDP
+                    payload[12..16].copy_from_slice(&[10, 0, 0, 1]);
+                    payload[16..20].copy_from_slice(&[10, 0, 0, 2]);
+                    payload[20..22].copy_from_slice(&(10_000 + flow).to_be_bytes());
+                    payload[22..24].copy_from_slice(&5000_u16.to_be_bytes());
+                    payload[28..32].copy_from_slice(&seq.to_le_bytes());
+                    let mut pkt = ZCPacket::new_with_payload(&payload);
+                    pkt.fill_peer_manager_hdr(
+                        a.my_peer_id(),
+                        b.my_peer_id(),
+                        PacketType::Data as u8,
+                    );
+                    batch.try_push(pkt).unwrap();
+                    if batch.len() == 24 {
+                        peer.send_msg_batch(std::mem::replace(
+                            &mut batch,
+                            crate::tunnel::batch::PacketBatch::with_capacity(24),
+                        ))
+                        .await
+                        .unwrap();
+                    }
                 }
             }
 
-            let mut received = Vec::with_capacity(TOTAL as usize);
-            while received.len() < TOTAL as usize {
-                let seq = rx_rx.recv().await.expect("all striped packets delivered");
-                received.push(seq);
+            let mut per_flow: std::collections::HashMap<u16, Vec<u32>> =
+                std::collections::HashMap::new();
+            for _ in 0..TOTAL {
+                let (flow, seq) = rx_rx.recv().await.expect("all flow packets delivered");
+                per_flow.entry(flow).or_default().push(seq);
             }
-            assert_eq!(received, (0..TOTAL).collect::<Vec<_>>());
+            for flow in 0..FLOWS {
+                let seqs = per_flow.get(&(10_000 + flow)).expect("all flows received");
+                assert_eq!(seqs, &(0..PER_FLOW).collect::<Vec<_>>(), "flow {flow}");
+            }
 
             let after = peer.list_peer_conns().await;
             for info in after {
