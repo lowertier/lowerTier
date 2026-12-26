@@ -75,57 +75,70 @@ impl Timer {
     }
 
     fn poll_timer(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let now = Instant::now();
-        if now >= self.deadline {
-            return Poll::Ready(Ok(()));
-        }
-        if self.armed != Some(self.deadline) {
-            let delay = self.deadline - now;
-            let specification = libc::itimerspec {
-                it_interval: libc::timespec {
-                    tv_sec: 0,
-                    tv_nsec: 0,
-                },
-                it_value: libc::timespec {
-                    tv_sec: delay.as_secs().try_into().map_err(|_| {
-                        io::Error::new(
-                            io::ErrorKind::InvalidInput,
-                            "QUIC deadline exceeds the timerfd range",
-                        )
-                    })?,
-                    tv_nsec: delay.subsec_nanos() as _,
-                },
-            };
-            // SAFETY: fd remains owned; specification is initialized and valid
-            // for the call. A null old_value requests no previous state.
-            let result = unsafe {
-                libc::timerfd_settime(self.fd.as_raw_fd(), 0, &specification, std::ptr::null_mut())
-            };
-            if result < 0 {
-                return Poll::Ready(Err(io::Error::last_os_error()));
-            }
-            self.armed = Some(self.deadline);
-        }
         loop {
-            let mut guard = ready!(self.fd.poll_read_ready(cx))?;
-            match guard.try_io(|fd| {
-                let mut expirations = 0u64;
-                // SAFETY: the owned nonblocking timerfd writes exactly one u64
-                // to this valid, aligned output buffer.
-                let bytes =
-                    unsafe { libc::read(fd.as_raw_fd(), (&mut expirations as *mut u64).cast(), 8) };
-                if bytes < 0 {
-                    Err(io::Error::last_os_error())
-                } else if bytes == 8 {
-                    Ok(())
-                } else {
-                    Err(io::Error::new(
-                        io::ErrorKind::UnexpectedEof,
-                        "short timerfd read",
-                    ))
+            let now = Instant::now();
+            if now >= self.deadline {
+                return Poll::Ready(Ok(()));
+            }
+            if self.armed != Some(self.deadline) {
+                let delay = self.deadline - now;
+                let specification = libc::itimerspec {
+                    it_interval: libc::timespec {
+                        tv_sec: 0,
+                        tv_nsec: 0,
+                    },
+                    it_value: libc::timespec {
+                        tv_sec: delay.as_secs().try_into().map_err(|_| {
+                            io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "QUIC deadline exceeds the timerfd range",
+                            )
+                        })?,
+                        tv_nsec: delay.subsec_nanos() as _,
+                    },
+                };
+                // SAFETY: fd remains owned; specification is initialized and valid
+                // for the call. A null old_value requests no previous state.
+                let result = unsafe {
+                    libc::timerfd_settime(
+                        self.fd.as_raw_fd(),
+                        0,
+                        &specification,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if result < 0 {
+                    return Poll::Ready(Err(io::Error::last_os_error()));
                 }
-            }) {
-                Ok(Ok(())) => return Poll::Ready(Ok(())),
+                self.armed = Some(self.deadline);
+            }
+            let result = {
+                let mut guard = ready!(self.fd.poll_read_ready(cx))?;
+                guard.try_io(|fd| {
+                    let mut expirations = 0u64;
+                    // SAFETY: the owned nonblocking timerfd writes exactly one u64
+                    // to this valid, aligned output buffer.
+                    let bytes = unsafe {
+                        libc::read(fd.as_raw_fd(), (&mut expirations as *mut u64).cast(), 8)
+                    };
+                    if bytes < 0 {
+                        Err(io::Error::last_os_error())
+                    } else if bytes == 8 {
+                        Ok(())
+                    } else {
+                        Err(io::Error::new(
+                            io::ErrorKind::UnexpectedEof,
+                            "short timerfd read",
+                        ))
+                    }
+                })
+            };
+            match result {
+                Ok(Ok(())) => {
+                    // An earlier armed expiration or reset may wake before the
+                    // current deadline; recheck and rearm if needed.
+                    self.armed = None;
+                }
                 Ok(Err(error)) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Ok(Err(error)) => return Poll::Ready(Err(error)),
                 Err(_) => continue,

@@ -35,6 +35,8 @@ fn lane_options_are_explicit_and_require_tls() {
         "wss://localhost",
         "wss://localhost?lanes=1",
         "h2://localhost",
+        "quic://localhost",
+        "quic://localhost?lanes=1",
     ] {
         assert_eq!(requested(&value.parse().unwrap()).unwrap(), 1);
     }
@@ -46,6 +48,14 @@ fn lane_options_are_explicit_and_require_tls() {
         requested(&"wss://localhost?lanes=4".parse().unwrap()).unwrap(),
         4
     );
+    assert_eq!(
+        requested(&"quic://localhost?lanes=2".parse().unwrap()).unwrap(),
+        2
+    );
+    assert_eq!(
+        requested(&"quic://localhost?lanes=4".parse().unwrap()).unwrap(),
+        4
+    );
     for value in [
         "wss://localhost?via=cdn&lanes=2",
         "wss://localhost?via=PROXY&lanes=4",
@@ -53,6 +63,9 @@ fn lane_options_are_explicit_and_require_tls() {
         "wss://localhost?lanes=3",
         "wss://localhost?lanes=2&lanes=1",
         "wss://localhost?lanes=0",
+        "quic://localhost?lanes=3",
+        "quic://localhost?lanes=0",
+        "quic://localhost?via=cdn&lanes=2",
     ] {
         assert!(requested(&value.parse().unwrap()).is_err(), "{value}");
     }
@@ -77,6 +90,17 @@ fn join_proof_binds_both_connections_role_and_group() {
         bytes: [2; 32],
     };
     assert!(join_record(binding(1), other_kind, 1, 2, id).is_err());
+    let quic_primary = TransportBinding {
+        kind: TransportBindingKind::QuicTlsExporterV1,
+        bytes: [7; 32],
+    };
+    let quic_other = TransportBinding {
+        kind: TransportBindingKind::QuicTlsExporterV1,
+        bytes: [8; 32],
+    };
+    let quic_record = join_record(quic_primary, quic_other, 1, 4, id).unwrap();
+    verify_record(&quic_record, quic_primary, quic_other, 1, 4, id).unwrap();
+    assert!(join_record(quic_primary, other_kind, 1, 4, id).is_err());
 }
 
 #[test]

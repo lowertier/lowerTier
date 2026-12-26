@@ -350,7 +350,7 @@ pub(crate) fn validate_camouflage_listeners(
     listeners: &[url::Url],
 ) -> anyhow::Result<()> {
     for listener in listeners {
-        if listener.scheme() == "wss" {
+        if matches!(listener.scheme(), "wss" | "h2" | "quic") {
             crate::tunnel::tcp_lanes::requested(listener)?;
         }
         let address = match listener.scheme() {

@@ -124,6 +124,42 @@ pub type ReceiveBackpressure = Arc<AtomicBool>;
 pub struct TunnelPathState {
     pub(crate) peer_authenticated: AtomicBool,
     pub(crate) info: parking_lot::RwLock<TunnelInfo>,
+    siblings: parking_lot::Mutex<Vec<std::sync::Weak<TunnelPathState>>>,
+}
+
+impl TunnelPathState {
+    pub(crate) fn new(info: TunnelInfo, peer_authenticated: bool) -> Self {
+        Self {
+            peer_authenticated: AtomicBool::new(peer_authenticated),
+            info: parking_lot::RwLock::new(info),
+            siblings: parking_lot::Mutex::new(Vec::new()),
+        }
+    }
+
+    pub(crate) fn link_sibling(&self, sibling: &Arc<TunnelPathState>) {
+        if self
+            .peer_authenticated
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            sibling.mark_peer_authenticated();
+        }
+        let mut siblings = self.siblings.lock();
+        siblings.retain(|weak| weak.strong_count() > 0);
+        siblings.push(Arc::downgrade(sibling));
+    }
+
+    pub(crate) fn mark_peer_authenticated(&self) {
+        self.peer_authenticated
+            .store(true, std::sync::atomic::Ordering::Release);
+        let siblings: Vec<Arc<TunnelPathState>> = {
+            let mut guard = self.siblings.lock();
+            guard.retain(|weak| weak.strong_count() > 0);
+            guard.iter().filter_map(std::sync::Weak::upgrade).collect()
+        };
+        for sibling in siblings {
+            sibling.mark_peer_authenticated();
+        }
+    }
 }
 
 pub trait ZCPacketStream: Stream<Item = StreamItem> + Send {}

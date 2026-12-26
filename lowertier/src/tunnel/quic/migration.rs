@@ -676,10 +676,10 @@ fn local_migration_policy_checks_the_socket_namespace() {
     flags.underlay_deny_interfaces = vec!["lo".to_owned()];
     config.set_flags(flags);
     let context = Arc::new(GlobalCtx::new(config));
-    let state = Arc::new(crate::tunnel::TunnelPathState {
-        peer_authenticated: std::sync::atomic::AtomicBool::new(true),
-        info: RwLock::new(TunnelInfo::default()),
-    });
+    let state = Arc::new(crate::tunnel::TunnelPathState::new(
+        TunnelInfo::default(),
+        true,
+    ));
     let policy = QuicMigrationPolicy::new(&context, state);
     let local = "192.0.2.7:12345".parse().unwrap();
     assert!(ensure_local_allowed(&context.get_underlay_policy(), local).is_err());

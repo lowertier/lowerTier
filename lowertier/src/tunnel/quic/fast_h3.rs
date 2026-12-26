@@ -7,6 +7,7 @@
 //! via `quinn::RecvStream::read_chunks`.
 
 use std::{
+    collections::HashMap,
     future::Future,
     marker::PhantomData,
     pin::Pin,
@@ -20,10 +21,37 @@ use h3::{
     error::Code,
     quic::{self, ConnectionErrorIncoming, StreamErrorIncoming, StreamId, WriteBuf},
 };
+use parking_lot::Mutex as ParkingMutex;
 use quinn::{AcceptBi, AcceptUni, OpenBi, OpenUni, ReadError, VarInt};
 use tokio_util::sync::ReusableBoxFuture;
 
 type BoxStreamSync<'a, T> = Pin<Box<dyn Stream<Item = T> + Sync + Send + 'a>>;
+
+struct SendSlot {
+    stream: Option<quinn::SendStream>,
+    has_pending: bool,
+}
+
+type SharedSendSlot = Arc<ParkingMutex<SendSlot>>;
+type SendSlotRegistry = Arc<ParkingMutex<HashMap<u64, SharedSendSlot>>>;
+
+/// Handle allowing CONNECT-IP to claim direct zero-copy ownership of a
+/// bidirectional `quinn::SendStream` after HTTP/3 `HEADERS` have been flushed.
+#[derive(Clone)]
+pub(crate) struct SendStreamClaimer {
+    registry: SendSlotRegistry,
+}
+
+impl SendStreamClaimer {
+    pub(crate) fn claim(&self, id: StreamId) -> Option<quinn::SendStream> {
+        let slot = self.registry.lock().remove(&id.into_inner())?;
+        let mut guard = slot.lock();
+        if guard.has_pending {
+            return None;
+        }
+        guard.stream.take()
+    }
+}
 
 const INITIAL_RECV_CHUNKS: usize = 8;
 const MAX_RECV_CHUNKS: usize = 64;
@@ -34,6 +62,7 @@ const SEND_SLAB_THRESHOLD_BYTES: usize = 256;
 /// QUIC connection adapter implementing `h3::quic::Connection`.
 pub(crate) struct Connection {
     conn: quinn::Connection,
+    send_registry: SendSlotRegistry,
     incoming_bi: BoxStreamSync<'static, <AcceptBi<'static> as Future>::Output>,
     opening_bi: Option<BoxStreamSync<'static, <OpenBi<'static> as Future>::Output>>,
     incoming_uni: BoxStreamSync<'static, <AcceptUni<'static> as Future>::Output>,
@@ -41,9 +70,14 @@ pub(crate) struct Connection {
 }
 
 impl Connection {
-    pub(crate) fn new(conn: quinn::Connection) -> Self {
-        Self {
+    pub(crate) fn new_with_claimer(conn: quinn::Connection) -> (Self, SendStreamClaimer) {
+        let send_registry: SendSlotRegistry = Arc::new(ParkingMutex::new(HashMap::new()));
+        let claimer = SendStreamClaimer {
+            registry: send_registry.clone(),
+        };
+        let connection = Self {
             conn: conn.clone(),
+            send_registry,
             incoming_bi: Box::pin(stream::unfold(conn.clone(), |conn| async {
                 Some((conn.accept_bi().await, conn))
             })),
@@ -52,7 +86,8 @@ impl Connection {
                 Some((conn.accept_uni().await, conn))
             })),
             opening_uni: None,
-        }
+        };
+        (connection, claimer)
     }
 }
 
@@ -71,7 +106,7 @@ where
             .expect("incoming_bi stream never ends")
             .map_err(convert_connection_error)?;
         Poll::Ready(Ok(Self::BidiStream {
-            send: Self::SendStream::new(send),
+            send: Self::SendStream::new_claimable(send, self.send_registry.clone()),
             recv: Self::RecvStream::new(recv),
         }))
     }
@@ -89,6 +124,7 @@ where
     fn opener(&self) -> Self::OpenStreams {
         OpenStreams {
             conn: self.conn.clone(),
+            send_registry: self.send_registry.clone(),
             opening_bi: None,
             opening_uni: None,
         }
@@ -117,7 +153,7 @@ where
                 connection_error: convert_connection_error(e),
             })?;
         Poll::Ready(Ok(Self::BidiStream {
-            send: Self::SendStream::new(send),
+            send: Self::SendStream::new_claimable(send, self.send_registry.clone()),
             recv: RecvStream::new(recv),
         }))
     }
@@ -150,6 +186,7 @@ where
 /// Stream opener implementing `h3::quic::OpenStreams`.
 pub(crate) struct OpenStreams {
     conn: quinn::Connection,
+    send_registry: SendSlotRegistry,
     opening_bi: Option<BoxStreamSync<'static, <OpenBi<'static> as Future>::Output>>,
     opening_uni: Option<BoxStreamSync<'static, <OpenUni<'static> as Future>::Output>>,
 }
@@ -158,6 +195,7 @@ impl Clone for OpenStreams {
     fn clone(&self) -> Self {
         Self {
             conn: self.conn.clone(),
+            send_registry: self.send_registry.clone(),
             opening_bi: None,
             opening_uni: None,
         }
@@ -186,7 +224,7 @@ where
                 connection_error: convert_connection_error(e),
             })?;
         Poll::Ready(Ok(Self::BidiStream {
-            send: Self::SendStream::new(send),
+            send: Self::SendStream::new_claimable(send, self.send_registry.clone()),
             recv: RecvStream::new(recv),
         }))
     }
@@ -410,12 +448,26 @@ impl quic::RecvStream for RecvStream {
 }
 
 /// Send stream coalescing each H3 frame header + payload into one `Bytes` slice
-/// handed directly to `quinn::SendStream::write_chunks`.
+/// handed directly to `quinn::SendStream::write_chunks`, with optional handoff
+/// of the underlying `quinn::SendStream` for zero-copy CONNECT-IP DATA framing.
 pub(crate) struct SendStream<B: Buf> {
-    stream: quinn::SendStream,
+    id: StreamId,
+    slot: SharedSendSlot,
+    registry: Option<SendSlotRegistry>,
     pending: [Bytes; 1],
     scratch: BytesMut,
     _marker: PhantomData<fn(B)>,
+}
+
+impl<B> Drop for SendStream<B>
+where
+    B: Buf,
+{
+    fn drop(&mut self) {
+        if let Some(registry) = self.registry.take() {
+            registry.lock().remove(&self.id.into_inner());
+        }
+    }
 }
 
 impl<B> SendStream<B>
@@ -423,8 +475,33 @@ where
     B: Buf,
 {
     fn new(stream: quinn::SendStream) -> Self {
+        let num: u64 = stream.id().into();
+        let id = num.try_into().expect("invalid stream id");
         Self {
-            stream,
+            id,
+            slot: Arc::new(ParkingMutex::new(SendSlot {
+                stream: Some(stream),
+                has_pending: false,
+            })),
+            registry: None,
+            pending: [Bytes::new()],
+            scratch: BytesMut::new(),
+            _marker: PhantomData,
+        }
+    }
+
+    fn new_claimable(stream: quinn::SendStream, registry: SendSlotRegistry) -> Self {
+        let num: u64 = stream.id().into();
+        let id = num.try_into().expect("invalid stream id");
+        let slot = Arc::new(ParkingMutex::new(SendSlot {
+            stream: Some(stream),
+            has_pending: false,
+        }));
+        registry.lock().insert(num, slot.clone());
+        Self {
+            id,
+            slot,
+            registry: Some(registry),
             pending: [Bytes::new()],
             scratch: BytesMut::new(),
             _marker: PhantomData,
@@ -437,8 +514,16 @@ where
     B: Buf,
 {
     fn poll_ready(&mut self, cx: &mut task::Context<'_>) -> Poll<Result<(), StreamErrorIncoming>> {
+        let mut guard = self.slot.lock();
+        let Some(stream) = guard.stream.as_mut() else {
+            return Poll::Ready(Err(StreamErrorIncoming::ConnectionErrorIncoming {
+                connection_error: ConnectionErrorIncoming::InternalError(
+                    "HTTP/3 send stream was claimed for direct zero-copy framing".to_owned(),
+                ),
+            }));
+        };
         while !self.pending[0].is_empty() {
-            let poll = std::pin::pin!(self.stream.write_chunks(&mut self.pending)).poll(cx);
+            let poll = std::pin::pin!(stream.write_chunks(&mut self.pending)).poll(cx);
             match poll {
                 Poll::Pending => return Poll::Pending,
                 Poll::Ready(Ok(written)) => {
@@ -448,17 +533,23 @@ where
                 }
                 Poll::Ready(Err(err)) => {
                     self.pending[0] = Bytes::new();
+                    guard.has_pending = false;
                     return Poll::Ready(Err(convert_write_error_to_stream_error(err)));
                 }
             }
         }
+        guard.has_pending = false;
         Poll::Ready(Ok(()))
     }
 
     fn poll_finish(&mut self, cx: &mut task::Context<'_>) -> Poll<Result<(), StreamErrorIncoming>> {
         ready!(self.poll_ready(cx))?;
+        let mut guard = self.slot.lock();
+        let Some(stream) = guard.stream.as_mut() else {
+            return Poll::Ready(Ok(()));
+        };
         Poll::Ready(
-            self.stream
+            stream
                 .finish()
                 .map_err(|e| StreamErrorIncoming::Unknown(Box::new(e))),
         )
@@ -466,9 +557,11 @@ where
 
     fn reset(&mut self, reset_code: u64) {
         self.pending[0] = Bytes::new();
-        let _ = self
-            .stream
-            .reset(VarInt::from_u64(reset_code).unwrap_or(VarInt::MAX));
+        let mut guard = self.slot.lock();
+        guard.has_pending = false;
+        if let Some(stream) = guard.stream.as_mut() {
+            let _ = stream.reset(VarInt::from_u64(reset_code).unwrap_or(VarInt::MAX));
+        }
     }
 
     fn send_data<D: Into<WriteBuf<B>>>(&mut self, data: D) -> Result<(), StreamErrorIncoming> {
@@ -503,12 +596,12 @@ where
             wbuf.advance(len);
         }
         self.pending[0] = self.scratch.split().freeze();
+        self.slot.lock().has_pending = true;
         Ok(())
     }
 
     fn send_id(&self) -> StreamId {
-        let num: u64 = self.stream.id().into();
-        num.try_into().expect("invalid stream id")
+        self.id
     }
 }
 
@@ -524,7 +617,15 @@ where
         if !self.pending[0].is_empty() {
             panic!("poll_send called while send stream is not ready");
         }
-        let written = ready!(Pin::new(&mut self.stream).poll_write(cx, buf.chunk()))
+        let mut guard = self.slot.lock();
+        let Some(stream) = guard.stream.as_mut() else {
+            return Poll::Ready(Err(StreamErrorIncoming::ConnectionErrorIncoming {
+                connection_error: ConnectionErrorIncoming::InternalError(
+                    "HTTP/3 send stream was claimed for direct zero-copy framing".to_owned(),
+                ),
+            }));
+        };
+        let written = ready!(Pin::new(stream).poll_write(cx, buf.chunk()))
             .map_err(convert_write_error_to_stream_error)?;
         buf.advance(written);
         Poll::Ready(Ok(written))

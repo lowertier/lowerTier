@@ -972,6 +972,8 @@ mod tests {
             ("h2://localhost", 20),
             ("h2://localhost?lanes=1", 20),
             ("quic://localhost", 20),
+            ("quic://localhost?lanes=2", 20),
+            ("quic://localhost?lanes=4", 20),
             ("wss://localhost?lanes=4", 20),
         ] {
             assert_eq!(

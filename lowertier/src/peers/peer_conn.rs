@@ -4154,7 +4154,7 @@ impl PeerConn {
             guard.authenticate();
         }
         if let Some(state) = &self.tunnel_path_state {
-            state.peer_authenticated.store(true, Ordering::Release);
+            state.mark_peer_authenticated();
         }
     }
 

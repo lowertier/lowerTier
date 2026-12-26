@@ -2206,12 +2206,10 @@ const MAX_CONNECTION_EVENT_BATCHES_PER_POLL: usize = 8;
 /// Bound one macOS `sendmsg_x` connected transmit batch (matches `DARWIN_BATCH_SIZE`).
 const MAX_TRANSMIT_SEGMENTS: usize = 32;
 #[cfg(not(target_os = "macos"))]
-/// Bound one GSO burst below the platform maximum and below the 64 KiB IPv4/IPv6
-/// UDP payload ceiling.
-///
-/// Some software bridges advertise 64 segments but drop that full burst (or the
-/// kernel returns `EMSGSIZE` once `segments * mtu > 65507`) before the receiving
-/// QUIC task can drain it.
+/// Bound one Linux `UDP_SEGMENT` GSO burst to 20 segments (`20 * 1452 = 29040 B`),
+/// keeping each super-packet inside a 32 KiB (`order-3`) kernel `sk_buff` so
+/// default Linux `net.core.rmem_max` buffers pipeline smoothly without drops
+/// (`quinn-proto` additionally caps single GSO sends at 65400 B).
 const MAX_TRANSMIT_SEGMENTS: usize = 20;
 /// Cap a TAP-thread send so ACK processing is not starved forever.
 const MAX_EAGER_TRANSMIT_DATAGRAMS: usize = 4096;

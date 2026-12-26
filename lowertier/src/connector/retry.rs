@@ -199,12 +199,9 @@ pub(super) fn retain_with_pin(
         .filter(|attempt| remote.is_none_or(|remote| attempt._lease.key.1 == remote))
         .collect::<Vec<_>>();
     let path = inner.path_state().or_else(|| {
-        inner.info().map(|info| {
-            Arc::new(TunnelPathState {
-                peer_authenticated: std::sync::atomic::AtomicBool::new(false),
-                info: parking_lot::RwLock::new(info),
-            })
-        })
+        inner
+            .info()
+            .map(|info| Arc::new(TunnelPathState::new(info, false)))
     });
     if let Some(path) = &path {
         for attempt in &attempts {
@@ -357,10 +354,10 @@ mod tests {
         retries.endpoints.lock().get_mut(&key).unwrap().0 = Some(Instant::now());
         assert!(retries.begin("quic", address).is_ok());
         let live = retries.begin("h2", address).unwrap();
-        live._lease.paths.lock().push(Arc::new(TunnelPathState {
-            peer_authenticated: std::sync::atomic::AtomicBool::new(true),
-            info: parking_lot::RwLock::new(TunnelInfo::default()),
-        }));
+        live._lease
+            .paths
+            .lock()
+            .push(Arc::new(TunnelPathState::new(TunnelInfo::default(), true)));
         drop(live);
         assert!(retries.begin("h2", address).is_ok());
         let full = Arc::new(TransportRetries::default());

@@ -1560,6 +1560,18 @@ impl ZCPacket {
         self.into_bytes().slice(offset..)
     }
 
+    pub(crate) fn has_tunnel_prefix_headroom(&self, prefix_len: usize) -> bool {
+        let payload_offset = self
+            .packet_type
+            .get_packet_offsets()
+            .peer_manager_header_offset;
+        payload_offset >= prefix_len
+            || self
+                .reusable_prefix
+                .as_ref()
+                .is_some_and(|headroom| headroom.len() >= prefix_len)
+    }
+
     pub(crate) fn tunnel_payload_with_prefix_into_bytes(mut self, prefix: &[u8]) -> Bytes {
         let payload_offset = self
             .packet_type

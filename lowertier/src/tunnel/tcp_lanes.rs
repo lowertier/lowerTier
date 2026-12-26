@@ -43,9 +43,9 @@ pub(crate) fn requested(url: &url::Url) -> Result<usize, TunnelError> {
     if values.next().is_some() {
         return Err(TunnelError::InvalidAddr("duplicate lanes option".into()));
     }
-    if count > 1 && !matches!(url.scheme(), "wss" | "h2") {
+    if count > 1 && !matches!(url.scheme(), "wss" | "h2" | "quic") {
         return Err(TunnelError::InvalidAddr(
-            "TCP lanes require end-to-end TLS".into(),
+            "transport lanes require end-to-end TLS".into(),
         ));
     }
     if count > 1
@@ -111,8 +111,9 @@ fn binding_code(binding: TransportBinding) -> Result<u8, TunnelError> {
     match binding.kind {
         TransportBindingKind::Http2TlsExporterV1 => Ok(1),
         TransportBindingKind::WssTlsExporterV1 => Ok(2),
+        TransportBindingKind::QuicTlsExporterV1 => Ok(3),
         _ => Err(TunnelError::InvalidProtocol(
-            "unsupported TCP lane binding".into(),
+            "unsupported transport lane binding".into(),
         )),
     }
 }
@@ -377,6 +378,13 @@ impl TcpLanes {
             writers.push(lane.send);
             pending.push(PacketBatch::new());
         }
+        if let Some(primary_path) = tunnels[0].path_state() {
+            for sibling in &tunnels[1..] {
+                if let Some(sibling_path) = sibling.path_state() {
+                    primary_path.link_sibling(&sibling_path);
+                }
+            }
+        }
         let binding = TransportBinding {
             kind: TransportBindingKind::TlsExporterLanesV1,
             bytes: digest.finalize().into(),
@@ -418,12 +426,24 @@ impl Tunnel for TcpLanes {
         self.tunnels[0].info()
     }
 
+    fn path_state(&self) -> Option<Arc<super::TunnelPathState>> {
+        self.tunnels[0].path_state()
+    }
+
     fn transport_binding(&self) -> Option<TransportBinding> {
         Some(self.binding)
     }
 
     fn probe_guard(&self) -> Option<Arc<super::ProbeGuard>> {
         self.tunnels[0].probe_guard()
+    }
+
+    fn tcp_proxy(&self) -> Option<Arc<super::stream_proxy::ProxyEndpoint>> {
+        self.tunnels[0].tcp_proxy()
+    }
+
+    fn receive_backpressure(&self) -> Option<super::ReceiveBackpressure> {
+        self.tunnels[0].receive_backpressure()
     }
 }
 
