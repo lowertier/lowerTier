@@ -462,7 +462,7 @@ const DIRECT_AUTO_QUEUE_PRESSURE_BYTES: usize = 256 * 1024;
 const DIRECT_LATENCY_SLACK_US: u64 = 25_000;
 const DIRECT_AUTO_LATENCY_SLACK_US: u64 = 5_000;
 const DIRECT_LATENCY_BUCKET_US: u32 = 10_000;
-const DIRECT_DEGRADED_LOSS_PPM: u32 = 20_000;
+pub(crate) const DIRECT_DEGRADED_LOSS_PPM: u32 = 300_000;
 const DIRECT_PRIMARY_RTT_PENALTY_SLACK_US: u64 = 20_000;
 
 #[derive(Clone, Copy, Debug)]
@@ -553,9 +553,9 @@ impl DirectMultipathScheduler {
         let mut best_key = (
             true,
             true,
+            u8::MAX,
+            u8::MAX,
             true,
-            u8::MAX,
-            u8::MAX,
             std::cmp::Reverse(0_u64),
             true,
             u32::MAX,
@@ -583,16 +583,19 @@ impl DirectMultipathScheduler {
             } else {
                 c.latency_us
             };
+            // Keep healthy preferred primary NIC + protocol ahead of transient
+            // queue saturation so bursty high-rate QUIC flows are not demoted
+            // onto secondary NICs or TCP-over-TCP fallbacks.
             let key = (
                 is_degraded,
-                is_saturated,
                 is_much_slower_rtt,
                 c.source_rank,
                 c.preferred_rank,
+                is_saturated,
                 std::cmp::Reverse(speed_key),
                 c.latency_us == 0,
                 lat_bucket,
-                c.loss_ppm / 5_000,
+                c.loss_ppm / 50_000,
                 lat_exact,
                 c.conn_id,
             );
@@ -712,27 +715,34 @@ impl DirectMultipathScheduler {
             DirectParallelMode::Off => unreachable!(),
         };
 
-        // In Auto mode, do not spill healthy unsaturated primary traffic onto
-        // lower-priority fallback transports (e.g. TCP-over-TCP h2/wss) or
-        // secondary underlay NICs. Same-tier siblings (e.g. dual-stack QUIC
-        // IPv4 + IPv6) remain eligible once primary builds real queue pressure,
-        // and lower-priority fallbacks unlock only if primary actually saturates
-        // or degrades.
-        let primary_healthy_and_unsaturated =
-            !primary.saturated && primary.loss_ppm < DIRECT_DEGRADED_LOSS_PPM;
+        // In Auto mode, do not spill healthy primary traffic onto lower-priority
+        // fallback transports (e.g. TCP-over-TCP h2/wss) or secondary underlay
+        // NICs, even during transient queue bursts. Same-tier siblings (e.g.
+        // dual-stack QUIC IPv4 + IPv6 on the primary NIC) remain eligible once
+        // primary builds real queue pressure, and lower-priority fallbacks unlock
+        // immediately if primary degrades/stalls.
+        let primary_healthy = primary.loss_ppm < DIRECT_DEGRADED_LOSS_PPM;
+        let same_tier_unsaturated = candidates.iter().take(count).any(|c| {
+            !c.saturated
+                && (!any_healthy || c.loss_ppm < DIRECT_DEGRADED_LOSS_PPM)
+                && c.source_rank <= primary.source_rank
+                && c.preferred_rank <= primary.preferred_rank
+        });
         let mut eligible = 0_u16;
         for (i, c) in candidates.iter().take(count).enumerate() {
             if any_healthy && c.loss_ppm >= DIRECT_DEGRADED_LOSS_PPM {
                 continue;
             }
-            if any_unsaturated && c.saturated {
-                continue;
-            }
-            if mode == DirectParallelMode::Auto && primary_healthy_and_unsaturated {
+            if mode == DirectParallelMode::Auto && primary_healthy {
                 if c.source_rank > primary.source_rank || c.preferred_rank > primary.preferred_rank
                 {
                     continue;
                 }
+                if same_tier_unsaturated && c.saturated {
+                    continue;
+                }
+            } else if any_unsaturated && c.saturated {
+                continue;
             }
             if c.latency_us > 0 && u64::from(c.latency_us) > lat_ceiling {
                 continue;
@@ -750,6 +760,26 @@ impl DirectMultipathScheduler {
         let shard_idx = (flow_tag as usize) & (DIRECT_SHARD_COUNT - 1);
         let shard = &self.flows[shard_idx];
 
+        let sticky_allowed = |idx: usize| -> bool {
+            let c = &candidates[idx];
+            if any_healthy && c.loss_ppm >= DIRECT_DEGRADED_LOSS_PPM {
+                return false;
+            }
+            if (eligible & (1_u16 << idx)) != 0 {
+                return true;
+            }
+            // Keep an already-pinned healthy flow on its active connection
+            // across transient queue saturation so TCP never suffers mid-flow
+            // cross-transport reordering.
+            if mode == DirectParallelMode::Auto && primary_healthy {
+                c.source_rank <= primary.source_rank
+                    && c.preferred_rank <= primary.preferred_rank
+                    && (c.latency_us == 0 || u64::from(c.latency_us) <= lat_ceiling)
+            } else {
+                c.saturated && (c.latency_us == 0 || u64::from(c.latency_us) <= lat_ceiling)
+            }
+        };
+
         // Fast path: check existing sticky flow under a single shard lock.
         {
             let mut flows = shard.lock();
@@ -762,7 +792,7 @@ impl DirectMultipathScheduler {
                         .iter()
                         .take(count)
                         .position(|c| c.conn_id == state.active_conn)
-                    && ((eligible & (1_u16 << idx)) != 0 || !any_unsaturated)
+                    && sticky_allowed(idx)
                 {
                     state.last_tx = now;
                     return idx;
@@ -844,7 +874,7 @@ impl DirectMultipathScheduler {
                 .iter()
                 .take(count)
                 .position(|c| c.conn_id == state.active_conn)
-            && ((eligible & (1_u16 << idx)) != 0 || !any_unsaturated)
+            && sticky_allowed(idx)
         {
             state.last_tx = now;
             return idx;
@@ -1569,15 +1599,33 @@ mod tests {
             "sibling_counts={sibling_counts:?}"
         );
 
-        // If primary actually saturates, Auto mode cleanly fails over onto the next healthy tier
-        // (and onto tier 2 if tier 1 also saturates) rather than pinning traffic to the saturated link.
+        // Transient queue saturation or normal BBR/policer UDP loss (e.g. 10%)
+        // on a healthy preferred primary (QUIC) must NOT spill flows onto
+        // lower-priority TCP-over-TCP fallbacks (H2/WSS).
         let t_overflow = t_sibling + Duration::from_secs(3);
         let mut saturated_primary = healthy;
         saturated_primary[0].saturated = true;
+        saturated_primary[0].loss_ppm = 100_000; // 10% BBR policer loss
+        for flow in 0..6_u64 {
+            assert_eq!(
+                scheduler.assign_flow_at(
+                    &saturated_primary,
+                    780 + flow,
+                    DirectParallelMode::Auto,
+                    t_overflow,
+                ),
+                0
+            );
+        }
+
+        // If primary actually degrades/stalls, Auto mode immediately fails over
+        // onto the next healthy tier (and onto tier 2 if tier 1 also degrades).
+        let mut degraded_primary = healthy;
+        degraded_primary[0].loss_ppm = DIRECT_DEGRADED_LOSS_PPM;
         let mut overflow_counts = [0_usize; 3];
         for flow in 0..6_u64 {
             let idx = scheduler.assign_flow_at(
-                &saturated_primary,
+                &degraded_primary,
                 780 + flow,
                 DirectParallelMode::Auto,
                 t_overflow,
@@ -1585,10 +1633,10 @@ mod tests {
             overflow_counts[idx] += 1;
         }
         assert_eq!(overflow_counts, [0, 6, 0]);
-        saturated_primary[1].saturated = true;
+        degraded_primary[1].loss_ppm = DIRECT_DEGRADED_LOSS_PPM;
         assert_eq!(
             scheduler.assign_flow_at(
-                &saturated_primary,
+                &degraded_primary,
                 799,
                 DirectParallelMode::Auto,
                 t_overflow,
@@ -1688,7 +1736,7 @@ mod tests {
             1
         );
 
-        // Lossy secondary Wi-Fi (20% loss) never beats healthy primary Ethernet even with lower RTT.
+        // Lossy secondary Wi-Fi (degraded ping loss) never beats healthy primary Ethernet even with lower RTT.
         let wifi_vs_eth = [
             DirectConnCandidate {
                 conn_id: PeerConnId::new_v4(),
@@ -1698,7 +1746,7 @@ mod tests {
                 latency_us: 150_000,
                 speed_bps: 0,
                 preferred_rank: 0,
-                loss_ppm: 200_000,
+                loss_ppm: DIRECT_DEGRADED_LOSS_PPM,
                 source_rank: 1,
             },
             DirectConnCandidate {

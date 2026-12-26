@@ -66,7 +66,7 @@ fn allowed_interface_ips(
     for interface in ordered {
         for network in &interface.ips {
             let addr = network.ip();
-            if !policy.allows_ip(addr) {
+            if !policy.allows_local_ip(addr) {
                 tracing::debug!(interface = %interface.name, %addr, "underlay policy removed address");
                 continue;
             }
@@ -92,6 +92,46 @@ fn allowed_interface_ips(
                 _ => {}
             }
         }
+    }
+
+    if !policy.allowed_ipv4_addrs().is_empty() {
+        let mut ranked_v4 = Vec::with_capacity(policy.allowed_ipv4_addrs().len());
+        for &target in policy.allowed_ipv4_addrs() {
+            if ipv4.contains(&target) {
+                ranked_v4.push(target);
+            } else if policy.allowed_interfaces().is_empty()
+                && !interfaces.iter().any(|iface| {
+                    iface
+                        .ips
+                        .iter()
+                        .any(|net| net.ip() == IpAddr::V4(target))
+                })
+            {
+                // Keep manually configured bind IPs not belonging to a denied interface
+                // (e.g. aliases or pre-configured addresses).
+                ranked_v4.push(target);
+            }
+        }
+        ipv4 = ranked_v4;
+    }
+
+    if !policy.allowed_ipv6_addrs().is_empty() {
+        let mut ranked_v6 = Vec::with_capacity(policy.allowed_ipv6_addrs().len());
+        for &target in policy.allowed_ipv6_addrs() {
+            if ipv6.contains(&target) {
+                ranked_v6.push(target);
+            } else if policy.allowed_interfaces().is_empty()
+                && !interfaces.iter().any(|iface| {
+                    iface
+                        .ips
+                        .iter()
+                        .any(|net| net.ip() == IpAddr::V6(target))
+                })
+            {
+                ranked_v6.push(target);
+            }
+        }
+        ipv6 = ranked_v6;
     }
 
     (ipv4, ipv6)
@@ -719,9 +759,14 @@ impl IPCollector {
         let mut ret = GetIpListResponse::default();
 
         // Enumerate OS interfaces once; apply the IPv4 interface filter only
-        // when `underlay.interfaces` is unset (otherwise preserve exact user rank).
+        // when neither `underlay.interfaces` nor IPv4 `underlay.addresses` is set
+        // (otherwise preserve exact user rank).
         let all_interfaces = Self::collect_raw_interfaces(net_ns.clone()).await;
-        let filtered_v4_interfaces = if policy.allowed_interfaces().is_empty() {
+        let auto_v4 =
+            policy.allowed_interfaces().is_empty() && policy.allowed_ipv4_addrs().is_empty();
+        let auto_v6 =
+            policy.allowed_interfaces().is_empty() && policy.allowed_ipv6_addrs().is_empty();
+        let filtered_v4_interfaces = if auto_v4 {
             Some(Self::filter_interfaces(&all_interfaces).await)
         } else {
             None
@@ -732,19 +777,22 @@ impl IPCollector {
         let (mut ipv4, _) = allowed_interface_ips(v4_source_ifaces, &policy);
         let (_, mut ipv6) = allowed_interface_ips(&all_interfaces, &policy);
 
-        if policy.allowed_interfaces().is_empty() {
+        if auto_v4 || auto_v6 {
             let (raw_v4, raw_v6) = Self::detect_default_local_ips(net_ns).await;
-            let default_v4 = raw_v4.filter(|v4_addr| {
-                tracing::trace!("got local ipv4: {}", v4_addr);
-                fallback_source_allowed((*v4_addr).into(), &all_interfaces, &policy)
-            });
-            prioritize_default_source(&mut ipv4, default_v4);
-
-            let default_v6 = raw_v6.filter(|v6_addr| {
-                tracing::trace!("got local ipv6: {}", v6_addr);
-                fallback_source_allowed((*v6_addr).into(), &all_interfaces, &policy)
-            });
-            prioritize_default_source(&mut ipv6, default_v6);
+            if auto_v4 {
+                let default_v4 = raw_v4.filter(|v4_addr| {
+                    tracing::trace!("got local ipv4: {}", v4_addr);
+                    fallback_source_allowed((*v4_addr).into(), &all_interfaces, &policy)
+                });
+                prioritize_default_source(&mut ipv4, default_v4);
+            }
+            if auto_v6 {
+                let default_v6 = raw_v6.filter(|v6_addr| {
+                    tracing::trace!("got local ipv6: {}", v6_addr);
+                    fallback_source_allowed((*v6_addr).into(), &all_interfaces, &policy)
+                });
+                prioritize_default_source(&mut ipv6, default_v6);
+            }
         }
 
         ret.interface_ipv4s = ipv4.into_iter().map(Into::into).collect();
@@ -871,6 +919,58 @@ mod tests {
                 Ipv4Addr::new(192, 0, 2, 20),
             ]
         );
+    }
+
+    #[test]
+    fn underlay_addresses_filters_and_ranks_ipv4_and_ipv6_independently() {
+        let interfaces = [
+            iface("en0", &["10.44.0.18/16", "2001:db8:1::10/64"]),
+            iface("en1", &["10.44.0.14/16", "2001:db8:2::20/64"]),
+            iface("tailscale0", &["100.64.0.2/32"]),
+        ];
+
+        // Selecting IPv4 locks IPv4 in user rank order while keeping IPv6 automatic.
+        let v4_only = UnderlayPolicy::with_rules(
+            &[],
+            &["10.44.0.14".into(), "10.44.0.18".into()],
+            &["tailscale0".into()],
+            &[],
+        )
+        .unwrap();
+        let (v4, v6) = allowed_interface_ips(&interfaces, &v4_only);
+        assert_eq!(
+            v4,
+            vec![Ipv4Addr::new(10, 44, 0, 14), Ipv4Addr::new(10, 44, 0, 18)]
+        );
+        assert_eq!(v6.len(), 2);
+
+        // Selecting IPv6 locks IPv6 while keeping IPv4 automatic; manual custom IPs pass if not denied.
+        let v6_and_manual = UnderlayPolicy::with_rules(
+            &[],
+            &["2001:db8:2::20".into(), "2001:db8:9::99".into()],
+            &["tailscale0".into()],
+            &[],
+        )
+        .unwrap();
+        let (v4, v6) = allowed_interface_ips(&interfaces, &v6_and_manual);
+        assert_eq!(v4.len(), 2);
+        assert_eq!(
+            v6,
+            vec![
+                "2001:db8:2::20".parse::<Ipv6Addr>().unwrap(),
+                "2001:db8:9::99".parse::<Ipv6Addr>().unwrap(),
+            ]
+        );
+
+        // An address assigned to a denied interface must never be emitted even if listed.
+        let denied_iface_ip = UnderlayPolicy::with_rules(
+            &[],
+            &["100.64.0.2".into()],
+            &["tailscale0".into()],
+            &[],
+        )
+        .unwrap();
+        assert!(allowed_interface_ips(&interfaces, &denied_iface_ip).0.is_empty());
     }
 
     fn iface(name: &str, ips: &[&str]) -> NetworkInterface {

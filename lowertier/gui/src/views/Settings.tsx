@@ -2,6 +2,7 @@ import { For, Index, Match, Show, Switch as Pick, createEffect, createMemo, crea
 import { createStore, produce } from "solid-js/store";
 import { fromToml, rpc, toToml, type Doc } from "../api";
 import { Segmented, Switch } from "../components/controls";
+import BindAddresses from "../components/BindAddresses";
 import OutgoingInterfaces from "../components/OutgoingInterfaces";
 import { apply, busy, config, configured, loadSchema, lookup, readDefaultBootstrapPeers, restartPending, say, schema, writeDefaultBootstrapPeers, type OptionSpec } from "../config";
 import { words } from "../format";
@@ -37,7 +38,7 @@ const LAYOUT: Record<Exclude<Page, "advanced">, [string, string[]][]> = {
     ["Control channel", ["control.default", "control.allow", "control.token_group"]],
   ],
   connectivity: [
-    ["Outgoing interfaces", ["underlay.interfaces"]],
+    ["Outgoing interfaces & bind IPs", ["underlay.interfaces", "underlay.addresses"]],
     ["Listeners", ["transport.listen", "transport.advertise", "transport.protocols", "transport.prefer", "transport.parallel"]],
     ["Port 443 / SNI passthrough", ["camouflage.passthrough.mode", "camouflage.passthrough.tcp", "camouflage.passthrough.udp", "camouflage.passthrough.whitelist"]],
     ["Bootstrap peers", ["peer"]],
@@ -73,6 +74,7 @@ const LABELS: Record<string, string> = {
   "transport.prefer": "Preferred protocol",
   "transport.parallel": "Parallel connections",
   "underlay.interfaces": "Outgoing interfaces",
+  "underlay.addresses": "Bind IP addresses",
   "camouflage.passthrough.mode": "Passthrough mode",
   "camouflage.passthrough.tcp": "Local TCP/TLS server",
   "camouflage.passthrough.udp": "Local UDP/QUIC server",
@@ -371,6 +373,18 @@ export default function Settings(props: { page: Page; onPage: (page: Page) => vo
         restartPending={restartPending("underlay.interfaces")}
         onChange={(next) => edit("underlay.interfaces", next)}
         onUndo={() => undo(["underlay.interfaces"])}
+      />
+    </Match>
+    <Match when={props.option.path === "underlay.addresses"}>
+      <BindAddresses
+        value={draft("underlay.addresses")}
+        configured={configured("underlay.addresses")}
+        edited={"underlay.addresses" in pending}
+        hostInterfaces={(snapshot()?.node?.network_interfaces ?? []) as HostInterface[]}
+        applyLabel={props.option.apply}
+        restartPending={restartPending("underlay.addresses")}
+        onChange={(next) => edit("underlay.addresses", next)}
+        onUndo={() => undo(["underlay.addresses"])}
       />
     </Match>
     <Match when={props.option.path === "peer"}><BootstrapPeers option={props.option} /></Match>

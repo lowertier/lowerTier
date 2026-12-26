@@ -2,30 +2,39 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { parse, stringify } from "smol-toml";
 import {
+  addBindAddress,
   cidrContainsCidr,
+  collectHostBindIps,
   credentialChanges,
   guiChanges,
   guiRules,
+  moveBindAddressInFamily,
   moveInterface,
+  normalizeBindAddressList,
   normalizeInterfaceList,
   optionPatch,
   overlaySubnet,
   parseAssignmentEntry,
+  parseBindIp,
   parseIpCidr,
   pathUsesGroup,
   poolCapacity,
+  removeBindAddress,
   removeInterface,
   renameGroupInPath,
   ROUTING_PATHS,
   secretChanges,
   selectInterface,
   selectSingleInterface,
+  setFamilyBindAddresses,
+  splitBindAddresses,
   stageFromNodes,
   stageNodes,
   suggestNextPoolSlot,
   tidyDelegatePool,
   tidyGroup,
   tidyPath,
+  toggleBindAddress,
 } from "../src/settingsModel.ts";
 
 test("ACL child updates retain the exact path through JSON serialization", () => {
@@ -191,4 +200,59 @@ test("outgoing interface selection supports single, multiple, and ranked reorder
   assert.deepEqual(moveInterface(list, 1, 1), ["en0", "en1", "pppoe0"]);
 
   assert.deepEqual(removeInterface(list, "en1"), ["en0", "pppoe0"]);
+});
+
+test("IPv4 and IPv6 bind IP selection supports click toggling, manual input, validation, and per-family ranking", () => {
+  assert.deepEqual(parseBindIp(" 192.0.2.10 "), { ip: "192.0.2.10", family: "ipv4" });
+  assert.deepEqual(parseBindIp("2001:0db8:0000::0001"), { ip: "2001:db8::1", family: "ipv6" });
+  assert.equal(parseBindIp("0.0.0.0"), null);
+  assert.equal(parseBindIp("::"), null);
+  assert.equal(parseBindIp("fe80::1"), null);
+  assert.equal(parseBindIp("224.0.0.1"), null);
+  assert.equal(parseBindIp("ff02::1"), null);
+  assert.equal(parseBindIp("not-an-ip"), null);
+
+  assert.deepEqual(
+    normalizeBindAddressList([" 192.0.2.10 ", "2001:0db8::01", "2001:db8::1", "192.0.2.10"]),
+    ["192.0.2.10", "2001:db8::1"],
+  );
+
+  let selected = toggleBindAddress([], "192.0.2.10");
+  selected = addBindAddress(selected, "192.0.2.20");
+  selected = addBindAddress(selected, "2001:db8::10");
+  selected = addBindAddress(selected, "2001:db8::20");
+  assert.deepEqual(splitBindAddresses(selected), {
+    ipv4: ["192.0.2.10", "192.0.2.20"],
+    ipv6: ["2001:db8::10", "2001:db8::20"],
+  });
+
+  // Reordering within IPv6 does not disturb IPv4 order, and toggling removes cleanly.
+  selected = moveBindAddressInFamily(selected, "ipv6", 1, 0);
+  assert.deepEqual(splitBindAddresses(selected), {
+    ipv4: ["192.0.2.10", "192.0.2.20"],
+    ipv6: ["2001:db8::20", "2001:db8::10"],
+  });
+  selected = toggleBindAddress(selected, "192.0.2.10");
+  assert.deepEqual(splitBindAddresses(selected), {
+    ipv4: ["192.0.2.20"],
+    ipv6: ["2001:db8::20", "2001:db8::10"],
+  });
+  selected = setFamilyBindAddresses(selected, "ipv4", []);
+  assert.deepEqual(selected, ["2001:db8::20", "2001:db8::10"]);
+  selected = removeBindAddress(selected, "2001:db8::20");
+  assert.deepEqual(selected, ["2001:db8::10"]);
+
+  // Detected host IPs place the OS default interface first and filter link-local/unspecified.
+  const detected = collectHostBindIps([
+    { name: "en1", ipv4_addrs: ["10.44.0.14"], ipv6_addrs: ["fe80::1", "2001:db8:2::2"], is_default: false, is_up: true },
+    { name: "en0", ipv4_addrs: ["10.44.0.18"], ipv6_addrs: ["2001:db8:1::1"], is_default: true, is_up: true },
+  ]);
+  assert.deepEqual(detected.ipv4.map((d) => [d.ip, d.interfaceName, d.isDefault]), [
+    ["10.44.0.18", "en0", true],
+    ["10.44.0.14", "en1", false],
+  ]);
+  assert.deepEqual(detected.ipv6.map((d) => [d.ip, d.interfaceName, d.isDefault]), [
+    ["2001:db8:1::1", "en0", true],
+    ["2001:db8:2::2", "en1", false],
+  ]);
 });

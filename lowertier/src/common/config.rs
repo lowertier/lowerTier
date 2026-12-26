@@ -80,6 +80,7 @@ pub fn gen_default_flags() -> Flags {
         enable_udp_broadcast_relay: false,
         socket_mark: None,
         underlay_interfaces: Vec::new(),
+        underlay_addresses: Vec::new(),
         underlay_deny_interfaces: Vec::new(),
         underlay_deny_cidrs: Vec::new(),
         quic_initial_receive_window: 2 * 1024 * 1024,
@@ -175,8 +176,9 @@ pub fn validate_flags_with_network_secret(
         );
     }
     ensure_transport_protocol_enabled(flags, &flags.default_protocol)?;
-    UnderlayPolicy::with_allowed(
+    UnderlayPolicy::with_rules(
         &flags.underlay_interfaces,
+        &flags.underlay_addresses,
         &flags.underlay_deny_interfaces,
         &flags.underlay_deny_cidrs,
     )?;

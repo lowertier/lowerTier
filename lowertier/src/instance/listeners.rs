@@ -29,7 +29,7 @@ fn expand_strict_listener_urls(
     allowed_ipv6s: &[Ipv6Addr],
     policy: &UnderlayPolicy,
 ) -> Result<Vec<(url::Url, bool)>, Error> {
-    if !policy.strict_deny_active() {
+    if !policy.strict_deny_active() && !policy.has_address_rules() {
         return Ok(vec![(listener.clone(), true)]);
     }
 
@@ -38,18 +38,18 @@ fn expand_strict_listener_urls(
         .and_then(|host| IpAddr::from_str(host).ok())
         .ok_or_else(|| {
             tunnel::TunnelError::UnderlayPolicyDenied(format!(
-                "strict underlay policy requires an IP listener host: {listener}"
+                "underlay policy requires an IP listener host: {listener}"
             ))
         })?;
 
     if !host.is_unspecified() {
         let address_is_allowed = match host {
             IpAddr::V4(addr) => {
-                policy.allows_ip(host)
+                policy.allows_local_ip(host)
                     && (!policy.has_interface_rules() || allowed_ipv4s.contains(&addr))
             }
             IpAddr::V6(addr) => {
-                policy.allows_ip(host)
+                policy.allows_local_ip(host)
                     && (!policy.has_interface_rules() || allowed_ipv6s.contains(&addr))
             }
         };
@@ -57,27 +57,42 @@ fn expand_strict_listener_urls(
             return Ok(vec![(listener.clone(), true)]);
         }
         return Err(tunnel::TunnelError::UnderlayPolicyDenied(format!(
-            "listener address {host} is denied or is not on a proven allowed interface"
+            "listener address {host} is denied or is not in the configured underlay policy"
         ))
         .into());
     }
 
-    // Expanding 0.0.0.0 under strict policy binds every allowed IPv4 source
-    // strictly and adds allowed global IPv6 sources as best-effort companions
-    // so dual-stack underlay works regardless of overlay `tun.ipv6`.
+    // Expanding 0.0.0.0 binds allowed IPv4 sources strictly (or keeps 0.0.0.0 if
+    // only IPv6 bind addresses are constrained without strict deny rules) and adds
+    // allowed IPv6 sources (or [::] if IPv6 is automatic without strict deny) as
+    // best-effort companions so dual-stack underlay works regardless of `tun.ipv6`.
+    let constrain_v4 = policy.strict_deny_active() || !policy.allowed_ipv4_addrs().is_empty();
+    let constrain_v6 = policy.strict_deny_active() || !policy.allowed_ipv6_addrs().is_empty();
     let mut addresses = Vec::new();
     match host {
         IpAddr::V4(_) => {
-            addresses.extend(allowed_ipv4s.iter().copied().map(|ip| (IpAddr::V4(ip), true)));
-            addresses.extend(
-                allowed_ipv6s
-                    .iter()
-                    .copied()
-                    .map(|ip| (IpAddr::V6(ip), false)),
-            );
+            if constrain_v4 {
+                addresses.extend(allowed_ipv4s.iter().copied().map(|ip| (IpAddr::V4(ip), true)));
+            } else {
+                addresses.push((IpAddr::V4(Ipv4Addr::UNSPECIFIED), true));
+            }
+            if constrain_v6 {
+                addresses.extend(
+                    allowed_ipv6s
+                        .iter()
+                        .copied()
+                        .map(|ip| (IpAddr::V6(ip), false)),
+                );
+            } else {
+                addresses.push((IpAddr::V6(Ipv6Addr::UNSPECIFIED), false));
+            }
         }
         IpAddr::V6(_) => {
-            addresses.extend(allowed_ipv6s.iter().copied().map(|ip| (IpAddr::V6(ip), true)));
+            if constrain_v6 {
+                addresses.extend(allowed_ipv6s.iter().copied().map(|ip| (IpAddr::V6(ip), true)));
+            } else {
+                addresses.push((IpAddr::V6(Ipv6Addr::UNSPECIFIED), true));
+            }
         }
     }
 
@@ -319,8 +334,13 @@ impl<H: TunnelHandlerForListener + Send + Sync + 'static + Debug> ListenerManage
 
     pub async fn prepare_listeners(&mut self) -> Result<(), Error> {
         let policy = self.global_ctx.get_underlay_policy();
-        let (allowed_ipv4s, allowed_ipv6s) = if policy.strict_deny_active() {
-            let addresses = self.global_ctx.get_ip_collector().collect_ip_addrs().await;
+        let expand_listeners = policy.strict_deny_active() || policy.has_address_rules();
+        let (allowed_ipv4s, allowed_ipv6s) = if expand_listeners {
+            let addresses = self
+                .global_ctx
+                .get_ip_collector()
+                .collect_current_bind_addrs()
+                .await;
             (
                 addresses
                     .interface_ipv4s
@@ -341,10 +361,16 @@ impl<H: TunnelHandlerForListener + Send + Sync + 'static + Debug> ListenerManage
         for l in configured_listeners.iter() {
             let l = l.clone();
 
-            if policy.strict_deny_active() {
+            if expand_listeners {
                 let strict_listeners =
                     expand_strict_listener_urls(&l, &allowed_ipv4s, &allowed_ipv6s, &policy)?;
                 for (strict_listener, must_succ) in strict_listeners {
+                    if !must_succ
+                        && matches!(strict_listener.host(), Some(url::Host::Ipv6(v6)) if v6.is_unspecified())
+                        && companion_ipv6_listener_url(&l, &configured_listeners).is_none()
+                    {
+                        continue;
+                    }
                     let only_v6 = !must_succ
                         && matches!(strict_listener.host(), Some(url::Host::Ipv6(_)));
                     if must_succ {
@@ -603,6 +629,55 @@ mod tests {
         .unwrap();
         assert_eq!(
             expanded,
+            vec![
+                ("quic://10.44.0.21:11012".parse().unwrap(), true),
+                (
+                    "quic://[2001:db8::21]:11012"
+                        .parse()
+                        .unwrap(),
+                    false
+                ),
+            ]
+        );
+
+        // Explicit IPv4-only bind address binds IPv4 strictly while keeping automatic IPv6 companion.
+        let v4_bind =
+            UnderlayPolicy::with_rules(&[], &["10.44.0.21".into()], &[], &[]).unwrap();
+        let expanded_v4 = expand_strict_listener_urls(
+            &configured[0],
+            &["10.44.0.21".parse().unwrap()],
+            &[],
+            &v4_bind,
+        )
+        .unwrap();
+        assert_eq!(
+            expanded_v4,
+            vec![
+                ("quic://10.44.0.21:11012".parse().unwrap(), true),
+                ("quic://[::]:11012".parse().unwrap(), false),
+            ]
+        );
+
+        // Dual-stack bind addresses expand both IPv4 and IPv6 strictly to the chosen IPs.
+        let dual_bind = UnderlayPolicy::with_rules(
+            &[],
+            &[
+                "10.44.0.21".into(),
+                "2001:db8::21".into(),
+            ],
+            &[],
+            &[],
+        )
+        .unwrap();
+        let expanded_dual = expand_strict_listener_urls(
+            &configured[0],
+            &["10.44.0.21".parse().unwrap()],
+            &["2001:db8::21".parse().unwrap()],
+            &dual_bind,
+        )
+        .unwrap();
+        assert_eq!(
+            expanded_dual,
             vec![
                 ("quic://10.44.0.21:11012".parse().unwrap(), true),
                 (

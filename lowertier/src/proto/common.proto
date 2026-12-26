@@ -164,6 +164,9 @@ message FlagsInConfig {
   // Optional ordered allowlist of local outgoing underlay interfaces in priority rank order.
   // Empty uses all eligible interfaces with the OS default route first.
   repeated string underlay_interfaces = 86;
+  // Optional ordered allowlist of local IPv4 and/or IPv6 bind addresses in priority rank order.
+  // Leaving an IP family absent keeps automatic address selection for that family.
+  repeated string underlay_addresses = 87;
 }
 
 enum RelayPolicy { hop = 0; latency = 1; goodput = 2; }

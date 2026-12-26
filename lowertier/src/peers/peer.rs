@@ -324,7 +324,11 @@ impl Peer {
         let min_healthy_lat = self
             .conns
             .iter()
-            .filter(|entry| !entry.value().is_closed() && entry.value().loss_ppm() < 20_000)
+            .filter(|entry| {
+                !entry.value().is_closed()
+                    && entry.value().routing_loss_ppm()
+                        < crate::peers::multipath::DIRECT_DEGRADED_LOSS_PPM
+            })
             .map(|entry| entry.value().effective_latency_us())
             .filter(|&lat| lat > 0)
             .min()
@@ -344,8 +348,8 @@ impl Peer {
                 .filter(|entry| !entry.value().is_closed())
                 .min_by_key(|entry| {
                     let conn = entry.value();
-                    let loss_ppm = conn.loss_ppm();
-                    let degraded = loss_ppm >= 20_000;
+                    let loss_ppm = conn.routing_loss_ppm();
+                    let degraded = loss_ppm >= crate::peers::multipath::DIRECT_DEGRADED_LOSS_PPM;
                     let latency_us = conn.effective_latency_us();
                     let much_slower_rtt = latency_us > 0 && u64::from(latency_us) > rtt_ceiling;
                     let source_rank = Self::source_rank_for_conn(conn, primary_v4, primary_v6);
@@ -377,8 +381,8 @@ impl Peer {
                 .filter(|entry| !entry.value().is_closed())
                 .min_by_key(|entry| {
                     let conn = entry.value();
-                    let loss_ppm = conn.loss_ppm();
-                    let degraded = loss_ppm >= 20_000;
+                    let loss_ppm = conn.routing_loss_ppm();
+                    let degraded = loss_ppm >= crate::peers::multipath::DIRECT_DEGRADED_LOSS_PPM;
                     let latency_us = conn.effective_latency_us();
                     let much_slower_rtt = latency_us > 0 && u64::from(latency_us) > rtt_ceiling;
                     let source_rank = Self::source_rank_for_conn(conn, primary_v4, primary_v6);
@@ -513,7 +517,7 @@ impl Peer {
                 .fresh_speed_sample(now)
                 .map_or(0, |sample| sample.delivery_bps);
             let preferred_rank = Self::preferred_rank_for_conn(conn, preferred_protocol);
-            let loss_ppm = conn.loss_ppm();
+            let loss_ppm = conn.routing_loss_ppm();
             let source_rank = Self::source_rank_for_conn(conn, primary_v4, primary_v6);
             conns.push(conn.clone());
             candidates.push(DirectConnCandidate {

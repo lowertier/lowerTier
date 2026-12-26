@@ -64,6 +64,18 @@ pub(crate) fn ensure_local_allowed_on_interface(
             rule
         )));
     }
+    if local.ip().is_unspecified() && policy.has_address_rules_for(local.ip()) {
+        return Err(TunnelError::UnderlayPolicyDenied(format!(
+            "wildcard local address {} is not permitted when underlay.addresses is set",
+            local.ip()
+        )));
+    }
+    if !local.ip().is_unspecified() && !policy.allows_local_ip(local.ip()) {
+        return Err(TunnelError::UnderlayPolicyDenied(format!(
+            "local address {} is not in underlay.addresses",
+            local.ip()
+        )));
+    }
     if policy.has_interface_rules() {
         let interface = interface.ok_or_else(|| {
             TunnelError::UnderlayPolicyDenied(format!(
@@ -124,13 +136,18 @@ pub fn eligible_bind_addrs(
         })
         .collect::<Vec<_>>();
     let min_prefix = if remote.is_ipv4() { 16 } else { 32 };
-    // Only boost genuine same-subnet / on-link prefix matches (>= /16 v4 or /32 v6).
-    // Accidental top-bit overlap across unrelated public/private ranges must never
-    // reorder OS default-route or explicit `underlay.interfaces` priority.
-    eligible.sort_by_key(|addr| {
-        let prefix = underlay_source_affinity(addr.ip(), remote.ip());
-        std::cmp::Reverse(if prefix >= min_prefix { prefix } else { 0 })
-    });
+    if policy.has_address_rules_for(remote.ip()) {
+        // Explicit `underlay.addresses` priority order takes strict precedence.
+        eligible.sort_by_key(|addr| policy.address_rank(addr.ip()).unwrap_or(usize::MAX));
+    } else {
+        // Only boost genuine same-subnet / on-link prefix matches (>= /16 v4 or /32 v6).
+        // Accidental top-bit overlap across unrelated public/private ranges must never
+        // reorder OS default-route or explicit `underlay.interfaces` priority.
+        eligible.sort_by_key(|addr| {
+            let prefix = underlay_source_affinity(addr.ip(), remote.ip());
+            std::cmp::Reverse(if prefix >= min_prefix { prefix } else { 0 })
+        });
+    }
     // The affinity heuristic only chooses when unrestricted connections defer
     // to the kernel route. A strict policy needs an explicitly permitted local
     // bind even across unrelated prefixes (for example, a NAT uplink).

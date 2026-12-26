@@ -824,8 +824,9 @@ impl GlobalCtx {
         let flags = config_fs.get_flags();
         validate_flags(&flags).expect("configuration flags must be valid");
         let underlay_policy = Arc::new(ArcSwap::new(Arc::new(
-            UnderlayPolicy::with_allowed(
+            UnderlayPolicy::with_rules(
                 &flags.underlay_interfaces,
+                &flags.underlay_addresses,
                 &flags.underlay_deny_interfaces,
                 &flags.underlay_deny_cidrs,
             )
@@ -1504,8 +1505,9 @@ impl GlobalCtx {
             tracing::error!(?error, "rejected invalid runtime flags");
             return;
         }
-        let policy = UnderlayPolicy::with_allowed(
+        let policy = UnderlayPolicy::with_rules(
             &flags.underlay_interfaces,
+            &flags.underlay_addresses,
             &flags.underlay_deny_interfaces,
             &flags.underlay_deny_cidrs,
         )

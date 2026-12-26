@@ -705,12 +705,21 @@ pub(crate) fn start(
                             ensure_local_allowed(&policy, *local).is_ok()
                         }
                 };
-                // Unless the user explicitly selected multiple interfaces in
-                // `underlay.interfaces`, bind discovery only on the primary
-                // default-route IPv4 and primary default-route IPv6 so secondary
-                // NICs (e.g. backup Wi-Fi, LANs, or WARP) do not advertise or
-                // steal direct connections while the primary NIC is healthy.
-                let limit = if policy.allowed_interfaces().is_empty() {
+                // Unless the user explicitly selected interfaces or bind addresses
+                // for an IP family, bind discovery only on the primary default-route
+                // IPv4 and primary default-route IPv6 so secondary NICs (e.g. backup
+                // Wi-Fi, LANs, or WARP) do not advertise or steal direct connections
+                // while the primary NIC is healthy.
+                let v4_limit = if policy.allowed_interfaces().is_empty()
+                    && policy.allowed_ipv4_addrs().is_empty()
+                {
+                    1
+                } else {
+                    usize::MAX
+                };
+                let v6_limit = if policy.allowed_interfaces().is_empty()
+                    && policy.allowed_ipv6_addrs().is_empty()
+                {
                     1
                 } else {
                     usize::MAX
@@ -720,13 +729,13 @@ pub(crate) fn start(
                     .into_iter()
                     .map(|ip| SocketAddr::new(std::net::Ipv4Addr::from(ip).into(), 0))
                     .filter(allow_source)
-                    .take(limit);
+                    .take(v4_limit);
                 let v6s = interfaces
                     .interface_ipv6s
                     .into_iter()
                     .map(|ip| SocketAddr::new(std::net::Ipv6Addr::from(ip).into(), 0))
                     .filter(allow_source)
-                    .take(limit);
+                    .take(v6_limit);
                 v4s.chain(v6s).collect::<Vec<_>>()
             };
             addresses.sort_unstable();

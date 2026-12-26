@@ -1931,6 +1931,100 @@ details.settings-group:not([open]) > summary {
   gap: 8px;
 }
 
+.bind-editor {
+  display: grid;
+  gap: 10px;
+}
+
+.bind-family-grid {
+  display: grid;
+  gap: 12px;
+}
+
+.bind-family-card {
+  display: grid;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 10px;
+  background: var(--sunk);
+  box-shadow: inset 0 0 0 1px var(--edge);
+}
+
+.bind-family-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.bind-family-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.iface-badge.family.ipv4 {
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.iface-badge.family.ipv6 {
+  background: color-mix(in srgb, var(--ok) 14%, transparent);
+  color: var(--ok);
+}
+
+.bind-ip-item {
+  grid-template-columns: auto minmax(0, 1fr) auto;
+}
+
+.bind-ip-code {
+  font-family: var(--mono);
+  word-break: break-all;
+}
+
+.bind-detect-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.bind-ip-chip {
+  transition: background-color 140ms ease, box-shadow 140ms ease;
+}
+
+.bind-ip-chip.selected {
+  background: var(--accent-soft);
+  color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent);
+}
+
+.bind-chip-mark {
+  font-weight: 700;
+}
+
+.bind-manual-field {
+  display: grid;
+  gap: 6px;
+}
+
+.bind-manual-field input.input-invalid,
+.bind-manual-field input:user-invalid {
+  box-shadow: inset 0 0 0 1.5px var(--loss);
+}
+
+.bind-error-msg {
+  margin: 0;
+  font-size: 12px;
+  color: var(--loss);
+}
+
+.bind-error-prefix {
+  font-weight: 600;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .iface-item.dragging,
   .iface-item.grabbed {

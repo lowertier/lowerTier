@@ -622,6 +622,14 @@ pub static OPTIONS: &[OptionSpec] = &[
         "Ordered outgoing underlay interfaces in priority rank order. Empty uses all eligible interfaces with the OS default route first.",
     ),
     opt(
+        "underlay.addresses",
+        StrList,
+        To("flags.underlay_addresses"),
+        NewConnections,
+        "",
+        "Ordered local IPv4 and/or IPv6 bind addresses in priority rank order. Leaving an IP family absent keeps automatic address selection for that family.",
+    ),
+    opt(
         "underlay.deny_interfaces",
         StrList,
         To("flags.underlay_deny_interfaces"),
@@ -2105,6 +2113,35 @@ mod tests {
         assert!(
             TomlConfigLoader::new_from_str(
                 "[underlay]\ninterfaces = [\"en0\"]\ndeny_interfaces = [\"en0\"]\n"
+            )
+            .is_err()
+        );
+        let bound = TomlConfigLoader::new_from_str(
+            "[underlay]\naddresses = [\"192.0.2.10\", \"2001:db8::10\"]\n",
+        )
+        .unwrap();
+        let bound_restored = TomlConfigLoader::new_from_str(&bound.dump()).unwrap();
+        assert_eq!(
+            bound.get_flags().underlay_addresses,
+            ["192.0.2.10", "2001:db8::10"]
+        );
+        assert_eq!(
+            bound_restored.get_flags().underlay_addresses,
+            ["192.0.2.10", "2001:db8::10"]
+        );
+        assert_eq!(lookup("underlay.addresses").unwrap().apply, NewConnections);
+        assert!(
+            TomlConfigLoader::new_from_str("[underlay]\naddresses = [\"not-an-ip\"]\n").is_err()
+        );
+        assert!(
+            TomlConfigLoader::new_from_str(
+                "[underlay]\naddresses = [\"2001:db8::01\", \"2001:db8::1\"]\n"
+            )
+            .is_err()
+        );
+        assert!(
+            TomlConfigLoader::new_from_str(
+                "[underlay]\naddresses = [\"100.64.1.2\"]\ndeny_cidrs = [\"100.64.0.0/10\"]\n"
             )
             .is_err()
         );

@@ -119,6 +119,8 @@ Secrets are redacted in all output.
 
 | Option | Type | Default | Applies | What it does |
 | --- | --- | --- | --- | --- |
+| `underlay.interfaces` | list of strings |  | new connections | Ordered outgoing underlay interfaces in priority rank order. Empty uses all eligible interfaces with the OS default route first. |
+| `underlay.addresses` | list of strings |  | new connections | Ordered local IPv4 and/or IPv6 bind addresses in priority rank order. Leaving an IP family absent keeps automatic address selection for that family. |
 | `underlay.deny_interfaces` | list of strings |  | instance restart | Local interfaces the underlay must not use. |
 | `underlay.deny_cidrs` | list of strings |  | instance restart | Local and remote CIDRs the underlay must not use. |
 | `underlay.bind_device` | bool | `true` | instance restart | Bind underlay sockets to the physical device. |

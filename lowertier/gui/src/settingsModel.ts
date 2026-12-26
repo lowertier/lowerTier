@@ -519,3 +519,173 @@ export function moveInterface(list: readonly string[], fromIndex: number, toInde
   next.splice(to, 0, moved);
   return next;
 }
+
+export type IpFamily = "ipv4" | "ipv6";
+
+export interface ParsedBindIp {
+  ip: string;
+  family: IpFamily;
+}
+
+export interface DetectedBindIp {
+  ip: string;
+  family: IpFamily;
+  interfaceName: string;
+  isDefault: boolean;
+  isUp: boolean;
+}
+
+export function parseBindIp(text: string): ParsedBindIp | null {
+  const trimmed = text.trim();
+  if (!trimmed) return null;
+  const v4 = parseIpv4Address(trimmed);
+  if (v4 !== null) {
+    // Reject unspecified (0.0.0.0) and multicast (224.0.0.0/4).
+    const firstOctet = Number((v4 >> 24n) & 255n);
+    if (v4 === 0n || (firstOctet >= 224 && firstOctet <= 239)) return null;
+    return { ip: formatIpv4Address(v4), family: "ipv4" };
+  }
+  const v6 = parseIpv6Address(trimmed);
+  if (v6 !== null) {
+    // Reject unspecified (::), multicast (ff00::/8), and unicast link-local (fe80::/10).
+    const top16 = Number((v6 >> 112n) & 0xffffn);
+    if (v6 === 0n || (top16 & 0xff00) === 0xff00 || (top16 & 0xffc0) === 0xfe80) return null;
+    return { ip: formatIpv6Address(v6), family: "ipv6" };
+  }
+  return null;
+}
+
+export function normalizeBindAddressList(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item !== "string") continue;
+    const parsed = parseBindIp(item);
+    const canonical = parsed ? parsed.ip : item.trim();
+    if (!canonical || seen.has(canonical)) continue;
+    seen.add(canonical);
+    out.push(canonical);
+  }
+  return out;
+}
+
+export function splitBindAddresses(list: readonly string[]): { ipv4: string[]; ipv6: string[] } {
+  const ipv4: string[] = [];
+  const ipv6: string[] = [];
+  for (const item of list) {
+    const parsed = parseBindIp(item);
+    if (!parsed) continue;
+    if (parsed.family === "ipv4") {
+      if (!ipv4.includes(parsed.ip)) ipv4.push(parsed.ip);
+    } else if (!ipv6.includes(parsed.ip)) {
+      ipv6.push(parsed.ip);
+    }
+  }
+  return { ipv4, ipv6 };
+}
+
+export function mergeBindAddresses(ipv4: readonly string[], ipv6: readonly string[]): string[] {
+  return [...ipv4, ...ipv6];
+}
+
+export function addBindAddress(list: readonly string[], raw: string): string[] {
+  const parsed = parseBindIp(raw);
+  if (!parsed) return [...list];
+  const { ipv4, ipv6 } = splitBindAddresses(list);
+  if (parsed.family === "ipv4") {
+    if (!ipv4.includes(parsed.ip)) ipv4.push(parsed.ip);
+  } else if (!ipv6.includes(parsed.ip)) {
+    ipv6.push(parsed.ip);
+  }
+  return mergeBindAddresses(ipv4, ipv6);
+}
+
+export function removeBindAddress(list: readonly string[], target: string): string[] {
+  const parsed = parseBindIp(target);
+  const canonical = parsed ? parsed.ip : target.trim();
+  const { ipv4, ipv6 } = splitBindAddresses(list);
+  return mergeBindAddresses(
+    ipv4.filter((ip) => ip !== canonical),
+    ipv6.filter((ip) => ip !== canonical),
+  );
+}
+
+export function toggleBindAddress(list: readonly string[], target: string): string[] {
+  const parsed = parseBindIp(target);
+  if (!parsed) return [...list];
+  const { ipv4, ipv6 } = splitBindAddresses(list);
+  if (parsed.family === "ipv4") {
+    const nextV4 = ipv4.includes(parsed.ip)
+      ? ipv4.filter((ip) => ip !== parsed.ip)
+      : [...ipv4, parsed.ip];
+    return mergeBindAddresses(nextV4, ipv6);
+  }
+  const nextV6 = ipv6.includes(parsed.ip)
+    ? ipv6.filter((ip) => ip !== parsed.ip)
+    : [...ipv6, parsed.ip];
+  return mergeBindAddresses(ipv4, nextV6);
+}
+
+export function setFamilyBindAddresses(
+  list: readonly string[],
+  family: IpFamily,
+  familyAddresses: readonly string[],
+): string[] {
+  const { ipv4, ipv6 } = splitBindAddresses(list);
+  const clean = normalizeBindAddressList(familyAddresses).filter(
+    (ip) => parseBindIp(ip)?.family === family,
+  );
+  return family === "ipv4"
+    ? mergeBindAddresses(clean, ipv6)
+    : mergeBindAddresses(ipv4, clean);
+}
+
+export function moveBindAddressInFamily(
+  list: readonly string[],
+  family: IpFamily,
+  fromIndex: number,
+  toIndex: number,
+): string[] {
+  const { ipv4, ipv6 } = splitBindAddresses(list);
+  return family === "ipv4"
+    ? mergeBindAddresses(moveInterface(ipv4, fromIndex, toIndex), ipv6)
+    : mergeBindAddresses(ipv4, moveInterface(ipv6, fromIndex, toIndex));
+}
+
+export function collectHostBindIps(
+  interfaces: readonly HostInterface[],
+): { ipv4: DetectedBindIp[]; ipv6: DetectedBindIp[] } {
+  const seenV4 = new Set<string>();
+  const seenV6 = new Set<string>();
+  const ipv4: DetectedBindIp[] = [];
+  const ipv6: DetectedBindIp[] = [];
+  const ordered = [...interfaces].sort((a, b) => Number(Boolean(b.is_default)) - Number(Boolean(a.is_default)));
+  for (const iface of ordered) {
+    for (const raw of iface.ipv4_addrs ?? []) {
+      const parsed = parseBindIp(raw);
+      if (!parsed || parsed.family !== "ipv4" || seenV4.has(parsed.ip)) continue;
+      seenV4.add(parsed.ip);
+      ipv4.push({
+        ip: parsed.ip,
+        family: "ipv4",
+        interfaceName: iface.name,
+        isDefault: Boolean(iface.is_default),
+        isUp: iface.is_up !== false,
+      });
+    }
+    for (const raw of iface.ipv6_addrs ?? []) {
+      const parsed = parseBindIp(raw);
+      if (!parsed || parsed.family !== "ipv6" || seenV6.has(parsed.ip)) continue;
+      seenV6.add(parsed.ip);
+      ipv6.push({
+        ip: parsed.ip,
+        family: "ipv6",
+        interfaceName: iface.name,
+        isDefault: Boolean(iface.is_default),
+        isUp: iface.is_up !== false,
+      });
+    }
+  }
+  return { ipv4, ipv6 };
+}

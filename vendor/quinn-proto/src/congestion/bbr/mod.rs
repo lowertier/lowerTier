@@ -60,6 +60,8 @@ pub struct Bbr {
     round_loss_events: u64,
     round_lost_bytes: u64,
     round_acked_bytes: u64,
+    probe_bw_prev_bw: u64,
+    probe_bw_growth_rounds: u8,
     ack_aggregation: AckAggregationState,
     random_number_generator: Pcg32,
 }
@@ -105,6 +107,8 @@ impl Bbr {
             round_loss_events: 0,
             round_lost_bytes: 0,
             round_acked_bytes: 0,
+            probe_bw_prev_bw: 0,
+            probe_bw_growth_rounds: 0,
             ack_aggregation: AckAggregationState::default(),
             random_number_generator: Pcg32::from_rng(&mut rand::rng()),
         }
@@ -120,6 +124,8 @@ impl Bbr {
         self.mode = Mode::ProbeBw;
         self.cwnd_gain = K_DERIVED_HIGH_CWNDGAIN;
         self.last_cycle_start = Some(now);
+        self.probe_bw_prev_bw = self.max_bandwidth.get_estimate();
+        self.probe_bw_growth_rounds = 0;
         // Pick a random offset for the gain cycle out of {0, 2..7} range. 1 is
         // excluded because in that case increased gain and decreased gain would not
         // follow each other.
@@ -407,6 +413,60 @@ impl Bbr {
             .max(self.min_cwnd);
     }
 
+    fn maybe_reenter_startup(&mut self, app_limited: bool) {
+        if app_limited
+            || self.recovery_state.in_recovery()
+            || self.round_lost_bytes > 0
+            || self.round_loss_events > 0
+            || self.min_rtt == Duration::ZERO
+            || self.min_rtt == Duration::MAX
+        {
+            self.probe_bw_growth_rounds = 0;
+            return;
+        }
+        let bw = self.max_bandwidth.get_estimate();
+        let bdp = self
+            .min_rtt
+            .as_nanos()
+            .saturating_mul(u128::from(bw))
+            / 1_000_000_000;
+        // Long-lived WAN tunnels can decay to a tiny ProbeBw bandwidth estimate
+        // after a transient bottleneck or low-rate period, where 1.25x gain
+        // cycling takes tens of seconds to recover. Re-enter Startup when clean
+        // zero-loss traffic is trapped below init_cwnd on a WAN path, or when
+        // ProbeBw observes sustained >= 20% zero-loss bandwidth growth.
+        if self.min_rtt >= Duration::from_millis(20)
+            && bdp < u128::from(self.init_cwnd)
+            && self.round_acked_bytes >= self.min_cwnd
+        {
+            self.is_at_full_bandwidth = false;
+            self.bw_at_last_round = bw;
+            self.round_wo_bw_gain = 0;
+            self.probe_bw_prev_bw = bw;
+            self.probe_bw_growth_rounds = 0;
+            self.enter_startup_mode();
+            return;
+        }
+        let target = (self.probe_bw_prev_bw as f64 * 1.20) as u64;
+        if self.probe_bw_prev_bw > 0
+            && bw >= target
+            && self.round_acked_bytes >= self.init_cwnd
+        {
+            self.probe_bw_prev_bw = bw;
+            self.probe_bw_growth_rounds = self.probe_bw_growth_rounds.saturating_add(1);
+            if self.probe_bw_growth_rounds >= 2 {
+                self.is_at_full_bandwidth = false;
+                self.bw_at_last_round = bw;
+                self.round_wo_bw_gain = 0;
+                self.probe_bw_growth_rounds = 0;
+                self.enter_startup_mode();
+            }
+        } else {
+            self.probe_bw_prev_bw = bw;
+            self.probe_bw_growth_rounds = 0;
+        }
+    }
+
     /// <https://datatracker.ietf.org/doc/html/draft-cardwell-iccrg-bbr-congestion-control#section-4.3.2.2>
     fn check_if_full_bw_reached(&mut self, app_limited: bool, in_flight: u64) {
         if app_limited {
@@ -533,6 +593,8 @@ impl Controller for Bbr {
         if is_round_start {
             if !self.is_at_full_bandwidth {
                 self.check_if_full_bw_reached(app_limited, in_flight);
+            } else if self.mode == Mode::ProbeBw {
+                self.maybe_reenter_startup(app_limited);
             }
             self.round_loss_events = 0;
             self.round_lost_bytes = 0;
@@ -1104,5 +1166,57 @@ mod tests {
         controller.on_end_acks(now + rtt_dur, 0, false, Some(pn));
         assert!(!controller.recovery_state.in_recovery());
         assert!(controller.window() >= 16 * MTU_U64);
+    }
+
+    #[test]
+    fn wan_probe_bw_reenters_startup_when_trapped_below_init_cwnd_or_growing_cleanly() {
+        const MTU: u16 = 1452;
+        let mut config = BbrConfig::default();
+        config.initial_window(38_400);
+        let mut controller = Bbr::new(Arc::new(config), MTU);
+        let rtt_dur = Duration::from_millis(100);
+        let mut rtt = RttEstimator::new(rtt_dur);
+        rtt.update(Duration::ZERO, rtt_dur);
+        let mut now = Instant::now();
+
+        // Simulate a long-lived 100 ms WAN tunnel stuck in ProbeBw at 100 KB/s (BDP = 10 KB < 38.4 KB).
+        controller.is_at_full_bandwidth = true;
+        controller.min_rtt = rtt_dur;
+        controller.on_sent(now, 10_000, 1);
+        controller.on_ack(now + rtt_dur, now, 10_000, false, &rtt);
+        controller.on_end_acks(now + rtt_dur, 0, false, Some(1));
+        controller.enter_probe_bandwidth_mode(now + rtt_dur);
+        assert_eq!(controller.mode, Mode::ProbeBw);
+
+        // Next zero-loss non-app-limited round delivering >= min_cwnd must re-enter Startup.
+        now += rtt_dur;
+        controller.on_sent(now, 10_000, 2);
+        controller.on_ack(now + rtt_dur, now, 10_000, false, &rtt);
+        controller.on_end_acks(now + rtt_dur, 10_000, false, Some(2));
+        assert_eq!(controller.mode, Mode::Startup);
+        assert!(!controller.is_at_full_bandwidth);
+
+        // Simulate ProbeBw at 2 MB/s (BDP = 200 KB > init_cwnd) discovering clean >= 20% growth
+        // across two consecutive zero-loss rounds -> re-enters Startup instead of 25s linear climb.
+        now += rtt_dur;
+        controller.on_sent(now, 200_000, 3);
+        controller.on_ack(now + rtt_dur, now, 200_000, false, &rtt);
+        controller.on_end_acks(now + rtt_dur, 200_000, false, Some(3));
+        controller.is_at_full_bandwidth = true;
+        controller.enter_probe_bandwidth_mode(now + rtt_dur);
+        assert_eq!(controller.mode, Mode::ProbeBw);
+
+        now += rtt_dur;
+        controller.on_sent(now, 250_000, 4);
+        controller.on_ack(now + rtt_dur, now, 250_000, false, &rtt);
+        controller.on_end_acks(now + rtt_dur, 250_000, false, Some(4));
+        assert_eq!(controller.mode, Mode::ProbeBw);
+
+        now += rtt_dur;
+        controller.on_sent(now, 320_000, 5);
+        controller.on_ack(now + rtt_dur, now, 320_000, false, &rtt);
+        controller.on_end_acks(now + rtt_dur, 320_000, false, Some(5));
+        assert_eq!(controller.mode, Mode::Startup);
+        assert!(!controller.is_at_full_bandwidth);
     }
 }

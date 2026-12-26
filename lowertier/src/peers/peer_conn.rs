@@ -5161,7 +5161,15 @@ impl PeerConn {
         self.latency_stats.get_latency_us()
     }
 
-    pub(crate) fn loss_ppm(&self) -> u32 {
+    /// Routing-health loss metric (in ppm) used to decide failover.
+    ///
+    /// Ping loss reflects genuine control-plane path drops/stalls (fail over
+    /// immediately on any consecutive ping loss or >= 5% ping loss). Transport
+    /// UDP datagram loss (e.g. 5–20% transient BBR ProbeBW loss against a VPS
+    /// or WAN policer) is passed through unmodified so QUIC stays pinned
+    /// instead of thrashing mid-flow onto TCP-over-TCP fallbacks unless
+    /// sustained transport loss exceeds `DIRECT_DEGRADED_LOSS_PPM`.
+    pub(crate) fn routing_loss_ppm(&self) -> u32 {
         if self.consecutive_ping_losses.load(Ordering::Relaxed) >= 1 {
             return 1_000_000;
         }
@@ -5170,6 +5178,9 @@ impl PeerConn {
             .load(Ordering::Relaxed)
             .saturating_mul(10_000)
             .min(1_000_000);
+        if ping_loss_ppm >= 50_000 {
+            return ping_loss_ppm.max(crate::peers::multipath::DIRECT_DEGRADED_LOSS_PPM);
+        }
         let transport_loss_ppm = self
             .tunnel_path_state
             .as_ref()
