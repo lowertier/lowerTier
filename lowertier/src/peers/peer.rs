@@ -281,11 +281,62 @@ impl Peer {
         *self.origin_auth_update.write() = update;
     }
 
+    fn source_rank_for_conn(
+        conn: &PeerConn,
+        primary_v4: Option<std::net::Ipv4Addr>,
+        primary_v6: Option<std::net::Ipv6Addr>,
+    ) -> u8 {
+        match conn.local_ip() {
+            Some(std::net::IpAddr::V4(ip)) if !ip.is_unspecified() => {
+                if primary_v4.is_none_or(|primary| primary == ip) {
+                    0
+                } else {
+                    1
+                }
+            }
+            Some(std::net::IpAddr::V6(ip)) if !ip.is_unspecified() => {
+                if primary_v6.is_none_or(|primary| primary == ip) {
+                    0
+                } else {
+                    1
+                }
+            }
+            _ => 0,
+        }
+    }
+
+    fn preferred_rank_for_conn(conn: &PeerConn, preferred_protocol: &str) -> u8 {
+        match conn.tunnel_type() {
+            Some(proto) if proto == preferred_protocol => 0,
+            Some("quic") => 1,
+            Some("h2") => 2,
+            Some("wss") => 3,
+            _ => 4,
+        }
+    }
+
     fn best_connection(&self, policy: NextHopPolicy) -> Option<ArcPeerConn> {
         let now = std::time::Instant::now();
         let flags = self.global_ctx.flags_arc();
         let preferred_protocol = flags.default_protocol.as_str();
         let current_conn_id = self.default_conn_id.load();
+        let (primary_v4, primary_v6) = self.global_ctx.get_ip_collector().primary_local_ips();
+        let min_healthy_lat = self
+            .conns
+            .iter()
+            .filter(|entry| !entry.value().is_closed() && entry.value().loss_ppm() < 20_000)
+            .map(|entry| entry.value().effective_latency_us())
+            .filter(|&lat| lat > 0)
+            .min()
+            .unwrap_or(0);
+        let rtt_ceiling = if min_healthy_lat > 0 {
+            u64::from(min_healthy_lat)
+                .saturating_mul(3)
+                .saturating_div(2)
+                .saturating_add(20_000)
+        } else {
+            u64::MAX
+        };
         match policy {
             NextHopPolicy::MaxGoodput | NextHopPolicy::LeastHop => self
                 .conns
@@ -293,18 +344,28 @@ impl Peer {
                 .filter(|entry| !entry.value().is_closed())
                 .min_by_key(|entry| {
                     let conn = entry.value();
+                    let loss_ppm = conn.loss_ppm();
+                    let degraded = loss_ppm >= 20_000;
+                    let latency_us = conn.effective_latency_us();
+                    let much_slower_rtt = latency_us > 0 && u64::from(latency_us) > rtt_ceiling;
+                    let source_rank = Self::source_rank_for_conn(conn, primary_v4, primary_v6);
+                    let preferred_rank = Self::preferred_rank_for_conn(conn, preferred_protocol);
                     let speed = conn
                         .fresh_speed_sample(now)
                         .filter(|sample| sample.delivery_bps > 0);
-                    let latency_us = conn.get_stats().latency_us;
                     (
+                        degraded,
+                        much_slower_rtt,
+                        source_rank,
+                        preferred_rank,
                         speed.is_none(),
                         std::cmp::Reverse(
                             speed.map(|sample| sample.delivery_bps).unwrap_or_default(),
                         ),
                         latency_us == 0,
+                        latency_us / 10_000,
+                        loss_ppm / 5_000,
                         latency_us,
-                        conn.tunnel_type() != Some(preferred_protocol),
                         conn.get_conn_id() != current_conn_id,
                         conn.get_conn_id(),
                     )
@@ -316,11 +377,20 @@ impl Peer {
                 .filter(|entry| !entry.value().is_closed())
                 .min_by_key(|entry| {
                     let conn = entry.value();
-                    let latency_us = conn.get_stats().latency_us;
+                    let loss_ppm = conn.loss_ppm();
+                    let degraded = loss_ppm >= 20_000;
+                    let latency_us = conn.effective_latency_us();
+                    let much_slower_rtt = latency_us > 0 && u64::from(latency_us) > rtt_ceiling;
+                    let source_rank = Self::source_rank_for_conn(conn, primary_v4, primary_v6);
+                    let preferred_rank = Self::preferred_rank_for_conn(conn, preferred_protocol);
                     (
+                        degraded,
+                        much_slower_rtt,
+                        source_rank,
+                        preferred_rank,
                         latency_us == 0,
+                        latency_us / 10_000,
                         latency_us,
-                        conn.tunnel_type() != Some(preferred_protocol),
                         conn.get_conn_id() != current_conn_id,
                         conn.get_conn_id(),
                     )
@@ -430,6 +500,7 @@ impl Peer {
         let now = std::time::Instant::now();
         let flags = self.global_ctx.flags_arc();
         let preferred_protocol = flags.default_protocol.as_str();
+        let (primary_v4, primary_v6) = self.global_ctx.get_ip_collector().primary_local_ips();
         let mut conns = SmallVec::<[ArcPeerConn; 8]>::new();
         let mut candidates = SmallVec::<[DirectConnCandidate; 8]>::new();
         for entry in self.conns.iter() {
@@ -441,13 +512,9 @@ impl Peer {
             let speed_bps = conn
                 .fresh_speed_sample(now)
                 .map_or(0, |sample| sample.delivery_bps);
-            let preferred_rank = match conn.tunnel_type() {
-                Some(proto) if proto == preferred_protocol => 0,
-                Some("quic") => 1,
-                Some("wss") => 2,
-                Some("h2") => 3,
-                _ => 4,
-            };
+            let preferred_rank = Self::preferred_rank_for_conn(conn, preferred_protocol);
+            let loss_ppm = conn.loss_ppm();
+            let source_rank = Self::source_rank_for_conn(conn, primary_v4, primary_v6);
             conns.push(conn.clone());
             candidates.push(DirectConnCandidate {
                 conn_id: conn.get_conn_id(),
@@ -457,6 +524,8 @@ impl Peer {
                 latency_us,
                 speed_bps,
                 preferred_rank,
+                loss_ppm,
+                source_rank,
             });
         }
         // Stable deterministic ordering by conn_id so flow assignments do not
@@ -648,6 +717,19 @@ impl Peer {
     pub(crate) fn has_live_conn_for_protocol(&self, protocol: &str) -> bool {
         self.conns.iter().any(|entry| {
             !entry.value().is_closed() && entry.value().tunnel_type() == Some(protocol)
+        })
+    }
+
+    pub(crate) fn has_live_conn_for_protocol_and_family(
+        &self,
+        protocol: &str,
+        is_ipv6: bool,
+    ) -> bool {
+        self.conns.iter().any(|entry| {
+            let conn = entry.value();
+            !conn.is_closed()
+                && conn.tunnel_type() == Some(protocol)
+                && conn.remote_is_ipv6() == is_ipv6
         })
     }
 

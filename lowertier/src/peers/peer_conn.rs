@@ -1311,6 +1311,8 @@ pub struct PeerConn {
     recv: Mutex<Option<Pin<Box<dyn PacketBatchStream>>>>,
     pending_recv: parking_lot::Mutex<VecDeque<ZCPacket>>,
     tunnel_info: Option<TunnelInfo>,
+    cached_local_ip: Option<std::net::IpAddr>,
+    cached_remote_is_ipv6: bool,
     pinned_peer_key: Option<String>,
     tunnel_path_state: Option<Arc<crate::tunnel::TunnelPathState>>,
     probe_guard: Option<Arc<crate::tunnel::ProbeGuard>>,
@@ -1333,6 +1335,7 @@ pub struct PeerConn {
     latency_stats: Arc<WindowLatency>,
     throughput: Arc<Throughput>,
     loss_rate_stats: Arc<AtomicU32>,
+    consecutive_ping_losses: Arc<AtomicU32>,
     speed_sample: Arc<parking_lot::RwLock<Option<SpeedSample>>>,
     speed_probe_receiver: Arc<parking_lot::Mutex<SpeedProbeReceiverState>>,
     speed_ack_sender: broadcast::Sender<ProbeAck>,
@@ -1383,6 +1386,25 @@ impl PeerConn {
     ) -> Self {
         let flags = global_ctx.get_flags();
         let tunnel_info = tunnel.info();
+        let parse_url_ip = |addr: Option<&crate::proto::common::Url>| -> Option<std::net::IpAddr> {
+            let parsed = url::Url::parse(&addr?.url).ok()?;
+            match parsed.host()? {
+                url::Host::Ipv4(ip) => Some(std::net::IpAddr::V4(ip)),
+                url::Host::Ipv6(ip) => Some(std::net::IpAddr::V6(ip)),
+                url::Host::Domain(host) => host.parse::<std::net::IpAddr>().ok(),
+            }
+        };
+        let cached_local_ip = tunnel_info
+            .as_ref()
+            .and_then(|info| parse_url_ip(info.local_addr.as_ref()));
+        let cached_remote_is_ipv6 = tunnel_info
+            .as_ref()
+            .and_then(|info| {
+                parse_url_ip(info.resolved_remote_addr.as_ref())
+                    .or_else(|| parse_url_ip(info.remote_addr.as_ref()))
+                    .or_else(|| parse_url_ip(info.local_addr.as_ref()))
+            })
+            .is_some_and(|ip| ip.is_ipv6());
         let pinned_peer_key = tunnel.pinned_peer_key().map(str::to_owned);
         let tunnel_path_state = tunnel.path_state();
         let probe_guard = tunnel.probe_guard();
@@ -1440,6 +1462,8 @@ impl PeerConn {
             recv: Mutex::new(Some(recv)),
             pending_recv: parking_lot::Mutex::new(VecDeque::new()),
             tunnel_info,
+            cached_local_ip,
+            cached_remote_is_ipv6,
             pinned_peer_key,
             tunnel_path_state,
             probe_guard,
@@ -1458,9 +1482,10 @@ impl PeerConn {
 
             ctrl_resp_sender: ctrl_sender,
 
-            latency_stats: Arc::new(WindowLatency::new(15)),
+            latency_stats: Arc::new(WindowLatency::new(4)),
             throughput,
             loss_rate_stats: Arc::new(AtomicU32::new(0)),
+            consecutive_ping_losses: Arc::new(AtomicU32::new(0)),
             speed_sample: Arc::new(parking_lot::RwLock::new(None)),
             speed_probe_receiver: Arc::new(parking_lot::Mutex::new(
                 SpeedProbeReceiverState::default(),
@@ -4762,6 +4787,7 @@ impl PeerConn {
             self.ctrl_resp_sender.clone(),
             self.latency_stats.clone(),
             self.loss_rate_stats.clone(),
+            self.consecutive_ping_losses.clone(),
             self.throughput.clone(),
             self.control_metrics(&self.get_conn_info().network_name),
             self.receive_backpressure.clone(),
@@ -5117,9 +5143,43 @@ impl PeerConn {
         self.close_event_notifier.notify_close();
     }
 
+    pub(crate) fn remote_is_ipv6(&self) -> bool {
+        self.cached_remote_is_ipv6
+    }
+
+    pub(crate) fn local_ip(&self) -> Option<std::net::IpAddr> {
+        self.cached_local_ip
+    }
+
+    pub(crate) fn effective_latency_us(&self) -> u32 {
+        if let Some(state) = &self.tunnel_path_state {
+            let transport_rtt = state.transport_rtt_us();
+            if transport_rtt > 0 {
+                return transport_rtt;
+            }
+        }
+        self.latency_stats.get_latency_us()
+    }
+
+    pub(crate) fn loss_ppm(&self) -> u32 {
+        if self.consecutive_ping_losses.load(Ordering::Relaxed) >= 1 {
+            return 1_000_000;
+        }
+        let ping_loss_ppm = self
+            .loss_rate_stats
+            .load(Ordering::Relaxed)
+            .saturating_mul(10_000)
+            .min(1_000_000);
+        let transport_loss_ppm = self
+            .tunnel_path_state
+            .as_ref()
+            .map_or(0, |state| state.transport_loss_ppm());
+        ping_loss_ppm.max(transport_loss_ppm)
+    }
+
     pub fn get_stats(&self) -> PeerConnStats {
         PeerConnStats {
-            latency_us: self.latency_stats.get_latency_us(),
+            latency_us: u64::from(self.effective_latency_us()),
 
             tx_bytes: self.throughput.tx_bytes(),
             rx_bytes: self.throughput.rx_bytes(),
@@ -5136,10 +5196,7 @@ impl PeerConn {
     }
 
     pub(crate) fn queue_and_latency_snapshot(&self) -> (DirectQueueSnapshot, u32) {
-        (
-            self.sink.queue_snapshot(),
-            self.latency_stats.get_latency_us(),
-        )
+        (self.sink.queue_snapshot(), self.effective_latency_us())
     }
 
     #[cfg(test)]

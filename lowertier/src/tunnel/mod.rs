@@ -3,7 +3,10 @@ use std::{
     hash::Hasher,
     net::SocketAddr,
     pin::Pin,
-    sync::{Arc, atomic::AtomicBool},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+    },
 };
 
 use crate::{
@@ -125,6 +128,8 @@ pub type ReceiveBackpressure = Arc<AtomicBool>;
 pub struct TunnelPathState {
     pub(crate) peer_authenticated: AtomicBool,
     pub(crate) info: parking_lot::RwLock<TunnelInfo>,
+    transport_rtt_us: AtomicU32,
+    transport_loss_ppm: AtomicU32,
     siblings: parking_lot::Mutex<Vec<std::sync::Weak<TunnelPathState>>>,
 }
 
@@ -133,8 +138,23 @@ impl TunnelPathState {
         Self {
             peer_authenticated: AtomicBool::new(peer_authenticated),
             info: parking_lot::RwLock::new(info),
+            transport_rtt_us: AtomicU32::new(0),
+            transport_loss_ppm: AtomicU32::new(0),
             siblings: parking_lot::Mutex::new(Vec::new()),
         }
+    }
+
+    pub(crate) fn update_transport_health(&self, rtt_us: u32, loss_ppm: u32) {
+        self.transport_rtt_us.store(rtt_us, Ordering::Relaxed);
+        self.transport_loss_ppm.store(loss_ppm, Ordering::Relaxed);
+    }
+
+    pub(crate) fn transport_rtt_us(&self) -> u32 {
+        self.transport_rtt_us.load(Ordering::Relaxed)
+    }
+
+    pub(crate) fn transport_loss_ppm(&self) -> u32 {
+        self.transport_loss_ppm.load(Ordering::Relaxed)
     }
 
     pub(crate) fn link_sibling(&self, sibling: &Arc<TunnelPathState>) {

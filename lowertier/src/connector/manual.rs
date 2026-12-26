@@ -106,27 +106,21 @@ impl ManualConnectorManager {
         Duration::from_secs(20)
     }
 
-    fn reconnect_ip_versions(
-        dead_url: &url::Url,
-        enable_ipv6: bool,
-        strict_deny: bool,
-    ) -> Vec<IpVersion> {
+    fn reconnect_ip_versions(dead_url: &url::Url, strict_deny: bool) -> Vec<IpVersion> {
         match dead_url.host() {
             Some(url::Host::Ipv4(_)) => vec![IpVersion::V4],
-            Some(url::Host::Ipv6(_)) => {
-                if enable_ipv6 {
-                    vec![IpVersion::V6]
-                } else {
-                    vec![]
-                }
+            Some(url::Host::Ipv6(_)) => vec![IpVersion::V6],
+            Some(url::Host::Domain(host)) if host.parse::<std::net::Ipv4Addr>().is_ok() => {
+                vec![IpVersion::V4]
+            }
+            Some(url::Host::Domain(host)) if host.parse::<std::net::Ipv6Addr>().is_ok() => {
+                vec![IpVersion::V6]
             }
             Some(url::Host::Domain(_)) | None => {
                 if strict_deny {
                     vec![IpVersion::Both]
-                } else if enable_ipv6 {
-                    vec![IpVersion::V4, IpVersion::V6]
                 } else {
-                    vec![IpVersion::V4]
+                    vec![IpVersion::V4, IpVersion::V6]
                 }
             }
         }
@@ -609,9 +603,8 @@ impl ManualConnectorManager {
     ) -> Result<(), Error> {
         tracing::info!("reconnect: {}", dead_url);
 
-        let enable_ipv6 = data.global_ctx.get_flags().enable_ipv6;
         let strict_deny = data.global_ctx.get_underlay_policy().strict_deny_active();
-        let ip_versions = Self::reconnect_ip_versions(&dead_url, enable_ipv6, strict_deny);
+        let ip_versions = Self::reconnect_ip_versions(&dead_url, strict_deny);
 
         let mut reconn_ret = Err(Error::AnyhowError(anyhow::anyhow!(
             "cannot get ip from url"
@@ -1050,31 +1043,23 @@ mod tests {
         let host: url::Url = "quic://peer.example.invalid:443".parse().unwrap();
 
         assert_eq!(
-            ManualConnectorManager::reconnect_ip_versions(&v4, false, false),
+            ManualConnectorManager::reconnect_ip_versions(&v4, false),
             vec![IpVersion::V4]
         );
         assert_eq!(
-            ManualConnectorManager::reconnect_ip_versions(&v6, false, false),
-            vec![]
-        );
-        assert_eq!(
-            ManualConnectorManager::reconnect_ip_versions(&v6, true, false),
+            ManualConnectorManager::reconnect_ip_versions(&v6, false),
             vec![IpVersion::V6]
         );
         assert_eq!(
-            ManualConnectorManager::reconnect_ip_versions(&v6, true, true),
+            ManualConnectorManager::reconnect_ip_versions(&v6, true),
             vec![IpVersion::V6]
         );
         assert_eq!(
-            ManualConnectorManager::reconnect_ip_versions(&host, false, false),
-            vec![IpVersion::V4]
-        );
-        assert_eq!(
-            ManualConnectorManager::reconnect_ip_versions(&host, true, false),
+            ManualConnectorManager::reconnect_ip_versions(&host, false),
             vec![IpVersion::V4, IpVersion::V6]
         );
         assert_eq!(
-            ManualConnectorManager::reconnect_ip_versions(&host, true, true),
+            ManualConnectorManager::reconnect_ip_versions(&host, true),
             vec![IpVersion::Both]
         );
     }

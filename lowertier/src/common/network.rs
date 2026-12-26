@@ -310,6 +310,7 @@ pub async fn local_ipv6() -> std::io::Result<std::net::Ipv6Addr> {
 
 pub struct IPCollector {
     cached_ip_list: Arc<RwLock<GetIpListResponse>>,
+    primary_local_ips: Arc<ArcSwap<(Option<Ipv4Addr>, Option<Ipv6Addr>)>>,
     cached_inventory: Arc<
         RwLock<Option<(std::time::Instant, u64, Vec<crate::proto::api::instance::NetworkInterfaceInfo>)>>,
     >,
@@ -326,8 +327,25 @@ impl IPCollector {
         self.policy_epoch.fetch_add(1, Ordering::Release);
     }
 
+    pub(crate) fn primary_local_ips(&self) -> (Option<Ipv4Addr>, Option<Ipv6Addr>) {
+        **self.primary_local_ips.load()
+    }
+
+    fn update_primary_local_ips(
+        slot: &ArcSwap<(Option<Ipv4Addr>, Option<Ipv6Addr>)>,
+        list: &GetIpListResponse,
+    ) {
+        let v4 = list.interface_ipv4s.first().copied().map(Ipv4Addr::from);
+        let v6 = list.interface_ipv6s.first().copied().map(Ipv6Addr::from);
+        slot.store(Arc::new((v4, v6)));
+    }
+
     pub(crate) async fn collect_current_bind_addrs(&self) -> GetIpListResponse {
-        Self::do_collect_local_ip_addrs(self.net_ns.clone(), self.underlay_policy.load_full()).await
+        let list =
+            Self::do_collect_local_ip_addrs(self.net_ns.clone(), self.underlay_policy.load_full())
+                .await;
+        Self::update_primary_local_ips(&self.primary_local_ips, &list);
+        list
     }
 
     pub(crate) async fn collect_current_interface_addrs(&self) -> GetIpListResponse {
@@ -423,6 +441,7 @@ impl IPCollector {
     ) -> Self {
         Self {
             cached_ip_list: Arc::new(RwLock::new(GetIpListResponse::default())),
+            primary_local_ips: Arc::new(ArcSwap::from_pointee((None, None))),
             cached_inventory: Arc::new(RwLock::new(None)),
             collect_ip_task: Mutex::new(JoinSet::new()),
             net_ns,
@@ -438,15 +457,18 @@ impl IPCollector {
         let current_epoch = self.policy_epoch.load(Ordering::Acquire);
         if task.is_empty() {
             let cached_ip_list = self.cached_ip_list.clone();
-            *cached_ip_list.write().await = Self::do_collect_local_ip_addrs(
+            let initial = Self::do_collect_local_ip_addrs(
                 self.net_ns.clone(),
                 self.underlay_policy.load_full(),
             )
             .await;
+            Self::update_primary_local_ips(&self.primary_local_ips, &initial);
+            *cached_ip_list.write().await = initial;
             self.cached_epoch.store(current_epoch, Ordering::Release);
             let net_ns = self.net_ns.clone();
             let stun_info_collector = self.stun_info_collector.clone();
             let cached_ip_list = self.cached_ip_list.clone();
+            let primary_local_ips = self.primary_local_ips.clone();
             let underlay_policy = self.underlay_policy.clone();
             let policy_epoch = self.policy_epoch.clone();
             let cached_epoch = self.cached_epoch.clone();
@@ -460,13 +482,13 @@ impl IPCollector {
                     {
                         last_fetch_iface_time = std::time::Instant::now();
                         cached_epoch.store(target_epoch, Ordering::Release);
-                        Some(
-                            Self::do_collect_local_ip_addrs(
-                                net_ns.clone(),
-                                underlay_policy.load_full(),
-                            )
-                            .await,
+                        let list = Self::do_collect_local_ip_addrs(
+                            net_ns.clone(),
+                            underlay_policy.load_full(),
                         )
+                        .await;
+                        Self::update_primary_local_ips(&primary_local_ips, &list);
+                        Some(list)
                     } else {
                         None
                     };
@@ -530,6 +552,7 @@ impl IPCollector {
                 self.underlay_policy.load_full(),
             )
             .await;
+            Self::update_primary_local_ips(&self.primary_local_ips, &refreshed);
             let mut guard = self.cached_ip_list.write().await;
             refreshed.public_ipv4 = guard.public_ipv4;
             refreshed.public_ipv6 = guard.public_ipv6;

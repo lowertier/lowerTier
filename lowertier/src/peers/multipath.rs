@@ -458,10 +458,12 @@ const DIRECT_MAX_FLOWS_PER_SHARD: usize = 64;
 const DIRECT_MAX_CONNS: usize = 16;
 const DIRECT_FLOW_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
 const DIRECT_FLOW_ACTIVE_WINDOW: Duration = Duration::from_secs(2);
-const DIRECT_AUTO_QUEUE_PRESSURE_BYTES: usize = 32 * 1024;
+const DIRECT_AUTO_QUEUE_PRESSURE_BYTES: usize = 256 * 1024;
 const DIRECT_LATENCY_SLACK_US: u64 = 25_000;
-const DIRECT_AUTO_LATENCY_SLACK_US: u64 = 15_000;
-const DIRECT_LATENCY_BUCKET_US: u32 = 1_500;
+const DIRECT_AUTO_LATENCY_SLACK_US: u64 = 5_000;
+const DIRECT_LATENCY_BUCKET_US: u32 = 10_000;
+const DIRECT_DEGRADED_LOSS_PPM: u32 = 20_000;
+const DIRECT_PRIMARY_RTT_PENALTY_SLACK_US: u64 = 20_000;
 
 #[derive(Clone, Copy, Debug)]
 pub struct DirectConnCandidate {
@@ -472,6 +474,8 @@ pub struct DirectConnCandidate {
     pub latency_us: u32,
     pub speed_bps: u64,
     pub preferred_rank: u8,
+    pub loss_ppm: u32,
+    pub source_rank: u8,
 }
 
 struct DirectFlowTxState {
@@ -512,19 +516,63 @@ impl DirectMultipathScheduler {
     }
 
     fn best_primary_index(candidates: &[DirectConnCandidate], count: usize) -> usize {
-        let any_unsaturated = candidates.iter().take(count).any(|c| !c.saturated);
+        let slice = &candidates[..count];
+        let any_healthy = slice.iter().any(|c| c.loss_ppm < DIRECT_DEGRADED_LOSS_PPM);
+        let any_unsaturated = slice
+            .iter()
+            .any(|c| !c.saturated && (!any_healthy || c.loss_ppm < DIRECT_DEGRADED_LOSS_PPM));
+        let mut min_healthy_lat = u64::MAX;
+        for c in slice {
+            if any_healthy && c.loss_ppm >= DIRECT_DEGRADED_LOSS_PPM {
+                continue;
+            }
+            if any_unsaturated && c.saturated {
+                continue;
+            }
+            if c.latency_us > 0 {
+                min_healthy_lat = min_healthy_lat.min(u64::from(c.latency_us));
+            }
+        }
+        let rtt_penalty_ceiling = if min_healthy_lat < u64::MAX {
+            min_healthy_lat
+                .saturating_mul(3)
+                .saturating_div(2)
+                .saturating_add(DIRECT_PRIMARY_RTT_PENALTY_SLACK_US)
+        } else {
+            u64::MAX
+        };
+        let all_healthy_have_speed = slice
+            .iter()
+            .filter(|c| {
+                (!any_healthy || c.loss_ppm < DIRECT_DEGRADED_LOSS_PPM)
+                    && (!any_unsaturated || !c.saturated)
+            })
+            .all(|c| c.speed_bps > 0);
+
         let mut best_idx = 0;
         let mut best_key = (
             true,
             true,
+            true,
+            u8::MAX,
+            u8::MAX,
             std::cmp::Reverse(0_u64),
             true,
             u32::MAX,
-            u8::MAX,
+            u32::MAX,
             u32::MAX,
             PeerConnId::nil(),
         );
-        for (i, c) in candidates.iter().take(count).enumerate() {
+        for (i, c) in slice.iter().enumerate() {
+            let is_degraded = any_healthy && c.loss_ppm >= DIRECT_DEGRADED_LOSS_PPM;
+            let is_saturated = any_unsaturated && c.saturated;
+            let is_much_slower_rtt =
+                c.latency_us > 0 && u64::from(c.latency_us) > rtt_penalty_ceiling;
+            let speed_key = if all_healthy_have_speed {
+                c.speed_bps
+            } else {
+                0
+            };
             let lat_bucket = if c.latency_us == 0 {
                 u32::MAX
             } else {
@@ -536,12 +584,15 @@ impl DirectMultipathScheduler {
                 c.latency_us
             };
             let key = (
-                any_unsaturated && c.saturated,
-                c.speed_bps == 0,
-                std::cmp::Reverse(c.speed_bps),
+                is_degraded,
+                is_saturated,
+                is_much_slower_rtt,
+                c.source_rank,
+                c.preferred_rank,
+                std::cmp::Reverse(speed_key),
                 c.latency_us == 0,
                 lat_bucket,
-                c.preferred_rank,
+                c.loss_ppm / 5_000,
                 lat_exact,
                 c.conn_id,
             );
@@ -612,10 +663,21 @@ impl DirectMultipathScheduler {
             return primary_idx;
         }
 
-        let any_unsaturated = candidates.iter().take(count).any(|c| !c.saturated);
+        let primary = candidates[primary_idx];
+        let any_healthy = candidates
+            .iter()
+            .take(count)
+            .any(|c| c.loss_ppm < DIRECT_DEGRADED_LOSS_PPM);
+        let any_unsaturated = candidates
+            .iter()
+            .take(count)
+            .any(|c| !c.saturated && (!any_healthy || c.loss_ppm < DIRECT_DEGRADED_LOSS_PPM));
         let mut min_lat = u64::MAX;
         let mut max_speed = 0_u64;
         for c in candidates.iter().take(count) {
+            if any_healthy && c.loss_ppm >= DIRECT_DEGRADED_LOSS_PPM {
+                continue;
+            }
             if any_unsaturated && c.saturated {
                 continue;
             }
@@ -628,7 +690,10 @@ impl DirectMultipathScheduler {
         let (lat_ceiling, speed_floor) = match mode {
             DirectParallelMode::Auto => (
                 if min_lat < u64::MAX {
-                    min_lat.saturating_mul(3) / 2 + DIRECT_AUTO_LATENCY_SLACK_US
+                    min_lat
+                        .saturating_mul(5)
+                        .saturating_div(4)
+                        .saturating_add(DIRECT_AUTO_LATENCY_SLACK_US)
                 } else {
                     u64::MAX
                 },
@@ -647,10 +712,27 @@ impl DirectMultipathScheduler {
             DirectParallelMode::Off => unreachable!(),
         };
 
+        // In Auto mode, do not spill healthy unsaturated primary traffic onto
+        // lower-priority fallback transports (e.g. TCP-over-TCP h2/wss) or
+        // secondary underlay NICs. Same-tier siblings (e.g. dual-stack QUIC
+        // IPv4 + IPv6) remain eligible once primary builds real queue pressure,
+        // and lower-priority fallbacks unlock only if primary actually saturates
+        // or degrades.
+        let primary_healthy_and_unsaturated =
+            !primary.saturated && primary.loss_ppm < DIRECT_DEGRADED_LOSS_PPM;
         let mut eligible = 0_u16;
         for (i, c) in candidates.iter().take(count).enumerate() {
+            if any_healthy && c.loss_ppm >= DIRECT_DEGRADED_LOSS_PPM {
+                continue;
+            }
             if any_unsaturated && c.saturated {
                 continue;
+            }
+            if mode == DirectParallelMode::Auto && primary_healthy_and_unsaturated {
+                if c.source_rank > primary.source_rank || c.preferred_rank > primary.preferred_rank
+                {
+                    continue;
+                }
             }
             if c.latency_us > 0 && u64::from(c.latency_us) > lat_ceiling {
                 continue;
@@ -1396,7 +1478,7 @@ mod tests {
         let c3 = PeerConnId::new_v4();
         let t0 = Instant::now();
 
-        // Three healthy connections (QUIC + WSS + H2): single flow stays pinned to best conn.
+        // Three healthy connections (QUIC + H2 + WSS): single flow stays pinned to best conn.
         let healthy = [
             DirectConnCandidate {
                 conn_id: c1,
@@ -1406,6 +1488,8 @@ mod tests {
                 latency_us: 10_000,
                 speed_bps: 100_000_000,
                 preferred_rank: 0,
+                loss_ppm: 0,
+                source_rank: 0,
             },
             DirectConnCandidate {
                 conn_id: c2,
@@ -1415,6 +1499,8 @@ mod tests {
                 latency_us: 12_000,
                 speed_bps: 100_000_000,
                 preferred_rank: 1,
+                loss_ppm: 0,
+                source_rank: 0,
             },
             DirectConnCandidate {
                 conn_id: c3,
@@ -1424,6 +1510,8 @@ mod tests {
                 latency_us: 14_000,
                 speed_bps: 100_000_000,
                 preferred_rank: 2,
+                loss_ppm: 0,
+                source_rank: 0,
             },
         ];
         for _ in 0..32 {
@@ -1449,22 +1537,67 @@ mod tests {
             );
         }
 
-        // When primary builds queue pressure, auto mode automatically spreads new flows across healthy peers.
+        // In Auto mode, moderate queue pressure on an unsaturated preferred primary (QUIC)
+        // does NOT spill onto lower-priority TCP-over-TCP fallbacks (H2/WSS), avoiding HOL collapse.
         let mut pressured = healthy;
         pressured[0].queued_bytes = DIRECT_AUTO_QUEUE_PRESSURE_BYTES;
-        let mut auto_counts = [0_usize; 3];
         for flow in 0..6_u64 {
-            let idx =
-                scheduler.assign_flow_at(&pressured, 700 + flow, DirectParallelMode::Auto, t0);
-            auto_counts[idx] += 1;
+            assert_eq!(
+                scheduler.assign_flow_at(&pressured, 700 + flow, DirectParallelMode::Auto, t0),
+                0
+            );
+        }
+
+        // Same-tier siblings (e.g. dual-stack QUIC IPv4 + IPv6) DO balance in Auto mode once
+        // primary builds queue pressure (after prior test flows expire from the 2s active window).
+        let t_sibling = t0 + Duration::from_secs(3);
+        let mut same_tier = [healthy[0], healthy[1]];
+        same_tier[0].queued_bytes = DIRECT_AUTO_QUEUE_PRESSURE_BYTES;
+        same_tier[1].preferred_rank = 0;
+        let mut sibling_counts = [0_usize; 2];
+        for flow in 0..6_u64 {
+            let idx = scheduler.assign_flow_at(
+                &same_tier,
+                750 + flow,
+                DirectParallelMode::Auto,
+                t_sibling,
+            );
+            sibling_counts[idx] += 1;
         }
         assert!(
-            auto_counts[1] > 0 && auto_counts[2] > 0,
-            "auto_counts={auto_counts:?}"
+            sibling_counts[0] > 0 && sibling_counts[1] > 0,
+            "sibling_counts={sibling_counts:?}"
+        );
+
+        // If primary actually saturates, Auto mode cleanly fails over onto the next healthy tier
+        // (and onto tier 2 if tier 1 also saturates) rather than pinning traffic to the saturated link.
+        let t_overflow = t_sibling + Duration::from_secs(3);
+        let mut saturated_primary = healthy;
+        saturated_primary[0].saturated = true;
+        let mut overflow_counts = [0_usize; 3];
+        for flow in 0..6_u64 {
+            let idx = scheduler.assign_flow_at(
+                &saturated_primary,
+                780 + flow,
+                DirectParallelMode::Auto,
+                t_overflow,
+            );
+            overflow_counts[idx] += 1;
+        }
+        assert_eq!(overflow_counts, [0, 6, 0]);
+        saturated_primary[1].saturated = true;
+        assert_eq!(
+            scheduler.assign_flow_at(
+                &saturated_primary,
+                799,
+                DirectParallelMode::Auto,
+                t_overflow,
+            ),
+            2
         );
 
         // On mode unconditionally spreads concurrent flows across all 3 healthy connections.
-        let on_t = t0 + Duration::from_secs(3);
+        let on_t = t_overflow + Duration::from_secs(3);
         let mut counts = [0_usize; 3];
         for flow in 0..9_u64 {
             let idx = scheduler.assign_flow_at(&healthy, 100 + flow, DirectParallelMode::On, on_t);
@@ -1496,6 +1629,8 @@ mod tests {
                 latency_us: 150_000,
                 speed_bps: 100_000_000,
                 preferred_rank: 1,
+                loss_ppm: 0,
+                source_rank: 0,
             },
             DirectConnCandidate {
                 conn_id: c3,
@@ -1505,6 +1640,8 @@ mod tests {
                 latency_us: 10_000,
                 speed_bps: 100_000_000,
                 preferred_rank: 2,
+                loss_ppm: 0,
+                source_rank: 0,
             },
         ];
         for flow in 0..8_u64 {
@@ -1513,6 +1650,93 @@ mod tests {
                 0
             );
         }
+    }
+
+    #[test]
+    fn direct_multipath_prefers_healthy_primary_nic_and_quic_over_lossy_or_tcp_fallbacks() {
+        use crate::common::config::DirectParallelMode;
+        let scheduler = DirectMultipathScheduler::new();
+        let t0 = Instant::now();
+
+        // Preferred QUIC beats H2 even when H2 has 2ms lower latency jitter.
+        let jitter = [
+            DirectConnCandidate {
+                conn_id: PeerConnId::new_v4(),
+                queued_bytes: 0,
+                drain_rate_bps: 0.0,
+                saturated: false,
+                latency_us: 10_500,
+                speed_bps: 0,
+                preferred_rank: 2,
+                loss_ppm: 0,
+                source_rank: 0,
+            },
+            DirectConnCandidate {
+                conn_id: PeerConnId::new_v4(),
+                queued_bytes: 0,
+                drain_rate_bps: 0.0,
+                saturated: false,
+                latency_us: 12_500,
+                speed_bps: 0,
+                preferred_rank: 0,
+                loss_ppm: 0,
+                source_rank: 0,
+            },
+        ];
+        assert_eq!(
+            scheduler.assign_flow_at(&jitter, 1, DirectParallelMode::Auto, t0),
+            1
+        );
+
+        // Lossy secondary Wi-Fi (20% loss) never beats healthy primary Ethernet even with lower RTT.
+        let wifi_vs_eth = [
+            DirectConnCandidate {
+                conn_id: PeerConnId::new_v4(),
+                queued_bytes: 0,
+                drain_rate_bps: 0.0,
+                saturated: false,
+                latency_us: 150_000,
+                speed_bps: 0,
+                preferred_rank: 0,
+                loss_ppm: 200_000,
+                source_rank: 1,
+            },
+            DirectConnCandidate {
+                conn_id: PeerConnId::new_v4(),
+                queued_bytes: 0,
+                drain_rate_bps: 0.0,
+                saturated: false,
+                latency_us: 220_000,
+                speed_bps: 0,
+                preferred_rank: 0,
+                loss_ppm: 0,
+                source_rank: 0,
+            },
+        ];
+        assert_eq!(
+            scheduler.assign_flow_at(&wifi_vs_eth, 2, DirectParallelMode::Auto, t0),
+            1
+        );
+        assert_eq!(
+            scheduler.assign_flow_at(&wifi_vs_eth, 3, DirectParallelMode::On, t0),
+            1
+        );
+
+        // Sticky flow immediately fails over when its pinned connection becomes degraded.
+        let mut live = [wifi_vs_eth[0], wifi_vs_eth[1]];
+        live[0].loss_ppm = 0;
+        live[0].source_rank = 0;
+        live[0].latency_us = 10_000;
+        live[1].latency_us = 12_000;
+        assert_eq!(
+            scheduler.assign_flow_at(&live, 42, DirectParallelMode::Auto, t0),
+            0
+        );
+        live[0].loss_ppm = 1_000_000;
+        assert_eq!(
+            scheduler.assign_flow_at(&live, 42, DirectParallelMode::Auto, t0),
+            1
+        );
     }
 
     #[test]
@@ -1530,6 +1754,8 @@ mod tests {
                 latency_us: 10_000,
                 speed_bps: 100_000_000,
                 preferred_rank: 0,
+                loss_ppm: 0,
+                source_rank: 0,
             },
             DirectConnCandidate {
                 conn_id: PeerConnId::new_v4(),
@@ -1539,6 +1765,8 @@ mod tests {
                 latency_us: 12_000,
                 speed_bps: 100_000_000,
                 preferred_rank: 1,
+                loss_ppm: 0,
+                source_rank: 0,
             },
             DirectConnCandidate {
                 conn_id: PeerConnId::new_v4(),
@@ -1548,6 +1776,8 @@ mod tests {
                 latency_us: 14_000,
                 speed_bps: 100_000_000,
                 preferred_rank: 2,
+                loss_ppm: 0,
+                source_rank: 0,
             },
         ]);
 

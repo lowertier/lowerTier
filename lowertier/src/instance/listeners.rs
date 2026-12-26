@@ -27,11 +27,10 @@ fn expand_strict_listener_urls(
     listener: &url::Url,
     allowed_ipv4s: &[Ipv4Addr],
     allowed_ipv6s: &[Ipv6Addr],
-    enable_ipv6: bool,
     policy: &UnderlayPolicy,
-) -> Result<Vec<url::Url>, Error> {
+) -> Result<Vec<(url::Url, bool)>, Error> {
     if !policy.strict_deny_active() {
-        return Ok(vec![listener.clone()]);
+        return Ok(vec![(listener.clone(), true)]);
     }
 
     let host = listener
@@ -55,7 +54,7 @@ fn expand_strict_listener_urls(
             }
         };
         if address_is_allowed {
-            return Ok(vec![listener.clone()]);
+            return Ok(vec![(listener.clone(), true)]);
         }
         return Err(tunnel::TunnelError::UnderlayPolicyDenied(format!(
             "listener address {host} is denied or is not on a proven allowed interface"
@@ -63,27 +62,35 @@ fn expand_strict_listener_urls(
         .into());
     }
 
+    // Expanding 0.0.0.0 under strict policy binds every allowed IPv4 source
+    // strictly and adds allowed global IPv6 sources as best-effort companions
+    // so dual-stack underlay works regardless of overlay `tun.ipv6`.
     let mut addresses = Vec::new();
     match host {
         IpAddr::V4(_) => {
-            addresses.extend(allowed_ipv4s.iter().copied().map(IpAddr::V4));
-            if enable_ipv6 {
-                addresses.extend(allowed_ipv6s.iter().copied().map(IpAddr::V6));
-            }
+            addresses.extend(allowed_ipv4s.iter().copied().map(|ip| (IpAddr::V4(ip), true)));
+            addresses.extend(
+                allowed_ipv6s
+                    .iter()
+                    .copied()
+                    .map(|ip| (IpAddr::V6(ip), false)),
+            );
         }
-        IpAddr::V6(_) => addresses.extend(allowed_ipv6s.iter().copied().map(IpAddr::V6)),
+        IpAddr::V6(_) => {
+            addresses.extend(allowed_ipv6s.iter().copied().map(|ip| (IpAddr::V6(ip), true)));
+        }
     }
 
     let urls = addresses
         .into_iter()
-        .map(|address| {
+        .map(|(address, must_succ)| {
             let mut expanded = listener.clone();
             expanded.set_ip_host(address).map_err(|_| {
                 Error::InvalidUrl(format!(
                     "failed to bind strict listener {listener} to {address}"
                 ))
             })?;
-            Ok(expanded)
+            Ok((expanded, must_succ))
         })
         .collect::<Result<Vec<_>, Error>>()?;
 
@@ -102,14 +109,7 @@ fn effective_listener_port(url: &url::Url) -> Option<u16> {
         .or_else(|| IpScheme::try_from(url).ok().map(IpScheme::default_port))
 }
 
-fn companion_ipv6_listener_url(
-    listener: &url::Url,
-    configured: &[url::Url],
-    enable_ipv6: bool,
-) -> Option<url::Url> {
-    if !enable_ipv6 {
-        return None;
-    }
+fn companion_ipv6_listener_url(listener: &url::Url, configured: &[url::Url]) -> Option<url::Url> {
     let host = listener
         .host_str()
         .and_then(|host| IpAddr::from_str(host).ok())?;
@@ -319,7 +319,6 @@ impl<H: TunnelHandlerForListener + Send + Sync + 'static + Debug> ListenerManage
 
     pub async fn prepare_listeners(&mut self) -> Result<(), Error> {
         let policy = self.global_ctx.get_underlay_policy();
-        let flags = self.global_ctx.get_flags();
         let (allowed_ipv4s, allowed_ipv6s) = if policy.strict_deny_active() {
             let addresses = self.global_ctx.get_ip_collector().collect_ip_addrs().await;
             (
@@ -343,19 +342,37 @@ impl<H: TunnelHandlerForListener + Send + Sync + 'static + Debug> ListenerManage
             let l = l.clone();
 
             if policy.strict_deny_active() {
-                let strict_listeners = expand_strict_listener_urls(
-                    &l,
-                    &allowed_ipv4s,
-                    &allowed_ipv6s,
-                    flags.enable_ipv6,
-                    &policy,
-                )?;
-                for strict_listener in strict_listeners {
-                    create_listener_by_url(&strict_listener, self.global_ctx.clone())?;
+                let strict_listeners =
+                    expand_strict_listener_urls(&l, &allowed_ipv4s, &allowed_ipv6s, &policy)?;
+                for (strict_listener, must_succ) in strict_listeners {
+                    let only_v6 = !must_succ
+                        && matches!(strict_listener.host(), Some(url::Host::Ipv6(_)));
+                    if must_succ {
+                        create_listener_by_url_with_v6_only(
+                            &strict_listener,
+                            self.global_ctx.clone(),
+                            only_v6,
+                        )?;
+                    } else if create_listener_by_url_with_v6_only(
+                        &strict_listener,
+                        self.global_ctx.clone(),
+                        only_v6,
+                    )
+                    .is_err()
+                    {
+                        continue;
+                    }
                     let ctx = self.global_ctx.clone();
                     self.add_listener(
-                        move || create_listener_by_url(&strict_listener, ctx.clone()).unwrap(),
-                        true,
+                        move || {
+                            create_listener_by_url_with_v6_only(
+                                &strict_listener,
+                                ctx.clone(),
+                                only_v6,
+                            )
+                            .unwrap()
+                        },
+                        must_succ,
                     )
                     .await?;
                 }
@@ -379,9 +396,9 @@ impl<H: TunnelHandlerForListener + Send + Sync + 'static + Debug> ListenerManage
 
             // Listening on 0.0.0.0 also binds a best-effort IPV6_V6ONLY companion
             // on [::] so IPv6 underlay transport works out of the box on dual-stack
-            // hosts while remaining harmless on IPv4-only hosts.
-            if let Some(v6_listener) =
-                companion_ipv6_listener_url(&l, &configured_listeners, flags.enable_ipv6)
+            // hosts regardless of overlay `tun.ipv6`, while remaining harmless on
+            // IPv4-only hosts.
+            if let Some(v6_listener) = companion_ipv6_listener_url(&l, &configured_listeners)
                 && create_listener_by_url_with_v6_only(&v6_listener, self.global_ctx.clone(), true)
                     .is_ok()
             {
@@ -558,27 +575,43 @@ mod tests {
             "quic://127.0.0.1:11013".parse().unwrap(),
         ];
         assert_eq!(
-            companion_ipv6_listener_url(&configured[0], &configured, true),
+            companion_ipv6_listener_url(&configured[0], &configured),
             Some("quic://[::]:11012".parse().unwrap())
         );
         assert_eq!(
-            companion_ipv6_listener_url(&configured[1], &configured, true),
+            companion_ipv6_listener_url(&configured[1], &configured),
             Some("h2://[::]:11010".parse().unwrap())
         );
         assert_eq!(
-            companion_ipv6_listener_url(&configured[2], &configured, true),
+            companion_ipv6_listener_url(&configured[2], &configured),
             None,
             "explicit IPv6 listener on the same scheme+port must not be duplicated"
         );
         assert_eq!(
-            companion_ipv6_listener_url(&configured[4], &configured, true),
+            companion_ipv6_listener_url(&configured[4], &configured),
             None,
             "specific IPv4 addresses must not synthesize [::]"
         );
+
+        let policy = UnderlayPolicy::new(&["tailscale0".into()], &[]).unwrap();
+        let expanded = expand_strict_listener_urls(
+            &configured[0],
+            &["10.44.0.21".parse().unwrap()],
+            &["2001:db8::21".parse().unwrap()],
+            &policy,
+        )
+        .unwrap();
         assert_eq!(
-            companion_ipv6_listener_url(&configured[0], &configured, false),
-            None,
-            "disabling IPv6 must suppress companion listeners"
+            expanded,
+            vec![
+                ("quic://10.44.0.21:11012".parse().unwrap(), true),
+                (
+                    "quic://[2001:db8::21]:11012"
+                        .parse()
+                        .unwrap(),
+                    false
+                ),
+            ]
         );
     }
 

@@ -494,9 +494,6 @@ impl MeshSeedCache {
                         return None;
                     }
                     let clean = sanitize_camouflaged_public_url(&parsed, &flags, &policy)?;
-                    if matches!(url_host_ip(&clean), Some(IpAddr::V6(_))) && !flags.enable_ipv6 {
-                        return None;
-                    }
                     let proto_rank = if clean.scheme() == preferred {
                         0
                     } else {

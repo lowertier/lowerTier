@@ -141,6 +141,7 @@ pub struct PeerConnPinger {
     ctrl_sender: broadcast::Sender<ZCPacket>,
     latency_stats: Arc<WindowLatency>,
     loss_rate_stats: Arc<AtomicU32>,
+    consecutive_loss_counter: Arc<AtomicU32>,
     throughput_stats: Arc<Throughput>,
     control_metrics: AggregateTrafficMetrics,
     receive_backpressure: Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -186,6 +187,7 @@ impl PeerConnPinger {
         ctrl_sender: broadcast::Sender<ZCPacket>,
         latency_stats: Arc<WindowLatency>,
         loss_rate_stats: Arc<AtomicU32>,
+        consecutive_loss_counter: Arc<AtomicU32>,
         throughput_stats: Arc<Throughput>,
         control_metrics: AggregateTrafficMetrics,
         receive_backpressure: Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -198,6 +200,7 @@ impl PeerConnPinger {
             latency_stats,
             ctrl_sender,
             loss_rate_stats,
+            consecutive_loss_counter,
             throughput_stats,
             control_metrics,
             receive_backpressure,
@@ -267,7 +270,7 @@ impl PeerConnPinger {
         // one with 1% precision
         let loss_rate_stats_1 = WindowLatency::new(100);
         // disconnect the connection if lost 15 pingpong consecutively
-        let loss_counter = Arc::new(AtomicU32::new(0));
+        let loss_counter = self.consecutive_loss_counter.clone();
 
         let stopped = Arc::new(AtomicBool::new(false));
         let wakeup_notify = Arc::new(Notify::new());

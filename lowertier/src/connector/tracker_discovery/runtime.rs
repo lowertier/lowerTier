@@ -168,10 +168,12 @@ impl CandidateState {
             .is_some_and(|seen| seen.elapsed() < BOOTSTRAP_TIMEOUT)
     }
 
-    fn live_peer(&self, peers: &PeerManager, protocol: &str) -> bool {
+    fn live_peer(&self, peers: &PeerManager, protocol: &str, is_ipv6: bool) -> bool {
         self.hint
             .recent_peer_id(Duration::from_secs(30))
-            .is_some_and(|peer| peers.has_live_peer_connection_for_protocol(peer, protocol))
+            .is_some_and(|peer| {
+                peers.has_live_peer_connection_for_protocol_and_family(peer, protocol, is_ipv6)
+            })
     }
 
     fn accept_request(&mut self, nonce: [u8; 16], expires: Instant) -> bool {
@@ -337,7 +339,7 @@ impl PathConnections {
             .lock()
             .unwrap()
             .get(&address)
-            .is_some_and(|state| state.live_peer(peers, &self.protocol))
+            .is_some_and(|state| state.live_peer(peers, &self.protocol, address.is_ipv6()))
     }
 
     fn publish_listener(
@@ -628,10 +630,6 @@ pub(crate) fn start(
     }
     if let Some(local) = config.bind {
         ensure!(
-            local.is_ipv4() || ctx.get_flags().enable_ipv6,
-            "IPv6 discovery is disabled"
-        );
-        ensure!(
             !local.ip().is_unspecified(),
             "discovery bind needs a concrete local address"
         );
@@ -696,29 +694,40 @@ pub(crate) fn start(
             let mut addresses = if let Some(local) = config.bind {
                 vec![local]
             } else {
-                let interfaces = ctx
-                    .get_ip_collector()
-                    .collect_current_interface_addrs()
-                    .await;
-                interfaces
+                let policy = ctx.get_underlay_policy();
+                let interfaces = ctx.get_ip_collector().collect_current_bind_addrs().await;
+                let allow_source = |local: &SocketAddr| {
+                    !ctx.is_ip_in_same_network(&local.ip())
+                        && !(local.is_ipv6()
+                            && matches!(local.ip(), std::net::IpAddr::V6(v6) if ctx.is_ip_lowertier_managed_ipv6(&v6)))
+                        && {
+                            let _guard = ctx.net_ns.guard();
+                            ensure_local_allowed(&policy, *local).is_ok()
+                        }
+                };
+                // Unless the user explicitly selected multiple interfaces in
+                // `underlay.interfaces`, bind discovery only on the primary
+                // default-route IPv4 and primary default-route IPv6 so secondary
+                // NICs (e.g. backup Wi-Fi, LANs, or WARP) do not advertise or
+                // steal direct connections while the primary NIC is healthy.
+                let limit = if policy.allowed_interfaces().is_empty() {
+                    1
+                } else {
+                    usize::MAX
+                };
+                let v4s = interfaces
                     .interface_ipv4s
                     .into_iter()
                     .map(|ip| SocketAddr::new(std::net::Ipv4Addr::from(ip).into(), 0))
-                    .chain(
-                        interfaces
-                            .interface_ipv6s
-                            .into_iter()
-                            .map(|ip| SocketAddr::new(std::net::Ipv6Addr::from(ip).into(), 0)),
-                    )
-                    .filter(|local| {
-                        (local.is_ipv4() || ctx.get_flags().enable_ipv6)
-                            && !ctx.is_ip_in_same_network(&local.ip())
-                            && {
-                                let _guard = ctx.net_ns.guard();
-                                ensure_local_allowed(&ctx.get_underlay_policy(), *local).is_ok()
-                            }
-                    })
-                    .collect::<Vec<_>>()
+                    .filter(allow_source)
+                    .take(limit);
+                let v6s = interfaces
+                    .interface_ipv6s
+                    .into_iter()
+                    .map(|ip| SocketAddr::new(std::net::Ipv6Addr::from(ip).into(), 0))
+                    .filter(allow_source)
+                    .take(limit);
+                v4s.chain(v6s).collect::<Vec<_>>()
             };
             addresses.sort_unstable();
             addresses.dedup();
@@ -2540,8 +2549,8 @@ async fn candidate_loop(
                     || Arc::strong_count(&state.hint) > 1);
                 if attempts.len() < 8 && punch_tasks.len() < 16 {
                     candidate = entries.iter()
-                        .filter(|(_, state)| state.expires.is_some() && state.connection.is_none()
-                            && state.active_generation.is_none() && !state.live_peer(&peers, connections.protocol())
+                        .filter(|(address, state)| state.expires.is_some() && state.connection.is_none()
+                            && state.active_generation.is_none() && !state.live_peer(&peers, connections.protocol(), address.is_ipv6())
                             && state.retry_at <= Instant::now())
                         .min_by_key(|(_, state)| state.retry_at)
                         .map(|(address, state)| Candidate { address: *address, expires: state.expires.unwrap() });
@@ -2576,7 +2585,13 @@ async fn candidate_loop(
                 }
                 // Retain the authenticated identity for session recovery on every interface.
                 connections.hint(packet.addr).observe(peer);
-                if peers.has_live_peer_connection_for_protocol(peer, connections.protocol()) { continue; }
+                if peers.has_live_peer_connection_for_protocol_and_family(
+                    peer,
+                    connections.protocol(),
+                    packet.addr.is_ipv6(),
+                ) {
+                    continue;
+                }
                 if my_id < peer && connections.live(&peers, packet.addr).is_none() {
                     connect = Some((packet.addr, Some(peer)));
                 }
@@ -2594,7 +2609,7 @@ async fn candidate_loop(
                 continue;
             };
             state.expires = Some(state.expires.unwrap_or(expires).max(expires));
-            if state.live_peer(&peers, connections.protocol())
+            if state.live_peer(&peers, connections.protocol(), address.is_ipv6())
                 || state
                     .connection
                     .is_some_and(|connection| connection_alive(&peers, connection))

@@ -31,7 +31,7 @@ use super::common::get_interface_name_by_ip;
 
 const SOURCE_WINNER_CACHE_CAPACITY: usize = 256;
 const SOURCE_WINNER_TTL: Duration = Duration::from_secs(60);
-const WINNER_HEAD_START: Duration = Duration::from_millis(75);
+const WINNER_HEAD_START: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct SourceWinnerKey {

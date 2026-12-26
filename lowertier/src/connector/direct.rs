@@ -6,7 +6,7 @@ use std::{
     str::FromStr,
     sync::{
         Arc, Weak,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
 };
@@ -86,7 +86,29 @@ fn direct_protocol_priority(scheme: &str, configured_default: &str) -> u8 {
     }
 }
 
-static TESTING: AtomicBool = AtomicBool::new(false);
+static TESTING: AtomicUsize = AtomicUsize::new(0);
+
+fn is_testing() -> bool {
+    TESTING.load(Ordering::Relaxed) > 0
+}
+
+#[cfg(test)]
+struct TestingGuard;
+
+#[cfg(test)]
+impl TestingGuard {
+    fn enter() -> Self {
+        TESTING.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestingGuard {
+    fn drop(&mut self) {
+        TESTING.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 async fn wait_for_probe_group<F>(
     tasks: &mut JoinSet<Result<(), Error>>,
@@ -141,7 +163,7 @@ fn direct_listener_allowed_before_resolution(policy: &UnderlayPolicy, listener: 
 }
 
 fn is_usable_public_ipv6_candidate(ip: &Ipv6Addr, global_ctx: &ArcGlobalCtx) -> bool {
-    is_usable_public_ipv6_candidate_with_mode(ip, global_ctx, TESTING.load(Ordering::Relaxed))
+    is_usable_public_ipv6_candidate_with_mode(ip, global_ctx, is_testing())
 }
 
 fn is_usable_public_ipv6_candidate_with_mode(
@@ -208,6 +230,7 @@ struct DirectConnectorManagerData {
     peer_manager: Arc<PeerManager>,
     dst_listener_blacklist: RetryBackoff<DstListenerUrlBlackListItem>,
     peer_black_list: timedmap::TimedMap<PeerId, ()>,
+    peer_ipv6_absent: timedmap::TimedMap<PeerId, ()>,
     next_scan: RetryBackoff<PeerId>,
     direct_handshake_locks: Mutex<HashMap<PeerId, Weak<Mutex<()>>>>,
     mesh_seeds: Option<Arc<super::mesh_seeds::MeshSeedCache>>,
@@ -229,10 +252,24 @@ impl DirectConnectorManagerData {
             peer_manager,
             dst_listener_blacklist: RetryBackoff::default(),
             peer_black_list: timedmap::TimedMap::new(),
+            peer_ipv6_absent: timedmap::TimedMap::new(),
             next_scan: RetryBackoff::default(),
             direct_handshake_locks: Mutex::new(HashMap::new()),
             mesh_seeds,
         }
+    }
+
+    fn url_is_ipv6(url: &url::Url) -> bool {
+        matches!(url.host(), Some(Host::Ipv6(_)))
+    }
+
+    fn url_is_loopback_ipv6(url: &url::Url) -> bool {
+        matches!(url.host(), Some(Host::Ipv6(ip)) if ip.is_loopback())
+    }
+
+    async fn has_local_ipv6(&self) -> bool {
+        let ips = self.global_ctx.get_ip_collector().collect_ip_addrs().await;
+        !ips.interface_ipv6s.is_empty()
     }
 
     async fn direct_handshake_lock(&self, dst_peer_id: PeerId) -> Arc<Mutex<()>> {
@@ -247,20 +284,19 @@ impl DirectConnectorManagerData {
     }
 
     async fn do_try_connect_to_ip(&self, dst_peer_id: PeerId, addr: String) -> Result<(), Error> {
-        let protocol = url::Url::parse(&addr)
-            .map_err(|_| Error::InvalidUrl(addr.clone()))?
-            .scheme()
-            .to_owned();
+        let parsed = url::Url::parse(&addr).map_err(|_| Error::InvalidUrl(addr.clone()))?;
+        let protocol = parsed.scheme().to_owned();
+        let is_ipv6 = Self::url_is_ipv6(&parsed);
         if self
             .peer_manager
-            .has_live_peer_connection_for_protocol(dst_peer_id, &protocol)
+            .has_live_peer_connection_for_protocol_and_family(dst_peer_id, &protocol, is_ipv6)
         {
             return Ok(());
         }
         let connector = create_connector_by_url(&addr, &self.global_ctx, IpVersion::Both).await?;
         if self
             .peer_manager
-            .has_live_peer_connection_for_protocol(dst_peer_id, &protocol)
+            .has_live_peer_connection_for_protocol_and_family(dst_peer_id, &protocol, is_ipv6)
         {
             return Ok(());
         }
@@ -273,7 +309,7 @@ impl DirectConnectorManagerData {
         let _handshake_guard = handshake_lock.lock().await;
         if self
             .peer_manager
-            .has_live_peer_connection_for_protocol(dst_peer_id, &protocol)
+            .has_live_peer_connection_for_protocol_and_family(dst_peer_id, &protocol, is_ipv6)
         {
             return Ok(());
         }
@@ -284,7 +320,7 @@ impl DirectConnectorManagerData {
         )
         .await??;
 
-        if peer_id != dst_peer_id && !TESTING.load(Ordering::Relaxed) {
+        if peer_id != dst_peer_id && !is_testing() {
             tracing::info!(
                 "connect to ip succ: {}, but peer id mismatch, expect: {}, actual: {}",
                 addr,
@@ -346,6 +382,9 @@ impl DirectConnectorManagerData {
                 .min(DIRECT_MAX_CANDIDATE_STAGGER)
         };
         *active_index += 1;
+        let is_ipv6 = url::Url::parse(&addr)
+            .ok()
+            .is_some_and(|parsed| Self::url_is_ipv6(&parsed));
         let data = self.clone();
         let protocol = protocol.to_owned();
         let connected_tx = connected.clone();
@@ -355,7 +394,11 @@ impl DirectConnectorManagerData {
                 if *connected_rx.borrow()
                     || data
                         .peer_manager
-                        .has_live_peer_connection_for_protocol(dst_peer_id, &protocol)
+                        .has_live_peer_connection_for_protocol_and_family(
+                            dst_peer_id,
+                            &protocol,
+                            is_ipv6,
+                        )
                 {
                     return Ok(());
                 }
@@ -366,7 +409,11 @@ impl DirectConnectorManagerData {
                 if *connected_rx.borrow()
                     || data
                         .peer_manager
-                        .has_live_peer_connection_for_protocol(dst_peer_id, &protocol)
+                        .has_live_peer_connection_for_protocol_and_family(
+                            dst_peer_id,
+                            &protocol,
+                            is_ipv6,
+                        )
                 {
                     return Ok(());
                 }
@@ -375,7 +422,11 @@ impl DirectConnectorManagerData {
             if ret.is_ok()
                 && data
                     .peer_manager
-                    .has_live_peer_connection_for_protocol(dst_peer_id, &protocol)
+                    .has_live_peer_connection_for_protocol_and_family(
+                        dst_peer_id,
+                        &protocol,
+                        is_ipv6,
+                    )
             {
                 let _ = connected_tx.send_replace(true);
             }
@@ -465,7 +516,7 @@ impl DirectConnectorManagerData {
                             );
                         }
                     }
-                } else if !s_addr.ip().is_loopback() || TESTING.load(Ordering::Relaxed) {
+                } else if !s_addr.ip().is_loopback() || is_testing() {
                     if self
                         .global_ctx
                         .should_deny_proxy(&SocketAddr::from(s_addr), is_udp)
@@ -527,7 +578,7 @@ impl DirectConnectorManagerData {
                         ?listener,
                         "skip LowTier-managed IPv6 as direct-connect target"
                     );
-                } else if !s_addr.ip().is_loopback() || TESTING.load(Ordering::Relaxed) {
+                } else if !s_addr.ip().is_loopback() || is_testing() {
                     if self
                         .global_ctx
                         .should_deny_proxy(&SocketAddr::from(s_addr), is_udp)
@@ -558,7 +609,8 @@ impl DirectConnectorManagerData {
         dst_peer_id: PeerId,
         ip_list: GetIpListResponse,
     ) -> Result<(), Error> {
-        let enable_ipv6 = self.global_ctx.get_flags().enable_ipv6;
+        let local_has_ipv6 = self.has_local_ipv6().await;
+        let testing = is_testing();
         let available_listeners = ip_list
             .listeners
             .clone()
@@ -566,7 +618,24 @@ impl DirectConnectorManagerData {
             .map(Into::<url::Url>::into)
             .filter_map(|l| if l.scheme() != "ring" { Some(l) } else { None })
             .filter(|l| mapped_listener_port(l).is_some() && l.host().is_some())
-            .filter(|l| enable_ipv6 || !matches!(l.host().unwrap().to_owned(), Host::Ipv6(_)))
+            .collect::<Vec<_>>();
+
+        let remote_has_ipv6 = available_listeners.iter().any(Self::url_is_ipv6);
+        if remote_has_ipv6 {
+            self.peer_ipv6_absent.remove(&dst_peer_id);
+        } else {
+            self.peer_ipv6_absent.insert(
+                dst_peer_id,
+                (),
+                Duration::from_secs(DIRECT_CONNECTOR_BLACKLIST_TIMEOUT_SEC),
+            );
+        }
+
+        let mut available_listeners = available_listeners
+            .into_iter()
+            .filter(|l| {
+                !Self::url_is_ipv6(l) || local_has_ipv6 || testing || Self::url_is_loopback_ipv6(l)
+            })
             .collect::<Vec<_>>();
 
         tracing::debug!(?available_listeners, "got available listeners");
@@ -577,23 +646,28 @@ impl DirectConnectorManagerData {
 
         let default_protocol = self.global_ctx.get_flags().default_protocol;
         // Prefer the configured protocol. Default is QUIC/h3, then H2/TCP, then WSS.
-        // highest priority is in the last
-        let mut available_listeners = available_listeners;
+        // Group by (scheme, is_ipv6) so dual-stack peers establish both IPv4 and IPv6
+        // direct connections independently instead of IPv4 short-circuiting IPv6.
         let flags = self.global_ctx.flags_arc();
         let mut unique_listeners = HashSet::new();
         available_listeners.retain(|listener| {
             crate::common::config::transport_protocol_enabled(&flags, listener.scheme())
                 && unique_listeners.insert(listener.clone())
         });
-        available_listeners
-            .sort_by_key(|listener| direct_protocol_priority(listener.scheme(), &default_protocol));
+        available_listeners.sort_by_key(|listener| {
+            (
+                direct_protocol_priority(listener.scheme(), &default_protocol),
+                Self::url_is_ipv6(listener),
+            )
+        });
 
         let mut groups = JoinSet::new();
         while !available_listeners.is_empty() {
             let cur_scheme = available_listeners.last().unwrap().scheme().to_owned();
+            let cur_is_ipv6 = Self::url_is_ipv6(available_listeners.last().unwrap());
             let mut listeners = Vec::new();
             while let Some(listener) = available_listeners.last() {
-                if listener.scheme() != cur_scheme {
+                if listener.scheme() != cur_scheme || Self::url_is_ipv6(listener) != cur_is_ipv6 {
                     break;
                 }
                 listeners.push(available_listeners.pop().unwrap());
@@ -601,7 +675,14 @@ impl DirectConnectorManagerData {
             let data = self.clone();
             let ip_list = ip_list.clone();
             groups.spawn(async move {
-                if data.peer_manager.has_live_peer_connection_for_protocol(dst_peer_id, &cur_scheme) {
+                if data
+                    .peer_manager
+                    .has_live_peer_connection_for_protocol_and_family(
+                        dst_peer_id,
+                        &cur_scheme,
+                        cur_is_ipv6,
+                    )
+                {
                     return;
                 }
                 let mut tasks = JoinSet::new();
@@ -622,10 +703,24 @@ impl DirectConnectorManagerData {
                 }
                 let result = wait_for_probe_group(
                     &mut tasks,
-                    || data.peer_manager.has_live_peer_connection_for_protocol(dst_peer_id, &cur_scheme),
+                    || {
+                        data.peer_manager
+                            .has_live_peer_connection_for_protocol_and_family(
+                                dst_peer_id,
+                                &cur_scheme,
+                                cur_is_ipv6,
+                            )
+                    },
                     DIRECT_PROBE_GRACE_PERIOD,
-                ).await;
-                tracing::debug!(?result, dst_peer_id, protocol = %cur_scheme, "direct transport check finished");
+                )
+                .await;
+                tracing::debug!(
+                    ?result,
+                    dst_peer_id,
+                    protocol = %cur_scheme,
+                    is_ipv6 = cur_is_ipv6,
+                    "direct transport check finished"
+                );
             });
         }
         while let Some(result) = groups.join_next().await {
@@ -676,15 +771,30 @@ impl DirectConnectorManagerData {
             ret
         }
         .await;
-        // Back off while any enabled transport still lacks a direct connection.
+        // Back off while any enabled transport still lacks a direct connection on
+        // IPv4 or (when both endpoints support IPv6) IPv6.
         let flags = self.global_ctx.flags_arc();
+        let need_ipv6 =
+            self.has_local_ipv6().await && !self.peer_ipv6_absent.contains(&dst_peer_id);
         let missing = crate::common::config::TRANSPORT_PROTOCOLS
             .iter()
             .any(|protocol| {
                 crate::common::config::transport_protocol_enabled(&flags, protocol)
-                    && !self
+                    && (!self
                         .peer_manager
-                        .has_live_peer_connection_for_protocol(dst_peer_id, protocol)
+                        .has_live_peer_connection_for_protocol_and_family(
+                            dst_peer_id,
+                            protocol,
+                            false,
+                        )
+                        || (need_ipv6
+                            && !self
+                                .peer_manager
+                                .has_live_peer_connection_for_protocol_and_family(
+                                    dst_peer_id,
+                                    protocol,
+                                    true,
+                                )))
             });
         if missing {
             let wait = self.next_scan.fail(dst_peer_id);
@@ -729,19 +839,29 @@ impl PeerTaskLauncher for DirectConnectorLauncher {
 
     async fn collect_peers_need_task(&self, data: &Self::Data) -> Vec<Self::CollectPeerItem> {
         data.peer_black_list.cleanup();
+        data.peer_ipv6_absent.cleanup();
         let my_peer_id = data.peer_manager.my_peer_id();
+        let local_has_ipv6 = data.has_local_ipv6().await;
+        let flags = data.global_ctx.flags_arc();
         let mut peers = Vec::new();
         for peer_id in data.peer_manager.list_peers().await {
+            let need_ipv6 = local_has_ipv6 && !data.peer_ipv6_absent.contains(&peer_id);
             if peer_id != my_peer_id
                 && crate::common::config::TRANSPORT_PROTOCOLS
                     .iter()
                     .any(|protocol| {
-                        crate::common::config::transport_protocol_enabled(
-                            &data.global_ctx.flags_arc(),
-                            protocol,
-                        ) && !data
-                            .peer_manager
-                            .has_live_peer_connection_for_protocol(peer_id, protocol)
+                        crate::common::config::transport_protocol_enabled(&flags, protocol)
+                            && (!data
+                                .peer_manager
+                                .has_live_peer_connection_for_protocol_and_family(
+                                    peer_id, protocol, false,
+                                )
+                                || (need_ipv6
+                                    && !data
+                                        .peer_manager
+                                        .has_live_peer_connection_for_protocol_and_family(
+                                            peer_id, protocol, true,
+                                        )))
                     })
                 && data.next_scan.ready(&peer_id)
                 && !data.peer_black_list.contains(&peer_id)
@@ -838,14 +958,7 @@ mod tests {
 
     #[tokio::test]
     async fn direct_discovery_keeps_three_protocols_and_fails_over() {
-        let previous = TESTING.swap(true, Ordering::Relaxed);
-        struct RestoreTesting(bool);
-        impl Drop for RestoreTesting {
-            fn drop(&mut self) {
-                TESTING.store(self.0, Ordering::Relaxed);
-            }
-        }
-        let _restore = RestoreTesting(previous);
+        let _restore = TestingGuard::enter();
         timeout(Duration::from_secs(30), async {
             let a = create_mock_peer_manager_secure("direct-backups".into(), "secret".into()).await;
             let b = create_mock_peer_manager_secure("direct-backups".into(), "secret".into()).await;
@@ -924,14 +1037,7 @@ mod tests {
 
     #[tokio::test]
     async fn direct_parallel_transfer_stripes_across_quic_h2_and_wss_in_order() {
-        let previous = TESTING.swap(true, Ordering::Relaxed);
-        struct RestoreTesting(bool);
-        impl Drop for RestoreTesting {
-            fn drop(&mut self) {
-                TESTING.store(self.0, Ordering::Relaxed);
-            }
-        }
-        let _restore = RestoreTesting(previous);
+        let _restore = TestingGuard::enter();
         timeout(Duration::from_secs(30), async {
             use crate::peers::PeerPacketFilter;
             use crate::tunnel::packet_def::{PacketType, ZCPacket};
@@ -1071,6 +1177,108 @@ mod tests {
                 assert!(
                     delta > 0,
                     "expected protocol {proto} to carry parallel direct traffic, got delta={delta}"
+                );
+            }
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn direct_connect_establishes_ipv6_alongside_ipv4_even_when_tun_ipv6_disabled() {
+        let _restore = TestingGuard::enter();
+        timeout(Duration::from_secs(30), async {
+            let a =
+                create_mock_peer_manager_secure("direct-dualstack".into(), "secret".into()).await;
+            let b =
+                create_mock_peer_manager_secure("direct-dualstack".into(), "secret".into()).await;
+            // Disable overlay tun.ipv6 on both nodes: underlay IPv6 must still connect.
+            for pm in [&a, &b] {
+                let mut flags = pm.get_global_ctx().get_flags();
+                flags.enable_ipv6 = false;
+                pm.get_global_ctx().set_flags(flags);
+            }
+            let mut servers = JoinSet::new();
+            let mut v4_listeners = Vec::new();
+            let mut dual_listeners = Vec::new();
+            for protocol in ["quic", "h2"] {
+                for host in ["127.0.0.1", "[::1]"] {
+                    let url = format!("{protocol}://{host}:0").parse().unwrap();
+                    let mut listener: Box<dyn TunnelListener> = match protocol {
+                        "quic" => Box::new(QuicTunnelListener::new(url, b.get_global_ctx())),
+                        "h2" => {
+                            let mut listener = TcpTunnelListener::new(url);
+                            listener.set_global_ctx(&b.get_global_ctx());
+                            Box::new(listener)
+                        }
+                        _ => unreachable!(),
+                    };
+                    listener.listen().await.unwrap();
+                    let local: crate::proto::common::Url = listener.local_url().into();
+                    if host == "127.0.0.1" {
+                        v4_listeners.push(local.clone());
+                    }
+                    dual_listeners.push(local);
+                    let b = b.clone();
+                    servers.spawn(async move {
+                        while let Ok(tunnel) = listener.accept().await {
+                            b.add_tunnel_as_server(tunnel, true).await.unwrap();
+                        }
+                    });
+                }
+            }
+            let data = Arc::new(DirectConnectorManagerData::new(
+                a.get_global_ctx(),
+                a.clone(),
+            ));
+            // First establish IPv4 only.
+            data.do_try_direct_connect_internal(
+                b.my_peer_id(),
+                GetIpListResponse {
+                    listeners: v4_listeners,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            for protocol in ["quic", "h2"] {
+                assert!(a.has_live_peer_connection_for_protocol_and_family(
+                    b.my_peer_id(),
+                    protocol,
+                    false
+                ));
+                assert!(!a.has_live_peer_connection_for_protocol_and_family(
+                    b.my_peer_id(),
+                    protocol,
+                    true
+                ));
+            }
+            // Now advertise both IPv4 and IPv6 listeners: IPv6 must connect alongside IPv4.
+            data.do_try_direct_connect_internal(
+                b.my_peer_id(),
+                GetIpListResponse {
+                    listeners: dual_listeners,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+            for protocol in ["quic", "h2"] {
+                assert!(
+                    a.has_live_peer_connection_for_protocol_and_family(
+                        b.my_peer_id(),
+                        protocol,
+                        false
+                    ),
+                    "expected IPv4 {protocol}"
+                );
+                assert!(
+                    a.has_live_peer_connection_for_protocol_and_family(
+                        b.my_peer_id(),
+                        protocol,
+                        true
+                    ),
+                    "expected IPv6 {protocol} alongside IPv4 with tun.ipv6=false"
                 );
             }
         })

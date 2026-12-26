@@ -44,17 +44,17 @@ use super::{
     },
 };
 
-const MAX_LIVE_PEER_CONNECTIONS: usize = 64;
+const MAX_LIVE_PEER_CONNECTIONS: usize = 128;
 const MAX_LIVE_CONNECTIONS_PER_PEER_PROTOCOL: usize = 2;
 
 struct PeerConnectionAdmission {
     global: Arc<Semaphore>,
-    per_peer_protocol: Mutex<HashMap<(PeerId, &'static str), usize>>,
+    per_peer_protocol: Mutex<HashMap<(PeerId, &'static str, bool), usize>>,
     released: AtomicU64,
 }
 
 pub(crate) struct PeerConnectionPermit {
-    key: (PeerId, &'static str),
+    key: (PeerId, &'static str, bool),
     admission: Arc<PeerConnectionAdmission>,
     global: Option<OwnedSemaphorePermit>,
 }
@@ -72,6 +72,7 @@ impl PeerConnectionAdmission {
         self: &Arc<Self>,
         peer_id: PeerId,
         protocol: Option<&str>,
+        is_ipv6: bool,
     ) -> Option<PeerConnectionPermit> {
         // Internal tunnels share one quota. Arbitrary names cannot create extra protocol quotas.
         let protocol = match protocol {
@@ -80,7 +81,7 @@ impl PeerConnectionAdmission {
             Some("wss") => "wss",
             _ => "internal",
         };
-        let key = (peer_id, protocol);
+        let key = (peer_id, protocol, is_ipv6);
         let global = self.global.clone().try_acquire_owned().ok()?;
         let mut per_peer_protocol = self.per_peer_protocol.lock();
         let count = per_peer_protocol.entry(key).or_default();
@@ -118,24 +119,29 @@ pub(crate) fn connection_admission_protocol_cases() {
     let mut held = Vec::new();
     for protocol in crate::common::config::TRANSPORT_PROTOCOLS {
         for _ in 0..MAX_LIVE_CONNECTIONS_PER_PEER_PROTOCOL {
-            held.push(admission.try_acquire(0, Some(protocol)).unwrap());
+            held.push(admission.try_acquire(0, Some(protocol), false).unwrap());
         }
-        assert!(admission.try_acquire(0, Some(protocol)).is_none());
+        assert!(admission.try_acquire(0, Some(protocol), false).is_none());
+        // IPv6 maintains an independent per-protocol quota so IPv4 never starves IPv6.
+        for _ in 0..MAX_LIVE_CONNECTIONS_PER_PEER_PROTOCOL {
+            held.push(admission.try_acquire(0, Some(protocol), true).unwrap());
+        }
+        assert!(admission.try_acquire(0, Some(protocol), true).is_none());
     }
-    held.push(admission.try_acquire(0, Some("ring")).unwrap());
-    held.push(admission.try_acquire(0, None).unwrap());
-    assert!(admission.try_acquire(0, Some("unknown")).is_none());
+    held.push(admission.try_acquire(0, Some("ring"), false).unwrap());
+    held.push(admission.try_acquire(0, None, false).unwrap());
+    assert!(admission.try_acquire(0, Some("unknown"), false).is_none());
     while held.len() < MAX_LIVE_PEER_CONNECTIONS {
         held.push(
             admission
-                .try_acquire(held.len() as PeerId + 1, Some("quic"))
+                .try_acquire(held.len() as PeerId + 1, Some("quic"), false)
                 .unwrap(),
         );
     }
-    assert!(admission.try_acquire(PeerId::MAX, Some("wss")).is_none());
+    assert!(admission.try_acquire(PeerId::MAX, Some("wss"), false).is_none());
     held.pop();
     assert_eq!(admission.released.load(Ordering::Acquire), 1);
-    held.push(admission.try_acquire(PeerId::MAX, Some("wss")).unwrap());
+    held.push(admission.try_acquire(PeerId::MAX, Some("wss"), false).unwrap());
     drop(held);
     assert!(admission.per_peer_protocol.lock().is_empty());
     assert_eq!(
@@ -511,7 +517,7 @@ impl PeerMap {
         let peer_id = peer_conn.get_peer_id();
         let permit = self
             .connection_admission
-            .try_acquire(peer_id, peer_conn.tunnel_type())
+            .try_acquire(peer_id, peer_conn.tunnel_type(), peer_conn.remote_is_ipv6())
             .ok_or_else(|| Error::RouteError(Some("peer connection admission is full".into())))?;
         peer_conn.attach_connection_permit(permit);
         let peer_conn_id = peer_conn.get_conn_id();

@@ -182,7 +182,7 @@ fn quic_socket_buffer_bytes() -> usize {
     if budget <= QUIC_LOW_MEMORY_BUDGET_BYTES {
         512 * 1024
     } else if budget <= QUIC_MEDIUM_MEMORY_BUDGET_BYTES {
-        2 * 1024 * 1024
+        4 * 1024 * 1024
     } else {
         QUIC_SOCKET_BUFFER_BYTES
     }
@@ -1222,9 +1222,9 @@ fn quic_buffer_profile(flags: &Flags, memory_budget_bytes: usize) -> QuicBufferP
         QuicBufferProfile {
             stream_receive_window,
             receive_window,
-            send_window: 4 * 1024 * 1024,
-            datagram_receive_buffer: 2 * 1024 * 1024,
-            datagram_send_buffer: 1024 * 1024,
+            send_window: 8 * 1024 * 1024,
+            datagram_receive_buffer: 4 * 1024 * 1024,
+            datagram_send_buffer: 2 * 1024 * 1024,
         }
     } else {
         let stream_receive_window = if explicit_small_stream {
@@ -2179,6 +2179,7 @@ fn counter_delta(counter: &AtomicU64, current: u64) -> usize {
 
 struct ConnWrapper {
     conn: Connection,
+    path_state: Arc<super::TunnelPathState>,
     telemetry: Arc<DataplaneTelemetry>,
     io_observed: QuicIoObserved,
     #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
@@ -2272,6 +2273,9 @@ fn observe_quic_path(connection: &Arc<ConnWrapper>) {
     tokio::spawn(async move {
         let mut delay = tick_period;
         let mut previous_datagrams = (0, 0);
+        let mut prev_sent_packets = 0_u64;
+        let mut prev_lost_packets = 0_u64;
+        let mut smoothed_loss_ppm = 0_u32;
         let mut next_log = log_period.map(|period| Instant::now() + period);
         loop {
             tokio::time::sleep(delay).await;
@@ -2280,6 +2284,24 @@ fn observe_quic_path(connection: &Arc<ConnWrapper>) {
             };
             let stats = connection.conn.stats();
             connection.record_io_stats(&stats);
+            let rtt_us = u32::try_from(stats.path.rtt.as_micros()).unwrap_or(u32::MAX);
+            let delta_sent = stats.path.sent_packets.saturating_sub(prev_sent_packets);
+            let delta_lost = stats.path.lost_packets.saturating_sub(prev_lost_packets);
+            if delta_sent >= 8 {
+                let sample_ppm = ((delta_lost.min(delta_sent) * 1_000_000) / delta_sent) as u32;
+                smoothed_loss_ppm = if smoothed_loss_ppm == 0 {
+                    sample_ppm
+                } else {
+                    ((u64::from(smoothed_loss_ppm) * 3 + u64::from(sample_ppm) * 5) / 8) as u32
+                };
+                prev_sent_packets = stats.path.sent_packets;
+                prev_lost_packets = stats.path.lost_packets;
+            } else {
+                smoothed_loss_ppm = (smoothed_loss_ppm * 3) / 4;
+            }
+            connection
+                .path_state
+                .update_transport_health(rtt_us, smoothed_loss_ppm);
             let datagrams = (stats.udp_tx.datagrams, stats.udp_rx.datagrams);
             delay = quic_observer_delay(datagrams != previous_datagrams, delay, log_period);
             previous_datagrams = datagrams;
@@ -3750,6 +3772,7 @@ fn build_connect_ip_tunnel(
     connection.set_path_policy(migration_policy.clone());
     let connection = Arc::new(ConnWrapper {
         conn: connection,
+        path_state: path_state.clone(),
         telemetry: global_ctx.dataplane_telemetry().clone(),
         io_observed: QuicIoObserved::default(),
         migration_policy,
@@ -5951,6 +5974,7 @@ mod tests {
         ));
         Arc::new(ConnWrapper {
             conn,
+            path_state: state.clone(),
             telemetry: ctx.dataplane_telemetry().clone(),
             io_observed: QuicIoObserved::default(),
             migration_policy: Arc::new(QuicMigrationPolicy::new(&ctx, state)),
@@ -8146,9 +8170,9 @@ mod pacing_configuration_tests {
         let small_vps = quic_buffer_profile(&flags, 48 * 1024 * 1024);
         assert_eq!(small_vps.stream_receive_window, 2 * 1024 * 1024);
         assert_eq!(small_vps.receive_window, 4 * 1024 * 1024);
-        assert_eq!(small_vps.send_window, 4 * 1024 * 1024);
-        assert_eq!(small_vps.datagram_receive_buffer, 2 * 1024 * 1024);
-        assert_eq!(small_vps.datagram_send_buffer, 1024 * 1024);
+        assert_eq!(small_vps.send_window, 8 * 1024 * 1024);
+        assert_eq!(small_vps.datagram_receive_buffer, 4 * 1024 * 1024);
+        assert_eq!(small_vps.datagram_send_buffer, 2 * 1024 * 1024);
 
         let server = quic_buffer_profile(&flags, 256 * 1024 * 1024);
         assert_eq!(

@@ -123,13 +123,18 @@ pub fn eligible_bind_addrs(
             policy.allows_local_endpoint(interface.as_deref(), addr.ip())
         })
         .collect::<Vec<_>>();
-    eligible
-        .sort_by_key(|addr| std::cmp::Reverse(underlay_source_affinity(addr.ip(), remote.ip())));
+    let min_prefix = if remote.is_ipv4() { 16 } else { 32 };
+    // Only boost genuine same-subnet / on-link prefix matches (>= /16 v4 or /32 v6).
+    // Accidental top-bit overlap across unrelated public/private ranges must never
+    // reorder OS default-route or explicit `underlay.interfaces` priority.
+    eligible.sort_by_key(|addr| {
+        let prefix = underlay_source_affinity(addr.ip(), remote.ip());
+        std::cmp::Reverse(if prefix >= min_prefix { prefix } else { 0 })
+    });
     // The affinity heuristic only chooses when unrestricted connections defer
     // to the kernel route. A strict policy needs an explicitly permitted local
     // bind even across unrelated prefixes (for example, a NAT uplink).
     if !policy.is_active() {
-        let min_prefix = if remote.is_ipv4() { 16 } else { 32 };
         eligible.retain(|addr| underlay_source_affinity(addr.ip(), remote.ip()) >= min_prefix);
     }
 
@@ -1266,6 +1271,32 @@ pub mod tests {
                 Err(TunnelError::UnderlayPolicyDenied(_))
             ));
         }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn strict_underlay_preserves_primary_order_over_unrelated_public_bit_overlap() {
+        let policy = UnderlayPolicy::new(&[], &["100.64.0.0/10".to_owned()]).unwrap();
+        let primary_wan = "203.0.113.23:0".parse().unwrap();
+        let backup_pppoe = "192.0.2.20:0".parse().unwrap();
+        let warp = "172.16.0.2:0".parse().unwrap();
+        // 198.51.100.84 shares 4 leading bits with 172.16.0.2, and 203.0.113.28
+        // shares 3 leading bits with 192.0.2.20, yet neither is on-link (< /16).
+        for remote in ["198.51.100.84:14192", "203.0.113.28:14192"] {
+            let actual = super::eligible_bind_addrs(
+                &policy,
+                &[primary_wan, backup_pppoe, warp],
+                remote.parse().unwrap(),
+            )
+            .unwrap();
+            assert_eq!(actual, vec![primary_wan, backup_pppoe, warp], "{remote}");
+        }
+        // Genuine same-subnet (/16+) still takes precedence for LAN peers.
+        let lan_remote = "10.44.0.1:14192".parse().unwrap();
+        assert_eq!(
+            super::eligible_bind_addrs(&policy, &[backup_pppoe, primary_wan], lan_remote).unwrap(),
+            vec![primary_wan, backup_pppoe]
+        );
     }
 
     #[cfg(test)]
