@@ -1428,6 +1428,14 @@ impl NicCtx {
         }
     }
 
+    #[inline]
+    fn hybrid_neighbor_reply_peer(
+        my_peer_id: crate::common::PeerId,
+        owner: Option<crate::common::PeerId>,
+    ) -> Option<crate::common::PeerId> {
+        owner.filter(|&peer_id| peer_id != my_peer_id)
+    }
+
     pub(crate) async fn handle_hybrid_control_frame(packet: &ZCPacket, mgr: &PeerManager) -> bool {
         let frame = packet.payload();
         // The fabric admits the source before control frames change local state.
@@ -1435,19 +1443,19 @@ impl NicCtx {
         let Some(request) = crate::instance::l2_tun::validated_neighbor_request(frame) else {
             return false;
         };
-        let peer_id = match request.target() {
+        let owner = match request.target() {
             crate::instance::l2_tun::NeighborTarget::Ipv4(target) => {
-                let Some(peer_id) = mgr.get_route().get_peer_id_by_ipv4(&target).await else {
-                    return false;
-                };
-                peer_id
+                mgr.get_route().get_peer_id_by_ipv4(&target).await
             }
             crate::instance::l2_tun::NeighborTarget::Ipv6(target) => {
-                let Some(peer_id) = mgr.get_route().get_peer_id_by_ipv6(&target).await else {
-                    return false;
-                };
-                peer_id
+                mgr.get_route().get_peer_id_by_ipv6(&target).await
             }
+        };
+        // Never proxy-reply to our own kernel's ARP/NDP DAD probes: replying
+        // with our synthetic peer MAC makes Linux mark our own IPv6 address
+        // `dadfailed tentative`.
+        let Some(peer_id) = Self::hybrid_neighbor_reply_peer(mgr.my_peer_id(), owner) else {
+            return false;
         };
         let reply = request.reply(peer_id);
         let mut reply = ZCPacket::new_with_payload(&reply);
@@ -2373,6 +2381,19 @@ mod tests {
                 8980
             );
         }
+    }
+
+    #[test]
+    fn hybrid_neighbor_reply_skips_local_peer_to_prevent_dad_failure() {
+        assert_eq!(
+            super::NicCtx::hybrid_neighbor_reply_peer(42, Some(42)),
+            None
+        );
+        assert_eq!(
+            super::NicCtx::hybrid_neighbor_reply_peer(42, Some(99)),
+            Some(99)
+        );
+        assert_eq!(super::NicCtx::hybrid_neighbor_reply_peer(42, None), None);
     }
 
     #[test]

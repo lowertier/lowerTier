@@ -16,7 +16,7 @@ use netlink_packet_core::{
 };
 use netlink_packet_route::{
     AddressFamily, RouteNetlinkMessage,
-    address::{AddressAttribute, AddressMessage},
+    address::{AddressAttribute, AddressFlags, AddressHeaderFlags, AddressMessage},
     neighbour::{
         NeighbourAddress, NeighbourAttribute, NeighbourFlags, NeighbourHeader, NeighbourMessage,
         NeighbourState,
@@ -874,10 +874,16 @@ impl IfConfiguerTrait for NetlinkIfConfiger {
             message.header.prefix_len = cidr_prefix;
             message.header.index = NetlinkIfConfiger::get_interface_index(&name)?;
             message.header.family = AddressFamily::Inet6;
+            // Overlay IPv6 addresses are assigned and collision-checked by the mesh;
+            // skip kernel DAD so the address is immediately usable on Linux TAP/TUN.
+            message.header.flags = AddressHeaderFlags::Nodad;
 
             message
                 .attributes
                 .push(AddressAttribute::Address(std::net::IpAddr::V6(address)));
+            message
+                .attributes
+                .push(AddressAttribute::Flags(AddressFlags::Nodad));
 
             // For IPv6, we don't need IFA_LOCAL or IFA_BROADCAST
             send_netlink_req_and_wait_one_resp::<RouteNetlinkMessage>(
