@@ -284,9 +284,10 @@ netlink-packet-core = { version = "0.7.0" }
 netlink-packet-utils = "0.5.2"
 
 [target.'cfg(all(windows, any(target_arch = "x86_64", target_arch = "x86")))'.dependencies]
-windivert = { path = "../vendor/windivert-rust/windivert", features = [
+windivert-sys = { path = "../vendor/windivert-rust/windivert-sys", features = [
     "static",
 ] }
+windivert-windows = { package = "windows", version = "0.48", features = ["Win32_Foundation"] }
 
 [target.'cfg(windows)'.dependencies]
 windows = { version = "0.62.2", features = [

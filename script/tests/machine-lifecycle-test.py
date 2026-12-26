@@ -5,6 +5,7 @@ import argparse
 from collections.abc import Callable
 import http.client
 import json
+import os
 from pathlib import Path
 import socket
 import subprocess
@@ -176,8 +177,25 @@ console = "info"
         assert int(offline["last_seen_unix_ms"]) > 0
         assert not live_vm()
         saved_at = offline["last_seen_unix_ms"]
-        stop(controller)
-        controller = start("controller")
+        if os.name == "posix":
+            portal = port()
+            status, body = request("controller", "config", {
+                "set": {"control.portal": f"127.0.0.1:{portal}"}, "stage": True,
+            })
+            assert status == 200 and not body.get("error"), (status, body)
+
+            def restarted() -> bool:
+                if controller.poll() is not None:
+                    raise RuntimeError(
+                        f"Controller exited during restart. Read {directory / 'controller/daemon.log'}."
+                    )
+                with socket.create_connection(("127.0.0.1", portal), timeout=1):
+                    return request("controller", "snapshot")[0] == 200
+
+            wait_for("Controller restart on the new portal", restarted)
+        else:
+            stop(controller)
+            controller = start("controller")
         restored = wait_for("Restored offline VM after restart", offline_vm)
         assert restored["id"] == machine_id
         assert restored["last_seen_unix_ms"] == saved_at
@@ -218,6 +236,7 @@ console = "info"
         assert not offline_vm()
         print(json.dumps({"result": "passed", "join_policies": [0, 3600, -1],
                           "restart_persistence": True, "returning_identity": True,
+                          "automatic_restart": os.name == "posix",
                           "temporary_removal": True, "evidence": str(directory)}), flush=True)
     finally:
         for process in children:

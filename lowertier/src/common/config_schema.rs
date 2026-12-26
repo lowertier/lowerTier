@@ -411,7 +411,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         To("ipv4"),
         Restart,
         "",
-        "Virtual IPv4 address with prefix, for example 10.126.126.1/24.",
+        "Virtual IPv4 address with prefix, for example 10.44.0.1/24.",
     ),
     opt(
         "address.ipv6",

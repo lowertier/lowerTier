@@ -42,11 +42,15 @@ impl Drop for DaemonGuard {
     }
 }
 
+struct ProcessRestart {
+    owner: Option<uuid::Uuid>,
+    sender: tokio::sync::oneshot::Sender<Vec<PathBuf>>,
+}
+
 pub struct NetworkInstanceManager {
     #[cfg(test)]
     pub(crate) temporary_configs: tempfile::TempDir,
-    pub(crate) process_restart: tokio::sync::Notify,
-    pub(crate) process_owner: std::sync::Mutex<Option<uuid::Uuid>>,
+    process_restart: std::sync::Mutex<Option<ProcessRestart>>,
     pub(crate) remote_control: crate::rpc_service::control::remote::Hub,
     #[cfg(feature = "gui")]
     gui_endpoint: std::sync::Mutex<Option<GuiEndpoint>>,
@@ -82,8 +86,7 @@ impl NetworkInstanceManager {
         NetworkInstanceManager {
             #[cfg(test)]
             temporary_configs: tempfile::tempdir().expect("create test configuration directory"),
-            process_restart: tokio::sync::Notify::new(),
-            process_owner: Default::default(),
+            process_restart: Default::default(),
             remote_control: Default::default(),
             #[cfg(feature = "gui")]
             gui_endpoint: std::sync::Mutex::new(None),
@@ -108,6 +111,36 @@ impl NetworkInstanceManager {
     pub fn with_config_path(mut self, config_dir: Option<PathBuf>) -> Self {
         self.config_dir = config_dir;
         self
+    }
+
+    pub(crate) fn with_process_restart(
+        mut self,
+        owner: Option<uuid::Uuid>,
+        sender: tokio::sync::oneshot::Sender<Vec<PathBuf>>,
+    ) -> Self {
+        self.process_restart = std::sync::Mutex::new(Some(ProcessRestart { owner, sender }));
+        self
+    }
+
+    pub(crate) fn process_restart_owner(&self) -> anyhow::Result<Option<uuid::Uuid>> {
+        self.process_restart
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|restart| !restart.sender.is_closed())
+            .map(|restart| restart.owner)
+            .ok_or_else(|| anyhow::anyhow!("Automatic process restart is unavailable"))
+    }
+
+    pub(crate) fn request_process_restart(&self, files: Vec<PathBuf>) -> anyhow::Result<()> {
+        self.process_restart
+            .lock()
+            .unwrap()
+            .take()
+            .ok_or_else(|| anyhow::anyhow!("Automatic process restart is unavailable"))?
+            .sender
+            .send(files)
+            .map_err(|_| anyhow::anyhow!("The process is shutting down"))
     }
 
     #[cfg(feature = "gui")]

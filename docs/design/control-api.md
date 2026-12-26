@@ -93,6 +93,8 @@ Relay, limits, hostname, and ACL fields apply live.
 Instance stop/start does not activate a staged process memory limit.
 Changes to `control.token_file` also require a process restart because the portal owns one process token.
 Persist staged process settings before the process restarts.
+Automatic process restart requires a standalone Unix node with file-backed instances and no startup configuration overrides.
+Other hosts require an external restart to apply these settings.
 Camouflage HTTP authority, WSS path, and trusted proxy CIDRs affect new connections.
 TLS identity, SNI classification, admission secret, website root, and decoy endpoints require restart when QUIC is enabled.
 This includes QUIC endpoints created by discovery. Existing authenticated connections keep their transport binding.

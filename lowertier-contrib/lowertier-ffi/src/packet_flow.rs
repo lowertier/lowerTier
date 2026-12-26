@@ -431,7 +431,16 @@ stun_tcp = []
         let request =
             CString::new(serde_json::json!({"meta": {"instance_id": id.to_string()}}).to_string())
                 .unwrap();
-        for method in ["StopInstance", "DeleteInstance"] {
+        let (_core, native) = create_ring_tunnel_pair();
+        let mut native = Some(native);
+        for (method, expected_error) in [
+            ("DeleteInstance", Some("conflict")),
+            ("StopInstance", None),
+            ("DeleteInstance", None),
+        ] {
+            if method == "DeleteInstance" && expected_error.is_none() {
+                rpc_handle = register(Some(id), None, native.take().unwrap().split(), discard, 0);
+            }
             let method = CString::new(method).unwrap();
             let mut response = std::ptr::null();
             assert_eq!(
@@ -451,8 +460,8 @@ stun_tcp = []
             })
             .unwrap();
             crate::free_string(response);
-            assert_eq!(result.get("error"), None, "{result}");
-            assert!(FLOWS.get(&rpc_handle).is_none());
+            assert_eq!(result["error"]["code"].as_str(), expected_error, "{result}");
+            assert_eq!(FLOWS.contains_key(&rpc_handle), expected_error.is_some());
         }
         assert!(!path.exists());
         std::fs::remove_dir(directory).unwrap();

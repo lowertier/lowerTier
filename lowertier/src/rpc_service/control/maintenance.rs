@@ -1,7 +1,6 @@
 use std::{
     collections::BTreeMap,
-    path::PathBuf,
-    sync::{Arc, LazyLock, Mutex, Weak},
+    sync::{Arc, Weak},
     time::{Duration, SystemTime},
 };
 
@@ -14,9 +13,6 @@ use crate::{
     instance_manager::NetworkInstanceManager,
     proto::api::control::v1::{ConfigPatch, RequestMeta},
 };
-
-pub(crate) static RESTART_FILES: LazyLock<Mutex<Option<Vec<PathBuf>>>> =
-    LazyLock::new(|| Mutex::new(None));
 
 pub(crate) fn spawn(manager: &Arc<NetworkInstanceManager>) -> AbortOnDropHandle<()> {
     let manager = Arc::downgrade(manager);
@@ -390,9 +386,9 @@ async fn activate(manager: &Arc<NetworkInstanceManager>, id: uuid::Uuid) -> anyh
         .iter()
         .any(|path| config::is_process_path(path))
     {
+        let owner = manager.process_restart_owner()?;
         let mut files = Vec::new();
         let mut tokens = Vec::new();
-        let owner = *manager.process_owner.lock().unwrap();
         let mut instances = manager.list_network_instance_ids();
         instances.sort_by_key(|instance| (Some(*instance) != owner, *instance));
         for instance in instances {
@@ -451,9 +447,7 @@ async fn activate(manager: &Arc<NetworkInstanceManager>, id: uuid::Uuid) -> anyh
             tokens.len() <= 1,
             "All process instances must use one control.token_file before restart"
         );
-        *RESTART_FILES.lock().unwrap() = Some(files);
-        manager.process_restart.notify_one();
-        return Ok(());
+        return manager.request_process_restart(files);
     }
     if !active.get_enabled() {
         if running {
@@ -645,7 +639,9 @@ secret_file = {:?}
         let file = ConfigFileControl::new(Some(path.clone()), 0u8.into());
         config::persist(&config, &file).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
-        let manager = Arc::new(NetworkInstanceManager::new());
+        let (restart_sender, mut restart_receiver) = tokio::sync::oneshot::channel();
+        let manager =
+            Arc::new(NetworkInstanceManager::new().with_process_restart(Some(id), restart_sender));
         manager
             .run_network_instance(config.clone(), false, file.clone())
             .unwrap();
@@ -764,7 +760,7 @@ secret_file = {:?}
                 .unwrap(),
             config.get_secure_mode().unwrap().public_key().unwrap()
         );
-        assert_eq!(RESTART_FILES.lock().unwrap().take().unwrap(), vec![path]);
+        assert_eq!(restart_receiver.try_recv().unwrap(), vec![path]);
         manager.stop_network_instance(id).await.unwrap();
     }
 }

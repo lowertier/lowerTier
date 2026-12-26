@@ -432,7 +432,7 @@ pub enum ForwardCommand {
         proto: String,
         /// Local address, for example 127.0.0.1:8080.
         bind: String,
-        /// Destination, for example 10.126.126.2:80.
+        /// Destination, for example 10.44.0.2:80.
         dest: String,
         #[command(flatten)]
         apply: ApplyArgs,

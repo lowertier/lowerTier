@@ -20,7 +20,7 @@ use std::{
 };
 
 #[cfg(feature = "jemalloc-prof")]
-use jemalloc_ctl::{Access as _, AsName as _, epoch, stats};
+use jemalloc_ctl::{Access as _, AsName as _, epoch, raw, stats};
 
 #[cfg(target_os = "windows")]
 windows_service::define_windows_service!(ffi_service_main, win_service_main);
@@ -51,24 +51,10 @@ fn dump_profile(_cur_allocated: usize) {
     #[cfg(feature = "jemalloc-prof")]
     {
         const PROF_DUMP: &[u8] = b"prof.dump\0";
-        static mut PROF_DUMP_FILE_NAME: [u8; 128] = [0; 128];
         let file_name_str = get_dump_profile_path(_cur_allocated, "out");
-        // copy file name to PROF_DUMP
-        let file_name = file_name_str.as_bytes();
-        let len = file_name.len();
-        if len > 127 {
-            panic!("file name too long");
-        }
-        unsafe {
-            PROF_DUMP_FILE_NAME[..len].copy_from_slice(file_name);
-            // set the last byte to 0
-            PROF_DUMP_FILE_NAME[len] = 0;
-
-            let name = PROF_DUMP.name();
-            name.write(&PROF_DUMP_FILE_NAME[..len + 1])
-                .expect("Should succeed to dump profile");
-            println!("dump profile to: {}", file_name_str);
-        }
+        let filename = std::ffi::CString::new(file_name_str.as_str()).unwrap();
+        unsafe { raw::write(PROF_DUMP, filename.as_ptr()) }.expect("Cannot dump the profile");
+        println!("dump profile to: {file_name_str}");
     }
 }
 
@@ -177,7 +163,7 @@ async fn load_configs(
     Ok(configs)
 }
 
-async fn run_main(options: RunOptions) -> anyhow::Result<()> {
+async fn run_main(options: RunOptions) -> anyhow::Result<Option<Vec<PathBuf>>> {
     defer!(dump_profile(0););
     let configs = load_configs(&options).await?;
     // Process-wide settings come from the first configuration.
@@ -190,9 +176,16 @@ async fn run_main(options: RunOptions) -> anyhow::Result<()> {
     }
     log::init(&log_config, true)?;
 
-    let manager =
-        Arc::new(NetworkInstanceManager::new().with_config_path(options.config_dir.clone()));
-    *manager.process_owner.lock().unwrap() = configs.first().map(|(config, _)| config.get_id());
+    let (restart_sender, mut restart_receiver) = tokio::sync::oneshot::channel();
+    let manager = NetworkInstanceManager::new().with_config_path(options.config_dir.clone());
+    let manager = Arc::new(if cfg!(unix) {
+        manager.with_process_restart(
+            configs.first().map(|(config, _)| config.get_id()),
+            restart_sender,
+        )
+    } else {
+        manager
+    });
     let portal_allow = control
         .portal_allow
         .iter()
@@ -249,45 +242,40 @@ async fn run_main(options: RunOptions) -> anyhow::Result<()> {
     #[cfg(not(unix))]
     let sigterm = std::future::pending::<()>();
 
-    let (restart, status) = tokio::select! {
+    let outcome = tokio::select! {
         biased;
         _ = tokio::signal::ctrl_c() => {
             log::info!("ctrl-c received, exiting...");
-            (false, Ok(()))
+            Ok(None)
         }
         _ = sigterm, if cfg!(unix) => {
             log::warn!("terminate signal received, exiting...");
-            (false, Ok(()))
+            Ok(None)
         }
-        _ = manager.process_restart.notified() => {
+        files = &mut restart_receiver, if cfg!(unix) => {
             log::info!("Restarting the process to apply persisted configuration");
-            (true, Ok(()))
+            files.map(Some).context("The process restart channel closed")
         }
         _ = manager.wait() => {
-            let status = manager.collect_network_infos().await.and_then(|infos| {
+            restart_receiver.close();
+            manager.collect_network_infos().await.and_then(|infos| {
                 anyhow::ensure!(
                     !infos.into_values().any(|info| info.error_msg.is_some()),
                     "some instances stopped with errors"
                 );
-                Ok(())
-            });
-            (false, status)
+                Ok(None)
+            })
         }
     };
+    restart_receiver.close();
     manager.begin_shutdown();
     // Finish any active configuration change before stopping the instances.
     let _lifecycle = manager.remote_mutation_lock().lock_owned().await;
-    if !restart {
-        crate::rpc_service::control::maintenance::RESTART_FILES
-            .lock()
-            .unwrap()
-            .take();
-    }
     drop(rpc_server);
     for id in manager.list_network_instance_ids() {
         manager.stop_network_instance(id).await?;
     }
-    status
+    outcome
 }
 
 #[cfg(target_os = "windows")]
@@ -454,22 +442,22 @@ pub async fn run(options: RunOptions) -> ExitCode {
     }
     let _monitor = std::thread::spawn(move || memory_monitor(force_dump));
 
-    let mut ret_code = 0;
-    if let Err(error) = run_main(options.clone()).await {
-        eprintln!("error: {error:#}");
-        log::error!(%error);
-        ret_code = 1;
-    }
+    #[cfg(unix)]
+    let daemon = options.daemon;
+    let (ret_code, restart_files) = match run_main(options).await {
+        Ok(files) => (0, files),
+        Err(error) => {
+            eprintln!("error: {error:#}");
+            log::error!(%error);
+            (1, None)
+        }
+    };
 
     log::info!("Stopping lowertier...");
     set_prof_active(false);
 
     #[cfg(unix)]
-    if let Some(files) = crate::rpc_service::control::maintenance::RESTART_FILES
-        .lock()
-        .unwrap()
-        .take()
-    {
+    if let Some(files) = restart_files {
         use std::os::unix::process::CommandExt;
         match std::env::current_exe() {
             Ok(executable) => {
@@ -478,20 +466,21 @@ pub async fn run(options: RunOptions) -> ExitCode {
                 for file in files {
                     command.arg("-c").arg(file);
                 }
-                if options.daemon {
+                if daemon {
                     command.arg("--daemon");
                 }
                 let error = command.exec();
                 eprintln!("error: Cannot restart the process: {error}");
-                ret_code = 1;
             }
             Err(error) => {
                 eprintln!("error: Cannot find the process executable: {error}");
-                ret_code = 1;
             }
         }
+        return ExitCode::FAILURE;
     }
 
+    #[cfg(not(unix))]
+    let _ = restart_files;
     ExitCode::from(ret_code)
 }
 

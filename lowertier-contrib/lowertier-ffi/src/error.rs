@@ -1,5 +1,5 @@
 use std::{
-    cell::RefCell,
+    cell::Cell,
     ffi::{CString, c_char},
 };
 
@@ -9,31 +9,29 @@ thread_local! {
     // get correct error. And since `Handle::block_on` polls the top-level
     // future on the calling thread, set_error_msg always runs on the same
     // thread as the corresponding get_error_msg.
-    static ERROR_MSG: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    static ERROR_MSG: Cell<String> = const { Cell::new(String::new()) };
 }
 
 pub(crate) fn set_error_msg(msg: &str) {
     ERROR_MSG.with(|cell| {
-        let mut buf = cell.borrow_mut();
-        buf.clear();
-        buf.extend_from_slice(msg.as_bytes());
+        let mut message = cell.take();
+        message.clear();
+        message.push_str(msg);
+        cell.set(message);
     });
 }
 
-fn thread_local_error_msg() -> Option<String> {
-    ERROR_MSG.with(|cell| {
-        let buf = cell.borrow();
-        if buf.is_empty() {
+pub(crate) unsafe fn get_error_msg(out: *mut *const c_char) {
+    let cstr = ERROR_MSG.with(|cell| {
+        let message = cell.take();
+        let result = if message.is_empty() {
             None
         } else {
-            Some(String::from_utf8_lossy(&buf).into_owned())
-        }
-    })
-}
-
-pub(crate) unsafe fn get_error_msg(out: *mut *const c_char) {
-    let msg = thread_local_error_msg();
-    let cstr = msg.and_then(|msg| CString::new(msg).ok());
+            CString::new(message.as_str()).ok()
+        };
+        cell.set(message);
+        result
+    });
     unsafe {
         *out = match cstr {
             Some(s) => s.into_raw() as *const c_char,

@@ -154,11 +154,11 @@ mod tests {
         assert_eq!(single.denied_interface_rule("en1"), Some("en1"));
 
         let ranked =
-            UnderlayPolicy::with_allowed(&["wan0".into(), "pppoe-bbd".into()], &[], &[]).unwrap();
+            UnderlayPolicy::with_allowed(&["wan0".into(), "pppoe0".into()], &[], &[]).unwrap();
         assert_eq!(ranked.interface_rank("wan0"), Some(0));
-        assert_eq!(ranked.interface_rank("pppoe-bbd"), Some(1));
+        assert_eq!(ranked.interface_rank("pppoe0"), Some(1));
         assert!(!ranked.allows_interface("eth2"));
-        assert!(ranked.allows_local_endpoint(Some("pppoe-bbd"), "58.147.224.220".parse().unwrap()));
+        assert!(ranked.allows_local_endpoint(Some("pppoe0"), "192.0.2.20".parse().unwrap()));
         assert!(!ranked.allows_local_endpoint(Some("eth2"), "10.0.0.2".parse().unwrap()));
 
         assert!(UnderlayPolicy::with_allowed(&["en0".into(), "en0".into()], &[], &[]).is_err());

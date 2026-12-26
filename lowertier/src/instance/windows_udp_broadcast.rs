@@ -30,12 +30,10 @@ use {
 };
 
 #[cfg(all(windows, any(target_arch = "x86_64", target_arch = "x86")))]
-use windivert::{
-    WinDivert,
-    error::WinDivertError,
-    layer,
-    packet::WinDivertPacket,
-    prelude::{WinDivertFlags, WinDivertShutdownMode},
+use {
+    std::ffi::CString,
+    windivert_sys::{self as divert, WinDivertFlags, WinDivertLayer, WinDivertShutdownMode},
+    windivert_windows::Win32::Foundation::HANDLE,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -538,45 +536,52 @@ impl RawUdpCaptureSocket {
 }
 
 #[cfg(all(windows, any(target_arch = "x86_64", target_arch = "x86")))]
+/// One owner closes the driver handle after both receive and shutdown finish.
 struct WinDivertCaptureReader {
-    inner: std::cell::UnsafeCell<WinDivert<layer::NetworkLayer>>,
+    handle: HANDLE,
 }
 
 #[cfg(all(windows, any(target_arch = "x86_64", target_arch = "x86")))]
-unsafe impl Send for WinDivertCaptureReader {}
-
-#[cfg(all(windows, any(target_arch = "x86_64", target_arch = "x86")))]
-unsafe impl Sync for WinDivertCaptureReader {}
-
-#[cfg(all(windows, any(target_arch = "x86_64", target_arch = "x86")))]
 impl WinDivertCaptureReader {
-    fn new(inner: WinDivert<layer::NetworkLayer>) -> Self {
-        Self {
-            inner: std::cell::UnsafeCell::new(inner),
+    fn open(filter: &str) -> io::Result<Self> {
+        let filter = CString::new(filter)?;
+        let flags = WinDivertFlags::default().set_sniff();
+        let handle =
+            unsafe { divert::WinDivertOpen(filter.as_ptr(), WinDivertLayer::Network, 0, flags) };
+        if handle.is_invalid() {
+            return Err(io::Error::last_os_error());
         }
+        Ok(Self { handle })
     }
 
-    fn recv<'a>(
-        &self,
-        buffer: Option<&'a mut [u8]>,
-    ) -> Result<WinDivertPacket<'a, layer::NetworkLayer>, WinDivertError> {
-        let inner = unsafe { &*self.inner.get() };
-        inner.recv(buffer)
+    fn recv<'a>(&self, buffer: &'a mut [u8]) -> io::Result<&'a [u8]> {
+        let capacity = u32::try_from(buffer.len()).map_err(io::Error::other)?;
+        let mut received = 0;
+        let result = unsafe {
+            divert::WinDivertRecv(
+                self.handle,
+                buffer.as_mut_ptr().cast(),
+                capacity,
+                &mut received,
+                std::ptr::null_mut(),
+            )
+        };
+        if !result.as_bool() {
+            return Err(io::Error::last_os_error());
+        }
+        buffer.get(..received as usize).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Invalid WinDivert packet length",
+            )
+        })
     }
 
-    fn shutdown(&self) -> anyhow::Result<()> {
-        let inner = unsafe { &mut *self.inner.get() };
-        inner
-            .shutdown(WinDivertShutdownMode::Recv)
-            .with_context(|| "WinDivert UDP broadcast capture shutdown failed")?;
-        Ok(())
-    }
-
-    fn close(&self) -> anyhow::Result<()> {
-        let inner = unsafe { &mut *self.inner.get() };
-        inner
-            .close(windivert::CloseAction::Nothing)
-            .with_context(|| "WinDivert UDP broadcast capture close failed")?;
+    fn shutdown(&self) -> io::Result<()> {
+        let result = unsafe { divert::WinDivertShutdown(self.handle, WinDivertShutdownMode::Recv) };
+        if !result.as_bool() {
+            return Err(io::Error::last_os_error());
+        }
         Ok(())
     }
 }
@@ -584,7 +589,8 @@ impl WinDivertCaptureReader {
 #[cfg(all(windows, any(target_arch = "x86_64", target_arch = "x86")))]
 impl Drop for WinDivertCaptureReader {
     fn drop(&mut self) {
-        if let Err(err) = self.close() {
+        if !unsafe { divert::WinDivertClose(self.handle) }.as_bool() {
+            let err = io::Error::last_os_error();
             tracing::error!(?err, "WinDivert UDP broadcast capture close failed");
         }
     }
@@ -609,11 +615,9 @@ impl WinDivertCaptureSocket {
             "opening WinDivert UDP broadcast capture backend"
         );
 
-        let flags = WinDivertFlags::default().set_sniff();
-        let reader = WinDivert::network(&filter, 0, flags)
-            .map_err(io::Error::other)
+        let reader = WinDivertCaptureReader::open(&filter)
             .with_context(|| "failed to open WinDivert UDP broadcast capture")?;
-        let reader = Arc::new(WinDivertCaptureReader::new(reader));
+        let reader = Arc::new(reader);
         let reader_clone = reader.clone();
         let (tx, rx) = tokio::sync::mpsc::channel(Self::CHANNEL_CAPACITY);
 
@@ -622,9 +626,9 @@ impl WinDivertCaptureSocket {
             .spawn(move || {
                 let mut buffer = vec![0; Self::MAX_PACKET_LEN];
                 loop {
-                    match reader_clone.recv(Some(&mut buffer)) {
+                    match reader_clone.recv(&mut buffer) {
                         Ok(packet) => {
-                            if tx.blocking_send(packet.data.to_vec()).is_err() {
+                            if tx.blocking_send(packet.to_vec()).is_err() {
                                 break;
                             }
                         }

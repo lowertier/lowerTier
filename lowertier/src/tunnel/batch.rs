@@ -184,30 +184,15 @@ impl PacketBatch {
     /// Keep packets in their original order and reuse this batch allocation.
     pub(crate) fn retain_flags(&mut self, keep: &[bool]) {
         assert_eq!(keep.len(), self.packets.len());
-        let len = self.packets.len();
-        let ptr = self.packets.as_mut_ptr();
-        let mut write = 0;
-        for (read, should_keep) in keep.iter().copied().enumerate() {
-            unsafe {
-                if should_keep {
-                    if write != read {
-                        let packet = ptr::read(ptr.add(read));
-                        ptr::write(ptr.add(write), packet);
-                    }
-                    write += 1;
-                } else {
-                    ptr::drop_in_place(ptr.add(read));
-                }
-            }
-        }
-        debug_assert!(write <= len);
-        unsafe { self.packets.set_len(write) };
+        let mut keep = keep.iter().copied();
+        self.packets.retain(|_| keep.next().unwrap());
     }
 
     /// Process one selected packet group and merge it back into this batch.
     ///
     /// The selected packets keep their original order. The batch keeps its
     /// original allocation. The closure returns one keep flag per selection.
+    /// Reverse the swaps before applying the keep flags or propagating a failure.
     pub(crate) fn process_selected_with_keep_flags<F, E>(
         &mut self,
         selected: &[bool],
@@ -220,87 +205,47 @@ impl PacketBatch {
         assert_eq!(selected.len(), self.packets.len());
         assert_eq!(keep_unselected.len(), self.packets.len());
 
-        let len = self.packets.len();
-        let selected_len = selected.iter().filter(|selected| **selected).count();
-        let ptr = self.packets.as_mut_ptr();
-        let mut selected_packets = SmallVec::<[ZCPacket; MAX_PACKET_BATCH_SIZE]>::new();
+        let mut selected_len = 0;
         for (index, is_selected) in selected.iter().copied().enumerate() {
             if is_selected {
-                unsafe { selected_packets.push(ptr::read(ptr.add(index))) };
+                if index != selected_len {
+                    self.packets.swap(index, selected_len);
+                }
+                selected_len += 1;
             }
         }
 
-        // Restore moved packets before unwinding. This keeps PacketBatch safe
-        // when a crypto implementation reports an unexpected panic.
         let process_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            process(selected_packets.as_mut_slice())
+            process(&mut self.packets[..selected_len])
         }));
-        let selected_keep = match process_result {
-            Ok(Ok(flags)) => {
-                assert_eq!(flags.len(), selected_len);
-                flags
-            }
-            Ok(Err(error)) => {
-                unsafe { restore_selected_packets(ptr, selected, selected_packets) };
-                return Err(error);
-            }
-            Err(payload) => {
-                unsafe { restore_selected_packets(ptr, selected, selected_packets) };
-                std::panic::resume_unwind(payload);
-            }
-        };
-
-        let mut selected_index = 0;
-        let mut selected_packets = selected_packets.into_iter();
-        let mut write = 0;
-        for (index, is_selected) in selected.iter().copied().enumerate() {
-            unsafe {
-                if is_selected {
-                    let packet = selected_packets
-                        .next()
-                        .expect("selected packet count stays stable");
-                    selected_index += 1;
-                    if selected_keep[selected_index - 1] {
-                        ptr::write(ptr.add(write), packet);
-                        write += 1;
-                    } else {
-                        drop(packet);
-                    }
-                } else if keep_unselected[index] {
-                    let packet = ptr::read(ptr.add(index));
-                    ptr::write(ptr.add(write), packet);
-                    write += 1;
-                } else {
-                    ptr::drop_in_place(ptr.add(index));
+        let mut packed_index = selected_len;
+        for (index, is_selected) in selected.iter().copied().enumerate().rev() {
+            if is_selected {
+                packed_index -= 1;
+                if index != packed_index {
+                    self.packets.swap(index, packed_index);
                 }
             }
         }
-        debug_assert_eq!(selected_index, selected_len);
-        debug_assert!(selected_packets.next().is_none());
-        debug_assert!(write <= len);
-        unsafe { self.packets.set_len(write) };
+        let flags = match process_result {
+            Ok(result) => result?,
+            Err(payload) => std::panic::resume_unwind(payload),
+        };
+        assert_eq!(flags.len(), selected_len);
+        let mut flags = flags.into_iter();
+        let mut keep = selected
+            .iter()
+            .zip(keep_unselected)
+            .map(|(&selected, &keep)| {
+                if selected {
+                    flags.next().unwrap()
+                } else {
+                    keep
+                }
+            });
+        self.packets.retain(|_| keep.next().unwrap());
         Ok(())
     }
-}
-
-unsafe fn restore_selected_packets(
-    ptr: *mut ZCPacket,
-    selected: &[bool],
-    selected_packets: SmallVec<[ZCPacket; MAX_PACKET_BATCH_SIZE]>,
-) {
-    let mut selected_packets = selected_packets.into_iter();
-    for (index, is_selected) in selected.iter().copied().enumerate() {
-        if is_selected {
-            let packet = selected_packets
-                .next()
-                .expect("selected packet count stays stable");
-            // The caller moved each selected slot out before this restore.
-            unsafe {
-                ptr::write(ptr.add(index), packet);
-            }
-        }
-    }
-    debug_assert!(selected_packets.next().is_none());
 }
 
 impl Drop for PacketBatch {
@@ -594,7 +539,42 @@ impl<'a> IntoIterator for &'a mut PacketBatch {
 #[cfg(test)]
 mod tests {
 
-    use super::{MAX_PACKET_BATCH_SIZE, PacketBatchPool};
+    use super::{MAX_PACKET_BATCH_SIZE, PacketBatch, PacketBatchPool, ZCPacket};
+    use smallvec::smallvec;
+
+    #[test]
+    fn selected_batch_preserves_order_across_processing_and_failure() {
+        let mut batch = PacketBatch::new();
+        for value in 1..=5 {
+            batch
+                .try_push(ZCPacket::new_with_payload(&[value]))
+                .unwrap();
+        }
+        let selected = [false, true, false, true, true];
+        let keep = [true, false, false, false, false];
+        let error = batch.process_selected_with_keep_flags(&selected, &keep, |_| Err("failed"));
+        assert_eq!(error, Err("failed"));
+        let invalid_flags = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = batch
+                .process_selected_with_keep_flags(&selected, &keep, |_| Ok::<_, ()>(smallvec![]));
+        }));
+        assert!(invalid_flags.is_err());
+        assert!(batch.iter().map(|packet| packet.payload()[0]).eq(1..=5));
+
+        batch
+            .process_selected_with_keep_flags(&selected, &keep, |packets| {
+                assert!(
+                    packets
+                        .iter()
+                        .map(|packet| packet.payload()[0])
+                        .eq([2, 4, 5])
+                );
+                packets[1] = ZCPacket::new_with_payload(&[8]);
+                Ok::<_, ()>(smallvec![true, true, false])
+            })
+            .unwrap();
+        assert!(batch.iter().map(|packet| packet.payload()[0]).eq([1, 2, 8]));
+    }
 
     #[test]
     fn pool_exhaustion_preserves_the_requested_allocation_size() {

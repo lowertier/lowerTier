@@ -1,6 +1,7 @@
 use std::ffi::{CString, c_char, c_int};
 
 use lowertier::common::config::{ConfigFileControl, ConfigLoader as _, TomlConfigLoader};
+use uuid::Uuid;
 
 use crate::{
     data_plane::remove_data_plane_handles_by_instance_ids,
@@ -130,6 +131,24 @@ unsafe fn parse_instance_names(
     Some(parsed)
 }
 
+pub(crate) fn release_instance_handles(ids: &[Uuid]) {
+    if ids.is_empty() {
+        return;
+    }
+    remove_data_plane_handles_by_instance_ids(ids);
+    #[cfg(feature = "packet-tunnel")]
+    crate::packet_flow::remove_by_instances(ids);
+}
+
+fn delete_instances(ids: Vec<Uuid>) -> bool {
+    if let Err(error) = INSTANCE_MANAGER.delete_network_instance(ids.clone()) {
+        set_error_msg(&format!("failed to delete instances: {error}"));
+        return false;
+    }
+    release_instance_handles(&ids);
+    true
+}
+
 /// # Safety
 /// Retain the network instance
 pub(crate) unsafe fn retain_network_instance(
@@ -145,19 +164,6 @@ pub(crate) unsafe fn retain_network_instance(
         }
     };
 
-    if length == 0 {
-        let removed_ids = INSTANCE_MANAGER.list_network_instance_ids();
-        if let Err(e) = INSTANCE_MANAGER.delete_network_instance(removed_ids.clone()) {
-            set_error_msg(&format!("failed to delete instances: {}", e));
-            return -1;
-        }
-        remove_data_plane_handles_by_instance_ids(&removed_ids);
-        #[cfg(feature = "packet-tunnel")]
-        crate::packet_flow::remove_by_instances(&removed_ids);
-        INSTANCE_NAME_ID_MAP.clear();
-        return 0;
-    }
-
     let Some(inst_names) = (unsafe { parse_instance_names(inst_names, length) }) else {
         return -1;
     };
@@ -166,19 +172,16 @@ pub(crate) unsafe fn retain_network_instance(
         .list_network_instance_ids()
         .into_iter()
         .filter(|id| {
-            INSTANCE_MANAGER
-                .get_instance_name(id)
-                .is_none_or(|name| !inst_names.contains(&name))
+            inst_names.is_empty()
+                || INSTANCE_MANAGER
+                    .get_instance_name(id)
+                    .is_none_or(|name| !inst_names.contains(&name))
         })
         .collect::<Vec<_>>();
 
-    if let Err(e) = INSTANCE_MANAGER.delete_network_instance(removed_ids.clone()) {
-        set_error_msg(&format!("failed to delete instances: {}", e));
+    if !delete_instances(removed_ids) {
         return -1;
     }
-    remove_data_plane_handles_by_instance_ids(&removed_ids);
-    #[cfg(feature = "packet-tunnel")]
-    crate::packet_flow::remove_by_instances(&removed_ids);
     INSTANCE_NAME_ID_MAP.retain(|k, _| inst_names.contains(k));
 
     0
@@ -212,13 +215,9 @@ pub(crate) unsafe fn delete_network_instance(
         .filter_map(|name| INSTANCE_NAME_ID_MAP.get(name).map(|id| *id.value()))
         .collect::<Vec<_>>();
 
-    if let Err(e) = INSTANCE_MANAGER.delete_network_instance(removed_ids.clone()) {
-        set_error_msg(&format!("failed to delete instances: {}", e));
+    if !delete_instances(removed_ids) {
         return -1;
     }
-    remove_data_plane_handles_by_instance_ids(&removed_ids);
-    #[cfg(feature = "packet-tunnel")]
-    crate::packet_flow::remove_by_instances(&removed_ids);
     for name in inst_names {
         INSTANCE_NAME_ID_MAP.remove(&name);
     }

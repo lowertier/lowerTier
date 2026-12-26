@@ -795,29 +795,29 @@ mod tests {
     #[test]
     fn default_route_source_is_ordered_first_ahead_of_secondary_nics() {
         let mut mac_nics = vec![
-            Ipv4Addr::new(172, 25, 3, 114), // Wi-Fi
-            Ipv4Addr::new(172, 25, 3, 118), // Gigabit Ethernet (default route)
+            Ipv4Addr::new(10, 44, 0, 14), // Wi-Fi
+            Ipv4Addr::new(10, 44, 0, 18), // Gigabit Ethernet (default route)
         ];
-        prioritize_default_source(&mut mac_nics, Some(Ipv4Addr::new(172, 25, 3, 118)));
+        prioritize_default_source(&mut mac_nics, Some(Ipv4Addr::new(10, 44, 0, 18)));
         assert_eq!(
             mac_nics,
             vec![
-                Ipv4Addr::new(172, 25, 3, 118),
-                Ipv4Addr::new(172, 25, 3, 114),
+                Ipv4Addr::new(10, 44, 0, 18),
+                Ipv4Addr::new(10, 44, 0, 14),
             ]
         );
 
         let mut router_nics = vec![
-            Ipv4Addr::new(58, 147, 224, 220), // secondary PPPoE
-            Ipv4Addr::new(192, 168, 64, 23),  // primary wan0 (default route)
+            Ipv4Addr::new(192, 0, 2, 20), // secondary PPPoE
+            Ipv4Addr::new(203, 0, 113, 23),  // primary wan0 (default route)
             Ipv4Addr::new(172, 16, 0, 2),
         ];
-        prioritize_default_source(&mut router_nics, Some(Ipv4Addr::new(192, 168, 64, 23)));
+        prioritize_default_source(&mut router_nics, Some(Ipv4Addr::new(203, 0, 113, 23)));
         assert_eq!(
             router_nics,
             vec![
-                Ipv4Addr::new(192, 168, 64, 23),
-                Ipv4Addr::new(58, 147, 224, 220),
+                Ipv4Addr::new(203, 0, 113, 23),
+                Ipv4Addr::new(192, 0, 2, 20),
                 Ipv4Addr::new(172, 16, 0, 2),
             ]
         );
@@ -826,26 +826,26 @@ mod tests {
     #[test]
     fn ranked_underlay_interfaces_filter_and_preserve_exact_user_order() {
         let interfaces = [
-            iface("en0", &["172.25.3.118/16"]),
-            iface("en1", &["172.25.3.114/16"]),
-            iface("pppoe-bbd", &["58.147.224.220/32"]),
+            iface("en0", &["10.44.0.18/16"]),
+            iface("en1", &["10.44.0.14/16"]),
+            iface("pppoe0", &["192.0.2.20/32"]),
         ];
 
         // Single interface selection excludes all others.
         let single = UnderlayPolicy::with_allowed(&["en0".into()], &[], &[]).unwrap();
         assert_eq!(
             allowed_interface_ips(&interfaces, &single).0,
-            vec![Ipv4Addr::new(172, 25, 3, 118)]
+            vec![Ipv4Addr::new(10, 44, 0, 18)]
         );
 
         // Multiple ranked interfaces strictly follow user rank order, excluding unselected ones.
         let ranked =
-            UnderlayPolicy::with_allowed(&["en1".into(), "pppoe-bbd".into()], &[], &[]).unwrap();
+            UnderlayPolicy::with_allowed(&["en1".into(), "pppoe0".into()], &[], &[]).unwrap();
         assert_eq!(
             allowed_interface_ips(&interfaces, &ranked).0,
             vec![
-                Ipv4Addr::new(172, 25, 3, 114),
-                Ipv4Addr::new(58, 147, 224, 220),
+                Ipv4Addr::new(10, 44, 0, 14),
+                Ipv4Addr::new(192, 0, 2, 20),
             ]
         );
     }

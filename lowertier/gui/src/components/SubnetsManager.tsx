@@ -176,7 +176,7 @@ export function ExportEditor(props: {
           id={`${uid}-allow`}
           label="Allowed source CIDRs (optional)"
           hint="Comma-separated source CIDRs allowed to access this subnet; leave blank for all peers"
-          placeholder="e.g. 10.126.126.0/24, fd00::/48"
+          placeholder="e.g. 10.44.0.0/24, fd00::/48"
           value={allow()}
           error={allowError()}
           submitted={submitted()}

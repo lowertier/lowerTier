@@ -1,9 +1,11 @@
 use dashmap::DashMap;
 use quanta::Instant;
 use serde::{Deserialize, Serialize};
-use std::cell::UnsafeCell;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU64, Ordering},
+};
 use std::time::Duration;
 use tokio::time::interval;
 use tokio_util::task::AbortOnDropHandle;
@@ -444,122 +446,36 @@ impl Default for LabelSet {
     }
 }
 
-/// UnsafeCounter provides a high-performance counter using UnsafeCell
-#[derive(Debug)]
-pub struct UnsafeCounter {
-    value: UnsafeCell<u64>,
-}
-
-impl Default for UnsafeCounter {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl UnsafeCounter {
-    pub fn new() -> Self {
-        Self {
-            value: UnsafeCell::new(0),
-        }
-    }
-
-    /// Increment the counter by the given amount
-    /// # Safety
-    /// This method is unsafe because it uses UnsafeCell. The caller must ensure
-    /// that no other thread is accessing this counter simultaneously.
-    pub unsafe fn add(&self, delta: u64) {
-        let ptr = self.value.get();
-        unsafe {
-            *ptr = (*ptr).saturating_add(delta);
-        }
-    }
-
-    /// Increment the counter by 1
-    /// # Safety
-    /// This method is unsafe because it uses UnsafeCell. The caller must ensure
-    /// that no other thread is accessing this counter simultaneously.
-    pub unsafe fn inc(&self) {
-        unsafe {
-            self.add(1);
-        }
-    }
-
-    /// Get the current value of the counter
-    /// # Safety
-    /// This method is unsafe because it uses UnsafeCell. The caller must ensure
-    /// that no other thread is modifying this counter simultaneously.
-    pub unsafe fn get(&self) -> u64 {
-        let ptr = self.value.get();
-        unsafe { *ptr }
-    }
-
-    /// Reset the counter to zero
-    /// # Safety
-    /// This method is unsafe because it uses UnsafeCell. The caller must ensure
-    /// that no other thread is accessing this counter simultaneously.
-    pub unsafe fn reset(&self) {
-        let ptr = self.value.get();
-        unsafe {
-            *ptr = 0;
-        }
-    }
-
-    /// Set the counter to a specific value
-    /// # Safety
-    /// This method is unsafe because it uses UnsafeCell. The caller must ensure
-    /// that no other thread is accessing this counter simultaneously.
-    pub unsafe fn set(&self, value: u64) {
-        let ptr = self.value.get();
-        unsafe {
-            *ptr = value;
-        }
-    }
-}
-
-// UnsafeCounter is Send + Sync because the safety is guaranteed by the caller
-unsafe impl Send for UnsafeCounter {}
-unsafe impl Sync for UnsafeCounter {}
-
-/// MetricData contains both the counter and last update timestamp
-/// Uses UnsafeCell for lock-free access
 #[derive(Debug)]
 struct MetricData {
-    counter: UnsafeCounter,
-    last_updated: UnsafeCell<Instant>,
+    counter: AtomicU64,
+    created_at: Instant,
+    /// Nanoseconds since creation. The timestamp can only increase.
+    last_updated_ns: AtomicU64,
 }
 
 impl MetricData {
     fn new() -> Self {
         Self {
-            counter: UnsafeCounter::new(),
-            last_updated: UnsafeCell::new(Instant::now()),
+            counter: AtomicU64::new(0),
+            created_at: Instant::now(),
+            last_updated_ns: AtomicU64::new(0),
         }
     }
 
-    /// Update the last_updated timestamp
-    /// # Safety
-    /// This method is unsafe because it uses UnsafeCell. The caller must ensure
-    /// that no other thread is accessing this timestamp simultaneously.
-    unsafe fn touch(&self) {
-        let ptr = self.last_updated.get();
-        unsafe {
-            *ptr = Instant::now();
-        }
+    fn touch(&self) {
+        let elapsed = u64::try_from(self.created_at.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.last_updated_ns.fetch_max(elapsed, Ordering::Relaxed);
     }
 
-    /// Get the last updated timestamp
-    /// # Safety
-    /// This method is unsafe because it uses UnsafeCell. The caller must ensure
-    /// that no other thread is modifying this timestamp simultaneously.
-    unsafe fn get_last_updated(&self) -> Instant {
-        let ptr = self.last_updated.get();
-        unsafe { *ptr }
+    fn updated_after(&self, cutoff: Instant) -> bool {
+        cutoff
+            .checked_duration_since(self.created_at)
+            .is_none_or(|age| {
+                Duration::from_nanos(self.last_updated_ns.load(Ordering::Relaxed)) > age
+            })
     }
 }
-
-// MetricData is Send + Sync because the safety is guaranteed by the caller
-unsafe impl Send for MetricData {}
-unsafe impl Sync for MetricData {}
 
 /// MetricKey uniquely identifies a metric with its name and labels
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -585,57 +501,42 @@ impl fmt::Display for MetricKey {
     }
 }
 
-/// CounterHandle provides a safe interface to a MetricData
-/// It ensures thread-local access patterns for performance
+/// Handle to a counter shared by packet tasks and metric readers.
 #[derive(Clone)]
 pub struct CounterHandle {
     metric_data: Arc<MetricData>,
-    _key: Arc<MetricKey>, // Keep shared key for allocation-free handle clones.
 }
 
 impl CounterHandle {
-    fn new(metric_data: Arc<MetricData>, key: MetricKey) -> Self {
-        Self {
-            metric_data,
-            _key: Arc::new(key),
-        }
-    }
-
     /// Increment the counter by the given amount
     pub fn add(&self, delta: u64) {
-        unsafe {
-            self.metric_data.counter.add(delta);
-            self.metric_data.touch();
-        }
+        self.metric_data
+            .counter
+            .update(Ordering::Relaxed, Ordering::Relaxed, |value| {
+                value.saturating_add(delta)
+            });
+        self.metric_data.touch();
     }
 
     /// Increment the counter by 1
     pub fn inc(&self) {
-        unsafe {
-            self.metric_data.counter.inc();
-            self.metric_data.touch();
-        }
+        self.add(1);
     }
 
     /// Get the current value of the counter
     pub fn get(&self) -> u64 {
-        unsafe { self.metric_data.counter.get() }
+        self.metric_data.counter.load(Ordering::Relaxed)
     }
 
     /// Reset the counter to zero
     pub fn reset(&self) {
-        unsafe {
-            self.metric_data.counter.reset();
-            self.metric_data.touch();
-        }
+        self.set(0);
     }
 
     /// Set the counter to a specific value
     pub fn set(&self, value: u64) {
-        unsafe {
-            self.metric_data.counter.set(value);
-            self.metric_data.touch();
-        }
+        self.metric_data.counter.store(value, Ordering::Relaxed);
+        self.metric_data.touch();
     }
 }
 
@@ -681,8 +582,8 @@ impl StatsManager {
                     };
 
                     counters.retain(|_, metric_data: &mut Arc<MetricData>| {
-                        Arc::strong_count(metric_data) > 1
-                            || unsafe { metric_data.get_last_updated() > cutoff_time }
+                        Arc::get_mut(metric_data)
+                            .is_none_or(|metric_data| metric_data.updated_after(cutoff_time))
                     });
                     counters.shrink_to_fit();
                 }
@@ -698,14 +599,18 @@ impl StatsManager {
     /// Get or create a counter with the given name and labels
     pub fn get_counter(&self, name: MetricName, labels: LabelSet) -> CounterHandle {
         let key = MetricKey::new(name, labels);
-
+        if let Some(metric_data) = self.counters.get(&key) {
+            return CounterHandle {
+                metric_data: Arc::clone(metric_data.value()),
+            };
+        }
         let metric_data = self
             .counters
-            .entry(key.clone())
+            .entry(key)
             .or_insert_with(|| Arc::new(MetricData::new()))
             .clone();
 
-        CounterHandle::new(metric_data, key)
+        CounterHandle { metric_data }
     }
 
     /// Get a counter with no labels
@@ -721,7 +626,7 @@ impl StatsManager {
             let key = entry.key();
             let metric_data = entry.value();
 
-            let value = unsafe { metric_data.counter.get() };
+            let value = metric_data.counter.load(Ordering::Relaxed);
 
             metrics.push(MetricSnapshot {
                 name: key.name,
@@ -754,7 +659,7 @@ impl StatsManager {
         let key = MetricKey::new(name, labels.clone());
 
         if let Some(metric_data) = self.counters.get(&key) {
-            let value = unsafe { metric_data.counter.get() };
+            let value = metric_data.counter.load(Ordering::Relaxed);
             Some(MetricSnapshot {
                 name,
                 labels: labels.clone(),
@@ -821,5 +726,74 @@ impl StatsManager {
 impl Default for StatsManager {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn repeated_lookup_shares_the_value_and_preserves_the_labels() {
+        let stats = StatsManager::new();
+        let labels = LabelSet::new().with_label("network_name", "test");
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    start.wait();
+                    stats
+                        .get_counter(MetricName::TrafficBytesTx, labels.clone())
+                        .add(320);
+                });
+            }
+        });
+        stats
+            .get_counter(MetricName::TrafficBytesTx, labels.clone())
+            .add(20);
+        let snapshot = stats.get_all_metrics().pop().unwrap();
+        assert_eq!(stats.metric_count(), 1);
+        assert_eq!(snapshot.labels, labels);
+        assert_eq!(snapshot.value, 1300);
+    }
+
+    #[test]
+    fn shared_counter_preserves_concurrent_updates_and_saturation() {
+        let stats = StatsManager::new();
+        let counter = stats.get_simple_counter(MetricName::TrafficBytesTx);
+        let start = std::sync::Barrier::new(5);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    start.wait();
+                    for _ in 0..1024 {
+                        counter.inc();
+                    }
+                });
+            }
+            start.wait();
+            let mut previous = 0;
+            for _ in 0..128 {
+                let current = stats.get_all_metrics()[0].value;
+                assert!(current >= previous);
+                previous = current;
+            }
+        });
+        assert_eq!(counter.get(), 4096);
+        counter.set(u64::MAX - 1);
+        counter.add(2);
+        counter.inc();
+        assert_eq!(counter.get(), u64::MAX);
+        counter.reset();
+        assert_eq!(counter.get(), 0);
+    }
+
+    #[test]
+    fn metric_expiry_uses_the_most_recent_update() {
+        let metric = MetricData::new();
+        assert!(!metric.updated_after(metric.created_at));
+        metric.last_updated_ns.store(2, Ordering::Relaxed);
+        assert!(metric.updated_after(metric.created_at + Duration::from_nanos(1)));
+        assert!(!metric.updated_after(metric.created_at + Duration::from_nanos(2)));
     }
 }

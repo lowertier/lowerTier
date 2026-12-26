@@ -2,6 +2,7 @@ use std::ffi::{CString, c_char, c_int};
 
 use crate::{
     error::set_error_msg,
+    instance_api::release_instance_handles,
     state::{ASYNC_RUNTIME, INSTANCE_MANAGER},
     strings::{c_str_to_string, optional_c_str_to_string},
 };
@@ -102,9 +103,7 @@ pub(crate) unsafe fn call_json_rpc(
                 }
             }
         }
-        crate::data_plane::remove_data_plane_handles_by_instance_ids(&removed);
-        #[cfg(feature = "packet-tunnel")]
-        crate::packet_flow::remove_by_instances(&removed);
+        release_instance_handles(&removed);
         crate::state::INSTANCE_NAME_ID_MAP.clear();
         for id in after {
             if let Some(name) = INSTANCE_MANAGER.get_instance_name(&id) {

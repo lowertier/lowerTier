@@ -86,6 +86,20 @@ fn take_last_error() -> Option<String> {
     }
 }
 
+#[test]
+fn ffi_error_stays_on_the_calling_thread_and_supports_repeated_reads() {
+    let message = "Échec de lecture";
+    crate::error::set_error_msg(message);
+    assert_eq!(std::thread::spawn(take_last_error).join().unwrap(), None);
+    for _ in 0..2 {
+        assert_eq!(take_last_error().as_deref(), Some(message));
+    }
+    crate::error::set_error_msg("invalid\0message");
+    assert_eq!(take_last_error(), None);
+    crate::error::set_error_msg("");
+    assert_eq!(take_last_error(), None);
+}
+
 fn free_key_value_pairs(infos: &[KeyValuePair]) {
     for info in infos {
         free_string(info.key);

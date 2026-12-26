@@ -174,21 +174,21 @@ test("IPv4 and IPv6 CIDR parsing, delegation pool math, and ROUTING_PATHS dedupl
 });
 
 test("outgoing interface selection supports single, multiple, and ranked reorder", () => {
-  assert.deepEqual(normalizeInterfaceList([" en0 ", "", "en1", "en0", "pppoe-bbd"]), [
+  assert.deepEqual(normalizeInterfaceList([" en0 ", "", "en1", "en0", "pppoe0"]), [
     "en0",
     "en1",
-    "pppoe-bbd",
+    "pppoe0",
   ]);
   assert.deepEqual(selectSingleInterface(" en0 "), ["en0"]);
   let list = selectInterface(["en0"], "en1");
-  list = selectInterface(list, "pppoe-bbd");
+  list = selectInterface(list, "pppoe0");
   list = selectInterface(list, "en1");
-  assert.deepEqual(list, ["en0", "en1", "pppoe-bbd"]);
+  assert.deepEqual(list, ["en0", "en1", "pppoe0"]);
 
   // Dragging bottom item to rank #1 and moving #1 down preserves exact order.
-  assert.deepEqual(moveInterface(list, 2, 0), ["pppoe-bbd", "en0", "en1"]);
-  assert.deepEqual(moveInterface(list, 0, 1), ["en1", "en0", "pppoe-bbd"]);
-  assert.deepEqual(moveInterface(list, 1, 1), ["en0", "en1", "pppoe-bbd"]);
+  assert.deepEqual(moveInterface(list, 2, 0), ["pppoe0", "en0", "en1"]);
+  assert.deepEqual(moveInterface(list, 0, 1), ["en1", "en0", "pppoe0"]);
+  assert.deepEqual(moveInterface(list, 1, 1), ["en0", "en1", "pppoe0"]);
 
-  assert.deepEqual(removeInterface(list, "en1"), ["en0", "pppoe-bbd"]);
+  assert.deepEqual(removeInterface(list, "en1"), ["en0", "pppoe0"]);
 });

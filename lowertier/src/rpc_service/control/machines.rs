@@ -147,13 +147,16 @@ impl MachineHistory {
             self.dirty = true;
         }
         self.machines.retain(|id, machine| {
+            if self.online.contains(id) {
+                return true;
+            }
             if let Some(route) = &machine.route {
                 let seconds = retention(route, &machine.peer_key, notes);
                 self.dirty |= machine.offline_retention != seconds;
                 changed |= machine.offline_retention != seconds;
                 machine.offline_retention = seconds;
             }
-            let keep = self.online.contains(id) || retained(machine, at);
+            let keep = retained(machine, at);
             self.dirty |= !keep;
             changed |= !keep;
             keep
@@ -493,6 +496,36 @@ mod tests {
         let other_network =
             MachineHistory::load(Some(path), local, "other".into(), "owner".into()).unwrap();
         assert!(other_network.machines.is_empty());
+    }
+
+    #[test]
+    fn history_applies_note_retention_before_and_after_disconnect() {
+        let mut history =
+            MachineHistory::load(None, uuid::Uuid::new_v4(), "test".into(), "owner".into())
+                .unwrap();
+        let remote = uuid::Uuid::new_v4();
+        let mut note = PeerNote {
+            peer: BASE64_STANDARD.encode([1; 32]),
+            name: None,
+            text: None,
+            offline_retention: Some(-1),
+        };
+        assert!(history.update(
+            vec![route(remote, 10, 0)],
+            std::slice::from_ref(&note),
+            1000
+        ));
+        assert_eq!(
+            history.machines.values().next().unwrap().offline_retention,
+            -1
+        );
+        assert!(history.update(Vec::new(), std::slice::from_ref(&note), 2000));
+
+        let generation = history.generation;
+        note.offline_retention = None;
+        assert!(history.update(Vec::new(), &[note], 3000));
+        assert!(history.machines.is_empty());
+        assert_ne!(history.generation, generation);
     }
 
     #[test]

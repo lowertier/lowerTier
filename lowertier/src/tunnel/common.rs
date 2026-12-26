@@ -9,7 +9,7 @@ use std::{
     sync::{Arc, Mutex},
     task::{Poll, ready},
 };
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite};
 
 use super::{
     PacketBatchSink, PacketBatchStream, ReceiveBackpressure, SinkItem, SplitTunnel, StreamItem,
@@ -20,10 +20,10 @@ use super::{
 };
 use crate::common::{netns::NetNS, underlay_policy::UnderlayPolicy};
 use crate::tunnel::packet_def::{PEER_MANAGER_HEADER_SIZE, ZCPacket};
-use bytes::{Buf, BufMut, Bytes, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use tokio::net::{TcpListener, TcpSocket, UdpSocket};
 use tokio_stream::StreamExt;
-use tokio_util::io::poll_write_buf;
+use tokio_util::io::{poll_read_buf, poll_write_buf};
 use zerocopy::FromBytes as _;
 
 pub fn ensure_remote_allowed(
@@ -541,29 +541,19 @@ where
                 frame_capacity.saturating_mul(2),
             );
 
-            let cap = self_mut.buf.capacity() - self_mut.buf.len();
-            let buf = self_mut.buf.chunk_mut().as_mut_ptr();
-            let buf = unsafe { std::slice::from_raw_parts_mut(buf, cap) };
-            let mut buf = ReadBuf::new(buf);
-
-            let ret = ready!(self_mut.reader.as_mut().poll_read(cx, &mut buf));
-            let len = buf.filled().len();
-            unsafe { self_mut.buf.advance_mut(len) };
-
-            match ret {
-                Ok(_) => {
-                    if len == 0 {
-                        if !self_mut.buf.is_empty() {
-                            self_mut
-                                .error
-                                .replace(TunnelError::InvalidPacket("truncated frame".to_owned()));
-                            return Poll::Ready(Some(Err(TunnelError::InvalidPacket(
-                                "truncated frame".to_owned(),
-                            ))));
-                        }
-                        return Poll::Ready(None);
+            match ready!(poll_read_buf(self_mut.reader.as_mut(), cx, self_mut.buf)) {
+                Ok(0) => {
+                    if !self_mut.buf.is_empty() {
+                        self_mut
+                            .error
+                            .replace(TunnelError::InvalidPacket("truncated frame".to_owned()));
+                        return Poll::Ready(Some(Err(TunnelError::InvalidPacket(
+                            "truncated frame".to_owned(),
+                        ))));
                     }
+                    return Poll::Ready(None);
                 }
+                Ok(_) => {}
                 Err(e) => {
                     return Poll::Ready(Some(Err(TunnelError::IOError(e))));
                 }
@@ -1220,12 +1210,43 @@ pub mod tests {
     use crate::tunnel::TunnelError;
 
     #[cfg(test)]
+    #[tokio::test]
+    async fn framed_reader_accepts_split_reads_and_rejects_truncated_frames() {
+        use tokio::io::AsyncWriteExt as _;
+
+        let (mut writer, reader) = tokio::io::duplex(3);
+        let payload = b"frame";
+        let body_len = super::PEER_MANAGER_HEADER_SIZE + payload.len();
+        let header = (body_len as u32).to_le_bytes();
+        let mut reader = super::FramedReader::new_with_initial_capacity(reader, 1024, 0);
+        tokio::join!(
+            async {
+                writer.write_all(&header).await.unwrap();
+                writer
+                    .write_all(&[0; super::PEER_MANAGER_HEADER_SIZE])
+                    .await
+                    .unwrap();
+                writer.write_all(payload).await.unwrap();
+                writer.write_all(&header[..2]).await.unwrap();
+                writer.shutdown().await.unwrap();
+            },
+            async {
+                assert_eq!(reader.next().await.unwrap().unwrap().payload(), payload);
+                assert!(
+                    matches!(reader.next().await, Some(Err(TunnelError::InvalidPacket(message))) if message == "truncated frame")
+                );
+                assert!(reader.next().await.is_none());
+            },
+        );
+    }
+
+    #[cfg(test)]
     #[test]
     fn strict_underlay_keeps_a_permitted_routed_ipv4_source() {
         let policy = UnderlayPolicy::new(&[], &["100.64.0.0/10".to_owned()]).unwrap();
-        let physical = "172.25.23.12:0".parse().unwrap();
-        let tailscale = "100.76.95.60:0".parse().unwrap();
-        let remote = "58.147.236.32:15390".parse().unwrap();
+        let physical = "10.44.0.12:0".parse().unwrap();
+        let tailscale = "100.64.0.2:0".parse().unwrap();
+        let remote = "203.0.113.32:15390".parse().unwrap();
         let actual = super::eligible_bind_addrs(&policy, &[tailscale, physical], remote).unwrap();
         assert_eq!(actual, vec![physical]);
     }
@@ -1234,10 +1255,10 @@ pub mod tests {
     #[test]
     fn strict_underlay_rejects_an_empty_permitted_source_set() {
         let policy = UnderlayPolicy::new(&[], &["100.64.0.0/10".to_owned()]).unwrap();
-        let remote = "58.147.236.32:15390".parse().unwrap();
+        let remote = "203.0.113.32:15390".parse().unwrap();
         for sources in [
             vec![],
-            vec!["100.76.95.60:0".parse().unwrap()],
+            vec!["100.64.0.2:0".parse().unwrap()],
             vec!["[::1]:0".parse().unwrap()],
         ] {
             assert!(matches!(
@@ -1251,8 +1272,8 @@ pub mod tests {
     #[test]
     fn unrestricted_off_link_ipv4_still_uses_kernel_source_selection() {
         let policy = UnderlayPolicy::default();
-        let physical = "172.25.23.12:0".parse().unwrap();
-        let remote = "58.147.236.32:15390".parse().unwrap();
+        let physical = "10.44.0.12:0".parse().unwrap();
+        let remote = "203.0.113.32:15390".parse().unwrap();
         assert!(
             super::eligible_bind_addrs(&policy, &[physical], remote)
                 .unwrap()

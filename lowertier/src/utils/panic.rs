@@ -1,11 +1,12 @@
 use crate::common::log;
 use indoc::formatdoc;
+use std::cell::Cell;
 use std::fs::OpenOptions;
 use std::str::FromStr;
 use std::{backtrace, io::Write};
 
 thread_local! {
-    static PANIC_COUNT : std::cell::RefCell<u32> = const { std::cell::RefCell::new(0) };
+    static PANIC_SEEN: Cell<bool> = const { Cell::new(false) };
 }
 
 pub fn setup_panic_handler() {
@@ -14,12 +15,7 @@ pub fn setup_panic_handler() {
         let sep = format!("{}\n", "=======".repeat(10));
         let _ = stderr.write_all(format!("{sep}{}\n{sep}", "!PANIC!".repeat(10)).as_bytes());
 
-        PANIC_COUNT.with(|c| {
-            let mut count = c.borrow_mut();
-            *count += 1;
-        });
-        let panic_count = PANIC_COUNT.with(|c| *c.borrow());
-        if panic_count > 1 {
+        if PANIC_SEEN.with(|seen| seen.replace(true)) {
             log::error!("panic happened more than once, exit immediately");
             std::process::exit(1);
         }

@@ -69,7 +69,7 @@ Secrets are redacted in all output.
 
 | Option | Type | Default | Applies | What it does |
 | --- | --- | --- | --- | --- |
-| `address.ipv4` | string |  | instance restart | Virtual IPv4 address with prefix, for example 10.126.126.1/24. |
+| `address.ipv4` | string |  | instance restart | Virtual IPv4 address with prefix, for example 10.44.0.1/24. |
 | `address.ipv6` | string |  | instance restart | Virtual IPv6 address with prefix. |
 | `address.dhcp` | bool | `false` | instance restart | Choose a free virtual IPv4 address automatically. |
 | `address.accept_delegated` | bool | `false` | live | Accept delegated IPv4/IPv6 addresses and prefixes from peers advertising [[delegate]] pools. |

@@ -3507,6 +3507,13 @@ impl PeerManager {
         }
     }
 
+    fn route_ref(&self) -> &(dyn Route + Send + Sync + 'static) {
+        match &self.route_algo_inst {
+            RouteAlgoInst::LinkState(route) => route.as_ref(),
+            RouteAlgoInst::None => &MockRoute {},
+        }
+    }
+
     pub(crate) fn apply_direct_route_info(
         route: &mut instance::Route,
         latency_us: Option<u64>,
@@ -3724,7 +3731,7 @@ impl PeerManager {
         }
         self.global_ctx
             .get_acl_filter()
-            .process_packet_batch_with_acl(batch, false, None, |_| false, &self.get_route())
+            .process_packet_batch_with_acl(batch, false, None, |_| false, self.route_ref())
     }
 
     pub async fn remove_nic_packet_process_pipeline(&self, id: String) -> Result<(), Error> {
