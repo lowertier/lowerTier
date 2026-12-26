@@ -558,12 +558,12 @@ impl DirectMultipathScheduler {
         candidates: &[DirectConnCandidate],
         count: usize,
         now: Instant,
-        current_shard_idx: usize,
-        current_shard_flows: &VecDeque<DirectFlowTxState>,
     ) -> [u64; DIRECT_MAX_CONNS] {
         let mut active = [0_u64; DIRECT_MAX_CONNS];
-        let mut tally = |entries: &VecDeque<DirectFlowTxState>| {
-            for state in entries {
+        // Acquire and release one shard lock at a time so no thread ever holds two shard locks.
+        for shard in &self.flows {
+            let guard = shard.lock();
+            for state in guard.iter() {
                 if now.saturating_duration_since(state.last_tx) < DIRECT_FLOW_ACTIVE_WINDOW
                     && let Some(idx) = candidates
                         .iter()
@@ -573,14 +573,6 @@ impl DirectMultipathScheduler {
                     active[idx] = active[idx].saturating_add(1);
                 }
             }
-        };
-        tally(current_shard_flows);
-        for (idx, shard) in self.flows.iter().enumerate() {
-            if idx == current_shard_idx {
-                continue;
-            }
-            let guard = shard.lock();
-            tally(&guard);
         }
         active
     }
@@ -676,29 +668,33 @@ impl DirectMultipathScheduler {
         let shard_idx = (flow_tag as usize) & (DIRECT_SHARD_COUNT - 1);
         let shard = &self.flows[shard_idx];
 
-        let mut flows = shard.lock();
-        if let Some(pos) = flows.iter().position(|entry| entry.flow_tag == flow_tag) {
-            let state = &mut flows[pos];
-            let active = now.saturating_duration_since(state.last_tx) < DIRECT_FLOW_IDLE_TIMEOUT;
-            if active
-                && let Some(idx) = candidates
-                    .iter()
-                    .take(count)
-                    .position(|c| c.conn_id == state.active_conn)
-                && ((eligible & (1_u16 << idx)) != 0 || !any_unsaturated)
-            {
-                state.last_tx = now;
-                return idx;
+        // Fast path: check existing sticky flow under a single shard lock.
+        {
+            let mut flows = shard.lock();
+            if let Some(pos) = flows.iter().position(|entry| entry.flow_tag == flow_tag) {
+                let state = &mut flows[pos];
+                let active =
+                    now.saturating_duration_since(state.last_tx) < DIRECT_FLOW_IDLE_TIMEOUT;
+                if active
+                    && let Some(idx) = candidates
+                        .iter()
+                        .take(count)
+                        .position(|c| c.conn_id == state.active_conn)
+                    && ((eligible & (1_u16 << idx)) != 0 || !any_unsaturated)
+                {
+                    state.last_tx = now;
+                    return idx;
+                }
+                flows.remove(pos);
             }
-            flows.remove(pos);
+            // Purge expired entries in this shard before dropping the lock.
+            flows.retain(|entry| {
+                now.saturating_duration_since(entry.last_tx) < DIRECT_FLOW_IDLE_TIMEOUT
+            });
         }
 
-        // Purge expired entries in this shard before counting active flows.
-        flows.retain(|entry| {
-            now.saturating_duration_since(entry.last_tx) < DIRECT_FLOW_IDLE_TIMEOUT
-        });
-
-        let active_flows = self.count_active_flows(candidates, count, now, shard_idx, &flows);
+        // Slow path (new flow): count live flows across shards holding at most one lock at a time.
+        let active_flows = self.count_active_flows(candidates, count, now);
 
         let chosen = if mode == DirectParallelMode::Auto
             && (eligible & (1_u16 << primary_idx)) != 0
@@ -761,6 +757,17 @@ impl DirectMultipathScheduler {
             chosen_normalize(best_idx, count)
         };
 
+        let mut flows = shard.lock();
+        if let Some(state) = flows.iter_mut().find(|entry| entry.flow_tag == flow_tag)
+            && let Some(idx) = candidates
+                .iter()
+                .take(count)
+                .position(|c| c.conn_id == state.active_conn)
+            && ((eligible & (1_u16 << idx)) != 0 || !any_unsaturated)
+        {
+            state.last_tx = now;
+            return idx;
+        }
         if flows.len() >= DIRECT_MAX_FLOWS_PER_SHARD {
             flows.pop_front();
         }
@@ -1483,6 +1490,64 @@ mod tests {
                 scheduler.assign_flow_at(&asymmetric, 900 + flow, DirectParallelMode::On, t0),
                 0
             );
+        }
+    }
+
+    #[test]
+    fn direct_multipath_assign_flow_is_deadlock_free_under_concurrent_threads() {
+        use crate::common::config::DirectParallelMode;
+        use std::sync::Arc;
+
+        let scheduler = Arc::new(DirectMultipathScheduler::new());
+        let candidates = Arc::new([
+            DirectConnCandidate {
+                conn_id: PeerConnId::new_v4(),
+                queued_bytes: 0,
+                drain_rate_bps: 100_000_000.0,
+                saturated: false,
+                latency_us: 10_000,
+                speed_bps: 100_000_000,
+                preferred_rank: 0,
+            },
+            DirectConnCandidate {
+                conn_id: PeerConnId::new_v4(),
+                queued_bytes: 0,
+                drain_rate_bps: 100_000_000.0,
+                saturated: false,
+                latency_us: 12_000,
+                speed_bps: 100_000_000,
+                preferred_rank: 1,
+            },
+            DirectConnCandidate {
+                conn_id: PeerConnId::new_v4(),
+                queued_bytes: 0,
+                drain_rate_bps: 100_000_000.0,
+                saturated: false,
+                latency_us: 14_000,
+                speed_bps: 100_000_000,
+                preferred_rank: 2,
+            },
+        ]);
+
+        let handles: Vec<_> = (0..8_u64)
+            .map(|tid| {
+                let scheduler = Arc::clone(&scheduler);
+                let candidates = Arc::clone(&candidates);
+                std::thread::spawn(move || {
+                    for step in 0..2_000_u64 {
+                        let flow = tid.wrapping_mul(100_000).wrapping_add(step);
+                        let idx = scheduler.assign_flow(
+                            candidates.as_slice(),
+                            flow,
+                            DirectParallelMode::Auto,
+                        );
+                        assert!(idx < candidates.len());
+                    }
+                })
+            })
+            .collect();
+        for handle in handles {
+            handle.join().unwrap();
         }
     }
 }
