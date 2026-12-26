@@ -494,6 +494,14 @@ pub static OPTIONS: &[OptionSpec] = &[
         "Initial transport priority. Measured connection quality takes precedence after setup.",
     ),
     opt(
+        "transport.parallel",
+        Enum(&["auto", "on", "off"]),
+        To("flags.direct_parallel"),
+        Live,
+        "auto",
+        "Direct multi-connection flow balancing: auto stays on the single best connection for light traffic and spreads concurrent flows across healthy connections under load; on always balances flows across healthy connections; off uses one connection per peer.",
+    ),
+    opt(
         "transport.listen",
         StrList,
         To("listeners"),
@@ -2021,6 +2029,23 @@ mod tests {
                 .unwrap()
                 .get_flags()
                 .quic_tcp_proxy,
+            "auto"
+        );
+        for mode in ["auto", "on", "off"] {
+            let config =
+                TomlConfigLoader::new_from_str(&format!("[transport]\nparallel = \"{mode}\"\n"))
+                    .unwrap();
+            let restored = TomlConfigLoader::new_from_str(&config.dump()).unwrap();
+            assert_eq!(config.get_flags().direct_parallel, mode);
+            assert_eq!(restored.get_flags().direct_parallel, mode);
+        }
+        assert!(TomlConfigLoader::new_from_str("[transport]\nparallel = \"bad\"\n").is_err());
+        assert_eq!(lookup("transport.parallel").unwrap().apply, Live);
+        assert_eq!(
+            TomlConfigLoader::new_from_str("")
+                .unwrap()
+                .get_flags()
+                .direct_parallel,
             "auto"
         );
     }

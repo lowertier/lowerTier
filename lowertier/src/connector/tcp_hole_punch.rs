@@ -171,6 +171,7 @@ fn listen(ctx: &ArcGlobalCtx, local: SocketAddr) -> Result<TcpListener> {
 }
 async fn reserve(ctx: &ArcGlobalCtx, offset: usize) -> Result<Reservation> {
     let ips = ctx.get_ip_collector().collect_ip_addrs().await;
+    // Preserve IPCollector's OS default-route priority at index 0 while rotating on retries.
     let mut addresses: Vec<SocketAddr> = ips
         .interface_ipv4s
         .into_iter()
@@ -179,7 +180,6 @@ async fn reserve(ctx: &ArcGlobalCtx, offset: usize) -> Result<Reservation> {
             !ctx.is_ip_in_same_network(&local.ip()) && local_allowed(ctx, *local).is_ok()
         })
         .collect();
-    addresses.sort_unstable();
     if !addresses.is_empty() {
         let n = addresses.len();
         addresses.rotate_left(offset % n);

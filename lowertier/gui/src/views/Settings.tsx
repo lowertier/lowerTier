@@ -36,7 +36,7 @@ const LAYOUT: Record<Exclude<Page, "advanced">, [string, string[]][]> = {
     ["Control channel", ["control.default", "control.allow", "control.token_group"]],
   ],
   connectivity: [
-    ["Listeners", ["transport.listen", "transport.advertise", "transport.protocols", "transport.prefer"]],
+    ["Listeners", ["transport.listen", "transport.advertise", "transport.protocols", "transport.prefer", "transport.parallel"]],
     ["Bootstrap peers", ["peer"]],
     ["NAT traversal", ["nat.udp_punch", "nat.tcp_punch", "nat.stun", "nat.stun_v6"]],
     ["Discovery", ["discovery.trackers"]],
@@ -68,6 +68,7 @@ const LABELS: Record<string, string> = {
   "transport.advertise": "Advertised addresses",
   "transport.protocols": "Protocols",
   "transport.prefer": "Preferred protocol",
+  "transport.parallel": "Parallel connections",
   peer: "Bootstrap peers",
   "nat.udp_punch": "UDP hole punching",
   "nat.tcp_punch": "TCP hole punching",

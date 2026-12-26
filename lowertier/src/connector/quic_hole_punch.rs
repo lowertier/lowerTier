@@ -98,12 +98,12 @@ fn validate_candidates(
 
 async fn mapped_socket(ctx: &ArcGlobalCtx, offset: usize) -> Result<(UdpSocket, Vec<SocketAddr>)> {
     let addresses = ctx.get_ip_collector().collect_ip_addrs().await;
+    // Preserve IPCollector's OS default-route priority at index 0 while rotating on retries.
     let mut addresses: Vec<_> = addresses
         .interface_ipv4s
         .into_iter()
         .map(|ip| SocketAddr::new(std::net::Ipv4Addr::from(ip).into(), 0))
         .collect();
-    addresses.sort_unstable();
     addresses.retain(|local| {
         !ctx.is_ip_in_same_network(&local.ip())
             && ensure_local_allowed(&ctx.get_underlay_policy(), *local).is_ok()

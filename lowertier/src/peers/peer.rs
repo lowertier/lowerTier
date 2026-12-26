@@ -338,6 +338,21 @@ impl Peer {
             self.default_conn_id.store(conn.get_conn_id());
             return Some(conn);
         }
+        let parallel_mode = self.global_ctx.flags_arc().direct_parallel_mode();
+        if parallel_mode != crate::common::config::DirectParallelMode::Off
+            && matches!(policy, NextHopPolicy::MaxGoodput | NextHopPolicy::LeastHop)
+            && self.conns.len() > 1
+        {
+            let (conns, candidates) = self.collect_live_direct_candidates();
+            if conns.len() > 1 {
+                let idx = self
+                    .direct_multipath
+                    .assign_flow(&candidates, flow_hash, parallel_mode);
+                let selected = conns[idx].clone();
+                self.default_conn_id.store(selected.get_conn_id());
+                return Some(selected);
+            }
+        }
         let policy_flow = match policy {
             NextHopPolicy::ControlHop => flow_hash ^ (1_u64 << 61),
             NextHopPolicy::LeastHop => flow_hash,
@@ -450,10 +465,16 @@ impl Peer {
         stamp_packet_flow(&mut msg);
         let policy = Self::packet_connection_policy(&msg);
         let flow_hash = classify_packet_flow(&msg).hash;
-        if self.conns.len() > 1 && self.packet_is_direct_multipath_data(&msg, &policy) {
+        let parallel_mode = self.global_ctx.flags_arc().direct_parallel_mode();
+        if parallel_mode != crate::common::config::DirectParallelMode::Off
+            && self.conns.len() > 1
+            && self.packet_is_direct_multipath_data(&msg, &policy)
+        {
             let (conns, candidates) = self.collect_live_direct_candidates();
             if conns.len() > 1 {
-                let idx = self.direct_multipath.assign_flow(&candidates, flow_hash);
+                let idx = self
+                    .direct_multipath
+                    .assign_flow(&candidates, flow_hash, parallel_mode);
                 conns[idx].send_msg(msg).await?;
                 return Ok(());
             }
@@ -475,7 +496,8 @@ impl Peer {
             stamp_critical_l2_control(packet);
             stamp_packet_flow(packet);
         }
-        if self.conns.len() > 1 {
+        let parallel_mode = self.global_ctx.flags_arc().direct_parallel_mode();
+        if parallel_mode != crate::common::config::DirectParallelMode::Off && self.conns.len() > 1 {
             let (conns, candidates) = self.collect_live_direct_candidates();
             if conns.len() > 1 {
                 let mut grouped: SmallVec<[(ArcPeerConn, PacketBatch); 4]> = SmallVec::new();
@@ -485,7 +507,11 @@ impl Peer {
                         .flow_hash()
                         .unwrap_or_else(|| classify_packet_flow(&packet).hash);
                     let chosen_conn = if self.packet_is_direct_multipath_data(&packet, &policy) {
-                        let idx = self.direct_multipath.assign_flow(&candidates, flow_hash);
+                        let idx = self.direct_multipath.assign_flow(
+                            &candidates,
+                            flow_hash,
+                            parallel_mode,
+                        );
                         conns[idx].clone()
                     } else {
                         let Some(conn) = self.select_conn_for_flow(policy, flow_hash) else {

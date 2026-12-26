@@ -12,18 +12,36 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 
 // Limit unsent data separately from socket capacity for packets in flight.
-pub(super) const TCP_NOTSENT_BYTES: u32 = if cfg!(target_vendor = "apple") {
+pub(super) const TCP_NOTSENT_BYTES: u32 = if cfg!(target_os = "ios") {
+    128 * 1024
+} else if cfg!(target_vendor = "apple") {
     256 * 1024
 } else {
     128 * 1024
 };
-pub(super) const TCP_MAX_UNSENT_BYTES: usize = 4 * 1024 * 1024;
+pub(super) const TCP_MAX_UNSENT_BYTES: usize = if cfg!(target_os = "ios") {
+    1024 * 1024
+} else {
+    4 * 1024 * 1024
+};
+#[cfg(target_os = "ios")]
+const APPLE_MAX_SEND_BUFFER: usize = 1024 * 1024;
+#[cfg(all(target_vendor = "apple", not(target_os = "ios")))]
+const APPLE_MAX_SEND_BUFFER: usize = 4 * 1024 * 1024;
 #[cfg(not(target_vendor = "apple"))]
 const RATE_INTERVAL: Duration = Duration::from_millis(100);
 
 fn queue_budget(bytes_per_second: u64) -> usize {
     (bytes_per_second.saturating_mul(4) / 1000)
         .clamp(u64::from(TCP_NOTSENT_BYTES), TCP_MAX_UNSENT_BYTES as u64) as usize
+}
+
+#[cfg(target_vendor = "apple")]
+fn apple_send_buffer_target(flight: usize, unsent_budget: usize, ceiling: usize) -> usize {
+    let min_buffer = unsent_budget.max(TCP_NOTSENT_BYTES as usize);
+    flight
+        .saturating_add(unsent_budget)
+        .clamp(min_buffer, ceiling.max(min_buffer))
 }
 
 #[cfg(target_os = "linux")]
@@ -76,6 +94,8 @@ pub(super) fn prepare(stream: TcpStream) -> TcpUnderlay {
         update: Box::pin(tokio::time::sleep(Duration::from_millis(50))),
         #[cfg(target_vendor = "apple")]
         send_buffer: 0,
+        #[cfg(target_vendor = "apple")]
+        max_send_buffer: APPLE_MAX_SEND_BUFFER,
     };
     #[cfg(target_vendor = "apple")]
     {
@@ -99,6 +119,8 @@ pub(super) struct TcpUnderlay {
     update: Pin<Box<tokio::time::Sleep>>,
     #[cfg(target_vendor = "apple")]
     send_buffer: usize,
+    #[cfg(target_vendor = "apple")]
+    max_send_buffer: usize,
 }
 
 impl TcpUnderlay {
@@ -134,24 +156,46 @@ impl TcpUnderlay {
         if !self.limited {
             return;
         }
-        let result = self
-            .send_capacity(Instant::now())
-            .and_then(|(rate, flight)| {
-                let bytes = queue_budget(rate);
-                // The unsent ceiling excludes flight, which still needs its congestion window.
-                let capacity = flight.saturating_add(bytes);
-                if capacity != self.send_buffer {
-                    socket2::SockRef::from(&self.stream).set_send_buffer_size(capacity)?;
+        let (rate, flight) = match self.send_capacity(Instant::now()) {
+            Ok(values) => values,
+            Err(error) => {
+                tracing::warn!(?error, "TCP send budget update failed for tunnel socket");
+                return;
+            }
+        };
+        let bytes = queue_budget(rate);
+        // The unsent ceiling excludes flight, which still needs its congestion window,
+        // clamped below Darwin's sb_max_adj to prevent recurring ENOBUFS failures.
+        let capacity = apple_send_buffer_target(flight, bytes, self.max_send_buffer);
+        if capacity != self.send_buffer {
+            let sock = socket2::SockRef::from(&self.stream);
+            match sock.set_send_buffer_size(capacity) {
+                Ok(()) => {
                     self.send_buffer = capacity;
                 }
-                if bytes != self.budget.load(Ordering::Relaxed) {
-                    set_notsent_lowat(&self.stream, bytes as u32)?;
-                    self.budget.store(bytes, Ordering::Relaxed);
+                Err(error) if error.raw_os_error() == Some(nix::libc::ENOBUFS) => {
+                    let lowered = (capacity / 2).max(TCP_NOTSENT_BYTES as usize);
+                    self.max_send_buffer = self.max_send_buffer.min(lowered);
+                    if lowered != self.send_buffer && sock.set_send_buffer_size(lowered).is_ok() {
+                        self.send_buffer = lowered;
+                    }
+                    tracing::debug!(
+                        requested = capacity,
+                        ceiling = self.max_send_buffer,
+                        "clamped Darwin TCP send buffer ceiling after ENOBUFS"
+                    );
                 }
-                Ok(())
-            });
-        if let Err(error) = result {
-            tracing::warn!(?error, "TCP send budget update failed for tunnel socket");
+                Err(error) => {
+                    tracing::warn!(?error, "TCP send buffer update failed for tunnel socket");
+                }
+            }
+        }
+        if bytes != self.budget.load(Ordering::Relaxed) {
+            if let Err(error) = set_notsent_lowat(&self.stream, bytes as u32) {
+                tracing::warn!(?error, "TCP_NOTSENT_LOWAT update failed for tunnel socket");
+            } else {
+                self.budget.store(bytes, Ordering::Relaxed);
+            }
         }
     }
 
@@ -314,8 +358,22 @@ mod tests {
             queue_budget(450_000_000 / 8),
             225_000_usize.max(TCP_NOTSENT_BYTES as usize)
         );
-        assert_eq!(queue_budget(8_000_000_000 / 8), 4_000_000);
+        assert_eq!(
+            queue_budget(8_000_000_000 / 8),
+            4_000_000_usize.min(TCP_MAX_UNSENT_BYTES)
+        );
         assert_eq!(queue_budget(u64::MAX), TCP_MAX_UNSENT_BYTES);
+        #[cfg(target_vendor = "apple")]
+        {
+            assert_eq!(
+                apple_send_buffer_target(16 * 1024 * 1024, 4 * 1024 * 1024, APPLE_MAX_SEND_BUFFER),
+                APPLE_MAX_SEND_BUFFER
+            );
+            assert_eq!(
+                apple_send_buffer_target(0, TCP_NOTSENT_BYTES as usize, APPLE_MAX_SEND_BUFFER),
+                TCP_NOTSENT_BYTES as usize
+            );
+        }
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             let listener = tokio::net::TcpSocket::new_v4().unwrap();
             listener.set_recv_buffer_size(16 * 1024).unwrap();

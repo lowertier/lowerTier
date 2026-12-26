@@ -6,10 +6,16 @@ final class PacketBridge {
     private let queue = DispatchQueue(label: "com.lowertier.packet-flow", qos: .userInitiated)
     private let lock = NSLock()
     private var handle: UInt64 = 0
+    private let mtu: Int
     private let deliver: ([Data], [NSNumber]) -> Bool
     private let fail: (Error) -> Void
 
-    init(deliver: @escaping ([Data], [NSNumber]) -> Bool, fail: @escaping (Error) -> Void) {
+    init(
+        mtu: Int = 1280,
+        deliver: @escaping ([Data], [NSNumber]) -> Bool,
+        fail: @escaping (Error) -> Void
+    ) {
+        self.mtu = max(mtu, 68)
         self.deliver = deliver
         self.fail = fail
     }
@@ -47,18 +53,25 @@ final class PacketBridge {
                 self.fail(TunnelError.message("The packet flow returned mismatched protocol metadata.")); return
             }
             let capacity = Int(packet_tunnel_batch_capacity())
-            for offset in stride(from: 0, to: packets.count, by: capacity) {
-                let end = min(offset + capacity, packets.count)
-                for index in offset..<end {
-                    let packet = packets[index]
-                    let family = protocols[index].int32Value
-                    guard let first = packet.first,
-                          (first >> 4 == 4 && family == AF_INET) || (first >> 4 == 6 && family == AF_INET6) else {
-                        self.fail(TunnelError.message("The packet flow returned an invalid IP family.")); return
-                    }
+            var validPackets: [Data] = []
+            validPackets.reserveCapacity(packets.count)
+            for index in 0..<packets.count {
+                let packet = packets[index]
+                let family = protocols[index].int32Value
+                guard packet.count >= 20, packet.count <= self.mtu, let first = packet.first else {
+                    // Drop individual malformed or oversized packets without tearing down the tunnel.
+                    continue
                 }
+                let version = first >> 4
+                let validFamily = (version == 4 && family == AF_INET)
+                    || (version == 6 && packet.count >= 40 && family == AF_INET6)
+                guard validFamily else { continue }
+                validPackets.append(packet)
+            }
+            for offset in stride(from: 0, to: validPackets.count, by: capacity) {
+                let end = min(offset + capacity, validPackets.count)
                 // NSData keeps each borrowed pointer valid during the blocking FFI call.
-                let storage = packets[offset..<end].map { $0 as NSData }
+                let storage = validPackets[offset..<end].map { $0 as NSData }
                 let slices = storage.map { PacketSlice(data: $0.bytes.assumingMemoryBound(to: UInt8.self), length: $0.length) }
                 let result = withExtendedLifetime(storage) {
                     slices.withUnsafeBufferPointer { packet_tunnel_send(handle, $0.baseAddress, $0.count) }
@@ -80,12 +93,18 @@ final class PacketBridge {
         packets.reserveCapacity(batch.count)
         protocols.reserveCapacity(batch.count)
         for packet in batch {
-            guard let bytes = packet.data, packet.length >= 20, packet.length <= 1280 else { return rejectOutput() }
+            guard let bytes = packet.data, packet.length >= 20, packet.length <= mtu else {
+                // Drop oversized or truncated peer packets instead of terminating the VPN tunnel.
+                continue
+            }
             let version = bytes.pointee >> 4
-            guard version == 4 || (version == 6 && packet.length >= 40) else { return rejectOutput() }
+            guard version == 4 || (version == 6 && packet.length >= 40) else {
+                continue
+            }
             packets.append(Data(bytes: bytes, count: packet.length))
             protocols.append(NSNumber(value: version == 4 ? AF_INET : AF_INET6))
         }
+        guard !packets.isEmpty else { return true }
         guard deliver(packets, protocols) else { return rejectOutput() }
         return true
     }

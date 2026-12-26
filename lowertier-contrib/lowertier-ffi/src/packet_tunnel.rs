@@ -66,8 +66,9 @@ fn prepare_config(text: &str) -> Result<Value, String> {
     let id = config.get_id();
     config.set_id(id);
     let mut flags = config.get_flags();
-    // Use the fleet MTU. The operating system and the core must agree.
+    // Use the fleet MTU and a single worker thread inside the 50 MiB iOS extension limit.
     flags.mtu = 1280;
+    flags.threads = 1;
     config.set_flags(flags);
     let prefix = ipv4.network_length();
     let mask = if prefix == 0 {
@@ -176,6 +177,7 @@ mtu = 1400
         );
         assert_eq!(first.get_gui_config().enabled, Some(false));
         assert_eq!(first.get_flags().mtu, 1280);
+        assert_eq!(first.get_flags().threads, 1);
         assert!(
             prepare_config("[network]\nsecret_file = '/missing'")
                 .unwrap_err()

@@ -125,13 +125,16 @@ impl LowTierLauncher {
                 let Some(tun_fd) = tun_fd_receiver.recv().await.flatten() else {
                     return;
                 };
-                let res = Instance::setup_nic_ctx_for_mobile(
+                if let Err(error) = Instance::setup_nic_ctx_for_mobile(
                     nic_ctx.clone(),
                     global_ctx.clone(),
                     peer_mgr.clone(),
                     tun_fd,
                 )
-                .await;
+                .await
+                {
+                    tracing::warn!(?error, "mobile NIC setup failed");
+                }
             }
         });
     }

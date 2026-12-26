@@ -2216,6 +2216,7 @@ struct ConnWrapper {
     conn: Connection,
     telemetry: Arc<DataplaneTelemetry>,
     io_observed: QuicIoObserved,
+    #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), allow(dead_code))]
     migration_policy: Arc<QuicMigrationPolicy>,
     migration_rejections: crate::common::stats_manager::CounterHandle,
     observed_migration_rejections: AtomicU64,

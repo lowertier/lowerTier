@@ -457,7 +457,11 @@ const DIRECT_SHARD_COUNT: usize = 16;
 const DIRECT_MAX_FLOWS_PER_SHARD: usize = 64;
 const DIRECT_MAX_CONNS: usize = 16;
 const DIRECT_FLOW_IDLE_TIMEOUT: Duration = Duration::from_secs(15);
+const DIRECT_FLOW_ACTIVE_WINDOW: Duration = Duration::from_secs(2);
+const DIRECT_AUTO_QUEUE_PRESSURE_BYTES: usize = 64 * 1024;
 const DIRECT_LATENCY_SLACK_US: u64 = 25_000;
+const DIRECT_AUTO_LATENCY_SLACK_US: u64 = 15_000;
+const DIRECT_LATENCY_BUCKET_US: u32 = 1_500;
 
 #[derive(Clone, Copy, Debug)]
 pub struct DirectConnCandidate {
@@ -468,11 +472,6 @@ pub struct DirectConnCandidate {
     pub latency_us: u32,
     pub speed_bps: u64,
     pub preferred_rank: u8,
-}
-
-#[derive(Default)]
-struct DirectConnMetrics {
-    assigned_flows: AtomicU64,
 }
 
 struct DirectFlowTxState {
@@ -486,10 +485,9 @@ struct DirectFlowTxState {
 ///
 /// Each flow stays pinned to one healthy connection so intra-flow packets never
 /// reorder across heterogeneous transports (zero wire overhead and zero reorder
-/// stalls), while concurrent flows spread across every healthy connection
-/// proportional to measured throughput.
+/// stalls), while concurrent flows spread across healthy connections weighted
+/// by measured throughput and live active flow count.
 pub struct DirectMultipathScheduler {
-    metrics: DashMap<PeerConnId, std::sync::Arc<DirectConnMetrics>>,
     flows: Vec<Mutex<VecDeque<DirectFlowTxState>>>,
 }
 
@@ -504,35 +502,122 @@ impl DirectMultipathScheduler {
         let flows = (0..DIRECT_SHARD_COUNT)
             .map(|_| Mutex::new(VecDeque::new()))
             .collect();
-        Self {
-            metrics: DashMap::with_shard_amount(4),
-            flows,
-        }
+        Self { flows }
     }
 
     pub fn remove_conn(&self, conn_id: &PeerConnId) {
-        self.metrics.remove(conn_id);
+        for shard in &self.flows {
+            shard.lock().retain(|state| state.active_conn != *conn_id);
+        }
     }
 
-    fn metrics_for(&self, conn_id: PeerConnId) -> std::sync::Arc<DirectConnMetrics> {
-        if let Some(entry) = self.metrics.get(&conn_id) {
-            return entry.clone();
+    fn best_primary_index(candidates: &[DirectConnCandidate], count: usize) -> usize {
+        let any_unsaturated = candidates.iter().take(count).any(|c| !c.saturated);
+        let mut best_idx = 0;
+        let mut best_key = (
+            true,
+            true,
+            std::cmp::Reverse(0_u64),
+            true,
+            u32::MAX,
+            u8::MAX,
+            u32::MAX,
+            PeerConnId::nil(),
+        );
+        for (i, c) in candidates.iter().take(count).enumerate() {
+            let lat_bucket = if c.latency_us == 0 {
+                u32::MAX
+            } else {
+                c.latency_us / DIRECT_LATENCY_BUCKET_US
+            };
+            let lat_exact = if c.latency_us == 0 {
+                u32::MAX
+            } else {
+                c.latency_us
+            };
+            let key = (
+                any_unsaturated && c.saturated,
+                c.speed_bps == 0,
+                std::cmp::Reverse(c.speed_bps),
+                c.latency_us == 0,
+                lat_bucket,
+                c.preferred_rank,
+                lat_exact,
+                c.conn_id,
+            );
+            if key < best_key {
+                best_key = key;
+                best_idx = i;
+            }
         }
-        self.metrics
-            .entry(conn_id)
-            .or_insert_with(|| std::sync::Arc::new(DirectConnMetrics::default()))
-            .clone()
+        best_idx
+    }
+
+    fn count_active_flows(
+        &self,
+        candidates: &[DirectConnCandidate],
+        count: usize,
+        now: Instant,
+        current_shard_idx: usize,
+        current_shard_flows: &VecDeque<DirectFlowTxState>,
+    ) -> [u64; DIRECT_MAX_CONNS] {
+        let mut active = [0_u64; DIRECT_MAX_CONNS];
+        let mut tally = |entries: &VecDeque<DirectFlowTxState>| {
+            for state in entries {
+                if now.saturating_duration_since(state.last_tx) < DIRECT_FLOW_ACTIVE_WINDOW
+                    && let Some(idx) = candidates
+                        .iter()
+                        .take(count)
+                        .position(|c| c.conn_id == state.active_conn)
+                {
+                    active[idx] = active[idx].saturating_add(1);
+                }
+            }
+        };
+        tally(current_shard_flows);
+        for (idx, shard) in self.flows.iter().enumerate() {
+            if idx == current_shard_idx {
+                continue;
+            }
+            let guard = shard.lock();
+            tally(&guard);
+        }
+        active
     }
 
     /// Select a direct connection index from `candidates` for `flow_hash`.
     ///
-    /// Single flows pick the best healthy connection; multiple concurrent flows
-    /// distribute across all healthy connections without per-packet reordering.
-    pub fn assign_flow(&self, candidates: &[DirectConnCandidate], flow_hash: u64) -> usize {
+    /// - `Off`: always picks the single best connection.
+    /// - `Auto`: keeps light / single-flow traffic on the single best connection
+    ///   and engages flow-parallel balancing automatically when concurrent active
+    ///   flows or queue pressure exist on the primary connection.
+    /// - `On`: balances concurrent flows across all healthy eligible connections.
+    pub fn assign_flow(
+        &self,
+        candidates: &[DirectConnCandidate],
+        flow_hash: u64,
+        mode: crate::common::config::DirectParallelMode,
+    ) -> usize {
+        self.assign_flow_at(candidates, flow_hash, mode, Instant::now())
+    }
+
+    fn assign_flow_at(
+        &self,
+        candidates: &[DirectConnCandidate],
+        flow_hash: u64,
+        mode: crate::common::config::DirectParallelMode,
+        now: Instant,
+    ) -> usize {
+        use crate::common::config::DirectParallelMode;
         debug_assert!(!candidates.is_empty());
         let count = candidates.len().min(DIRECT_MAX_CONNS);
         if count <= 1 {
             return 0;
+        }
+
+        let primary_idx = Self::best_primary_index(candidates, count);
+        if mode == DirectParallelMode::Off {
+            return primary_idx;
         }
 
         let any_unsaturated = candidates.iter().take(count).any(|c| !c.saturated);
@@ -548,14 +633,27 @@ impl DirectMultipathScheduler {
             max_speed = max_speed.max(c.speed_bps);
         }
 
-        let lat_ceiling = if min_lat < u64::MAX {
-            min_lat
-                .saturating_mul(2)
-                .saturating_add(DIRECT_LATENCY_SLACK_US)
-        } else {
-            u64::MAX
+        let (lat_ceiling, speed_floor) = match mode {
+            DirectParallelMode::Auto => (
+                if min_lat < u64::MAX {
+                    min_lat.saturating_mul(3) / 2 + DIRECT_AUTO_LATENCY_SLACK_US
+                } else {
+                    u64::MAX
+                },
+                max_speed / 2,
+            ),
+            DirectParallelMode::On => (
+                if min_lat < u64::MAX {
+                    min_lat
+                        .saturating_mul(2)
+                        .saturating_add(DIRECT_LATENCY_SLACK_US)
+                } else {
+                    u64::MAX
+                },
+                max_speed / 4,
+            ),
+            DirectParallelMode::Off => unreachable!(),
         };
-        let speed_floor = max_speed / 4;
 
         let mut eligible = 0_u16;
         for (i, c) in candidates.iter().take(count).enumerate() {
@@ -571,12 +669,12 @@ impl DirectMultipathScheduler {
             eligible |= 1_u16 << i;
         }
         if eligible == 0 {
-            eligible = ((1_u32 << count) - 1) as u16;
+            eligible = 1_u16 << primary_idx;
         }
 
         let flow_tag = fold_flow_tag(flow_hash ^ 0x9e37_79b9_7f4a_7c15);
-        let shard = &self.flows[(flow_tag as usize) & (DIRECT_SHARD_COUNT - 1)];
-        let now = Instant::now();
+        let shard_idx = (flow_tag as usize) & (DIRECT_SHARD_COUNT - 1);
+        let shard = &self.flows[shard_idx];
 
         let mut flows = shard.lock();
         if let Some(pos) = flows.iter().position(|entry| entry.flow_tag == flow_tag) {
@@ -595,52 +693,73 @@ impl DirectMultipathScheduler {
             flows.remove(pos);
         }
 
-        let mut min_nonzero_speed = u64::MAX;
-        for (i, c) in candidates.iter().take(count).enumerate() {
-            if (eligible & (1_u16 << i)) != 0 && c.speed_bps > 0 {
-                min_nonzero_speed = min_nonzero_speed.min(c.speed_bps);
-            }
-        }
+        // Purge expired entries in this shard before counting active flows.
+        flows.retain(|entry| {
+            now.saturating_duration_since(entry.last_tx) < DIRECT_FLOW_IDLE_TIMEOUT
+        });
 
-        let mut best_idx = eligible.trailing_zeros() as usize;
-        let mut best_key = (u64::MAX, usize::MAX, u8::MAX, u32::MAX, PeerConnId::nil());
-        for (i, c) in candidates.iter().take(count).enumerate() {
-            if (eligible & (1_u16 << i)) == 0 {
-                continue;
+        let active_flows = self.count_active_flows(candidates, count, now, shard_idx, &flows);
+
+        let chosen = if mode == DirectParallelMode::Auto
+            && (eligible & (1_u16 << primary_idx)) != 0
+            && active_flows[primary_idx] == 0
+            && !candidates[primary_idx].saturated
+            && candidates[primary_idx].queued_bytes < DIRECT_AUTO_QUEUE_PRESSURE_BYTES
+        {
+            primary_idx
+        } else {
+            let mut min_nonzero_speed = u64::MAX;
+            for (i, c) in candidates.iter().take(count).enumerate() {
+                if (eligible & (1_u16 << i)) != 0 && c.speed_bps > 0 {
+                    min_nonzero_speed = min_nonzero_speed.min(c.speed_bps);
+                }
             }
-            let weight = if min_nonzero_speed < u64::MAX && c.speed_bps > 0 {
-                (c.speed_bps / min_nonzero_speed.max(1)).clamp(1, 8)
-            } else {
-                1
-            };
-            let assigned = self
-                .metrics_for(c.conn_id)
-                .assigned_flows
-                .load(Ordering::Relaxed);
-            // Scale by 256 for integer weighted load comparison.
-            let weighted_load = assigned.saturating_mul(256) / weight;
-            let lat_key = if c.latency_us == 0 {
-                u32::MAX
-            } else {
-                c.latency_us
-            };
-            let key = (
-                weighted_load,
-                c.queued_bytes,
-                c.preferred_rank,
-                lat_key,
-                c.conn_id,
+
+            let mut best_idx = primary_idx;
+            let mut best_key = (
+                u64::MAX,
+                usize::MAX,
+                u32::MAX,
+                u8::MAX,
+                u32::MAX,
+                PeerConnId::nil(),
             );
-            if key < best_key {
-                best_key = key;
-                best_idx = i;
+            for (i, c) in candidates.iter().take(count).enumerate() {
+                if (eligible & (1_u16 << i)) == 0 {
+                    continue;
+                }
+                let weight = if min_nonzero_speed < u64::MAX && c.speed_bps > 0 {
+                    (c.speed_bps / min_nonzero_speed.max(1)).clamp(1, 8)
+                } else {
+                    1
+                };
+                // Scale by 256 for integer weighted load comparison over currently active flows.
+                let weighted_load = active_flows[i].saturating_mul(256) / weight;
+                let lat_bucket = if c.latency_us == 0 {
+                    u32::MAX
+                } else {
+                    c.latency_us / DIRECT_LATENCY_BUCKET_US
+                };
+                let lat_exact = if c.latency_us == 0 {
+                    u32::MAX
+                } else {
+                    c.latency_us
+                };
+                let key = (
+                    weighted_load,
+                    c.queued_bytes,
+                    lat_bucket,
+                    c.preferred_rank,
+                    lat_exact,
+                    c.conn_id,
+                );
+                if key < best_key {
+                    best_key = key;
+                    best_idx = i;
+                }
             }
-        }
-
-        let chosen = chosen_normalize(best_idx, count);
-        self.metrics_for(candidates[chosen].conn_id)
-            .assigned_flows
-            .fetch_add(1, Ordering::Relaxed);
+            chosen_normalize(best_idx, count)
+        };
 
         if flows.len() >= DIRECT_MAX_FLOWS_PER_SHARD {
             flows.pop_front();
@@ -1264,10 +1383,12 @@ mod tests {
 
     #[test]
     fn direct_multipath_spreads_flows_across_healthy_conns_and_keeps_each_flow_in_order() {
+        use crate::common::config::DirectParallelMode;
         let scheduler = DirectMultipathScheduler::new();
         let c1 = PeerConnId::new_v4();
         let c2 = PeerConnId::new_v4();
         let c3 = PeerConnId::new_v4();
+        let t0 = Instant::now();
 
         // Three healthy connections (QUIC + WSS + H2): single flow stays pinned to best conn.
         let healthy = [
@@ -1300,18 +1421,40 @@ mod tests {
             },
         ];
         for _ in 0..32 {
-            assert_eq!(scheduler.assign_flow(&healthy, 42), 0);
+            assert_eq!(
+                scheduler.assign_flow_at(&healthy, 42, DirectParallelMode::Auto, t0),
+                0
+            );
         }
 
-        // Additional concurrent flows spread across all 3 healthy connections.
+        // Off mode always stays on primary even with many concurrent flows.
+        for flow in 0..8_u64 {
+            assert_eq!(
+                scheduler.assign_flow_at(&healthy, 500 + flow, DirectParallelMode::Off, t0),
+                0
+            );
+        }
+
+        // Additional concurrent flows spread across all 3 healthy connections in auto & on.
         let mut counts = [0_usize; 3];
         for flow in 0..9_u64 {
-            let idx = scheduler.assign_flow(&healthy, 100 + flow);
+            let idx = scheduler.assign_flow_at(&healthy, 100 + flow, DirectParallelMode::Auto, t0);
             counts[idx] += 1;
             // Re-sending on the same flow stays strictly pinned.
-            assert_eq!(scheduler.assign_flow(&healthy, 100 + flow), idx);
+            assert_eq!(
+                scheduler.assign_flow_at(&healthy, 100 + flow, DirectParallelMode::Auto, t0),
+                idx
+            );
         }
         assert!(counts.iter().all(|&c| c >= 2), "counts={counts:?}");
+
+        // Once earlier flows go idle (>2s active window), a new single flow returns to primary
+        // instead of drifting onto secondary connections due to stale lifetime counters.
+        let after_idle = t0 + Duration::from_secs(3);
+        assert_eq!(
+            scheduler.assign_flow_at(&healthy, 7777, DirectParallelMode::Auto, after_idle),
+            0
+        );
 
         // Slow (>2x + 25ms) or saturated links are skipped in favor of healthy links.
         let asymmetric = [
@@ -1336,7 +1479,10 @@ mod tests {
             },
         ];
         for flow in 0..8_u64 {
-            assert_eq!(scheduler.assign_flow(&asymmetric, 900 + flow), 0);
+            assert_eq!(
+                scheduler.assign_flow_at(&asymmetric, 900 + flow, DirectParallelMode::On, t0),
+                0
+            );
         }
     }
 }

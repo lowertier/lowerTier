@@ -159,6 +159,8 @@ message FlagsInConfig {
   string h2_tcp_proxy = 83;
   // Select native QUIC TCP proxy streams: off, on, or auto.
   string quic_tcp_proxy = 84;
+  // Parallel direct-connection flow balancing across healthy transports: auto, on, or off.
+  string direct_parallel = 85;
 }
 
 enum RelayPolicy { hop = 0; latency = 1; goodput = 2; }

@@ -35,11 +35,29 @@ use super::env_parser;
 pub type Flags = crate::proto::common::FlagsInConfig;
 pub use crate::proto::common::flags_in_config::{P2pMode, TunMode};
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DirectParallelMode {
+    Auto,
+    On,
+    Off,
+}
+
+impl Flags {
+    pub fn direct_parallel_mode(&self) -> DirectParallelMode {
+        match self.direct_parallel.as_str() {
+            "on" => DirectParallelMode::On,
+            "off" => DirectParallelMode::Off,
+            _ => DirectParallelMode::Auto,
+        }
+    }
+}
+
 pub fn gen_default_flags() -> Flags {
     Flags {
         default_protocol: "quic".to_string(),
         h2_tcp_proxy: "off".to_string(),
         quic_tcp_proxy: "auto".to_string(),
+        direct_parallel: "auto".to_string(),
         enabled_protocols: Vec::new(),
         dev_name: "".to_string(),
         enable_ipv6: true,
@@ -130,6 +148,10 @@ pub fn validate_flags_with_network_secret(
     anyhow::ensure!(
         matches!(flags.quic_tcp_proxy.as_str(), "off" | "on" | "auto"),
         "transport.quic.tcp_proxy must be off, on, or auto"
+    );
+    anyhow::ensure!(
+        matches!(flags.direct_parallel.as_str(), "auto" | "on" | "off"),
+        "transport.parallel must be auto, on, or off"
     );
     anyhow::ensure!(
         flags

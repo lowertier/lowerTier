@@ -91,6 +91,36 @@ struct PacketFlowTest {
         require(result == 0, "The output callback failed.")
         require(replies == Array(packets.prefix(8)), "The output payload changed or lost ordering.")
         require(families == Array(protocols.prefix(8)), "The output address family changed.")
+
+        // Oversized (>1280) and malformed packets in both directions must drop cleanly without failing.
+        replies.removeAll()
+        families.removeAll()
+        var oversized = [UInt8](repeating: 0xAA, count: 1300)
+        oversized[0] = 0x45
+        let truncated = Data([0x45, 0x00, 0x00])
+        let validOne = packets[0]
+        let mixedOutput = [Data(oversized), truncated, validOne].map { $0 as NSData }
+        let mixedSlices = mixedOutput.map {
+            PacketSlice(data: $0.bytes.assumingMemoryBound(to: UInt8.self), length: $0.length)
+        }
+        let mixedResult = withExtendedLifetime(mixedOutput) {
+            mixedSlices.withUnsafeBufferPointer { CoreFixture.receiver!($0.baseAddress, $0.count, CoreFixture.context) }
+        }
+        require(mixedResult == 0, "Oversized/truncated output packets must not tear down the tunnel.")
+        require(replies == [validOne], "Valid packets alongside oversized output packets must still deliver.")
+        require(families == [NSNumber(value: AF_INET)], "Filtered output family mismatch.")
+
+        let countBefore = CoreFixture.input.count
+        bridge.send(
+            [Data(oversized), truncated, validOne],
+            protocols: [NSNumber(value: AF_INET), NSNumber(value: AF_INET), NSNumber(value: AF_INET)]
+        ) { complete.signal() }
+        require(complete.wait(timeout: .now() + 3) == .success, "Filtered input batch did not complete.")
+        CoreFixture.lock.lock()
+        require(CoreFixture.input.count == countBefore + 1, "Oversized/truncated input packets were not filtered.")
+        require(CoreFixture.input.last == validOne, "Valid input packet did not pass through.")
+        CoreFixture.lock.unlock()
+
         CoreFixture.lock.lock()
         CoreFixture.blocked = true
         CoreFixture.lock.unlock()
@@ -99,6 +129,6 @@ struct PacketFlowTest {
         bridge.stop { stopped.signal() }
         require(stopped.wait(timeout: .now() + 3) == .success, "Stopping did not cancel blocked input.")
         require(complete.wait(timeout: .now() + 0.1) == .timedOut, "Stopped input resumed the OS read loop.")
-        print("PASS: 256 ordered input packets, bounded batches, IPv4/IPv6 output, borrowed pointer lifetime, and stop cancellation.")
+        print("PASS: 256 ordered input packets, bounded batches, IPv4/IPv6 output, oversized drop, borrowed pointer lifetime, and stop cancellation.")
     }
 }

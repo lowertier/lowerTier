@@ -1,4 +1,5 @@
 use super::*;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 use crate::tunnel::common::ensure_local_allowed_on_interface;
 use network_interface::{NetworkInterface, NetworkInterfaceConfig as _};
 
@@ -94,6 +95,7 @@ impl QuicMigrationPolicy {
         state.pending_interface = None;
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(super) fn record_source_selection(&self, source: IpAddr) {
         self.validation.lock().source = Some(source);
     }
@@ -175,6 +177,7 @@ fn find_source_interface(
         .find(|interface| interface.addr.iter().any(|entry| entry.ip() == address))
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn local_allowed(
     policy: &UnderlayPolicy,
     local: SocketAddr,

@@ -357,68 +357,62 @@ impl TcpDialer {
         Fut: Future<Output = Result<Box<dyn Tunnel>, TunnelError>> + Send,
     {
         let cache_key = self.winner_key(remote);
+        // Prefer a recently winning source, otherwise give sources[0] (OS default-route
+        // address) a Happy-Eyeballs head start so secondary NICs (e.g. Wi-Fi or backup
+        // PPPoE) do not steal connections unless the primary stalls or fails.
         let preferred_idx = self
             .cached_source_winner(cache_key)
-            .and_then(|winner| sources.iter().position(|&source| source == winner));
+            .and_then(|winner| sources.iter().position(|&source| source == winner))
+            .unwrap_or(0);
         let dial_source = |source: SocketAddr| async move {
             let tunnel = self.connect_from(remote, Some(source), handshake).await?;
             Ok::<_, TunnelError>((source, tunnel))
         };
 
-        if let Some(preferred_idx) = preferred_idx {
-            let preferred = sources[preferred_idx];
-            let mut attempts = FuturesUnordered::new();
-            attempts.push(dial_source(preferred));
+        let preferred = sources[preferred_idx];
+        let mut attempts = FuturesUnordered::new();
+        attempts.push(dial_source(preferred));
 
-            let head_start = tokio::time::sleep(self.winner_head_start);
-            tokio::pin!(head_start);
+        let head_start = tokio::time::sleep(self.winner_head_start);
+        tokio::pin!(head_start);
 
-            let mut preferred_error = None;
-            tokio::select! {
-                biased;
-                attempt = attempts.next() => {
-                    match attempt {
-                        Some(Ok((source, tunnel))) => {
-                            self.record_source_winner(cache_key, source);
-                            return Ok(tunnel);
-                        }
-                        Some(Err(error)) => {
-                            self.clear_source_winner(cache_key, preferred);
-                            preferred_error = Some(error);
-                        }
-                        None => {}
+        let mut preferred_error = None;
+        tokio::select! {
+            biased;
+            attempt = attempts.next() => {
+                match attempt {
+                    Some(Ok((source, tunnel))) => {
+                        self.record_source_winner(cache_key, source);
+                        return Ok(tunnel);
                     }
+                    Some(Err(error)) => {
+                        self.clear_source_winner(cache_key, preferred);
+                        preferred_error = Some(error);
+                    }
+                    None => {}
                 }
-                () = &mut head_start => {}
             }
+            () = &mut head_start => {}
+        }
 
-            for (index, source) in sources.iter().copied().enumerate() {
-                if index == preferred_idx {
-                    continue;
-                }
-                attempts.push(dial_source(source));
+        for (index, source) in sources.iter().copied().enumerate() {
+            if index == preferred_idx {
+                continue;
             }
+            attempts.push(dial_source(source));
+        }
 
-            match wait_for_connect_futures(attempts).await {
-                Ok((winning_source, tunnel)) => {
-                    self.record_source_winner(cache_key, winning_source);
-                    Ok(tunnel)
-                }
-                Err(error) => {
-                    self.clear_source_winner(cache_key, preferred);
-                    Err(preferred_error
-                        .filter(|_| matches!(error, TunnelError::Shutdown))
-                        .unwrap_or(error))
-                }
+        match wait_for_connect_futures(attempts).await {
+            Ok((winning_source, tunnel)) => {
+                self.record_source_winner(cache_key, winning_source);
+                Ok(tunnel)
             }
-        } else {
-            let attempts = FuturesUnordered::new();
-            for source in sources.iter().copied() {
-                attempts.push(dial_source(source));
+            Err(error) => {
+                self.clear_source_winner(cache_key, preferred);
+                Err(preferred_error
+                    .filter(|_| matches!(error, TunnelError::Shutdown))
+                    .unwrap_or(error))
             }
-            let (winning_source, tunnel) = wait_for_connect_futures(attempts).await?;
-            self.record_source_winner(cache_key, winning_source);
-            Ok(tunnel)
         }
     }
 
@@ -710,6 +704,36 @@ mod tests {
         assert_eq!(cache.get(key3, base + Duration::from_secs(35)), Some(src3));
         cache.clear_if_matches(key3, src3);
         assert_eq!(cache.get(key3, base + Duration::from_secs(35)), None);
+    }
+
+    #[tokio::test]
+    async fn default_primary_source_gets_head_start_before_secondary() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let remote = listener.local_addr().unwrap();
+        let primary = reserve_unused_loopback_addr();
+        let secondary = reserve_unused_loopback_addr();
+        let dialer = isolated_dialer(
+            vec![primary, secondary],
+            remote,
+            Duration::from_secs(60),
+            Duration::from_millis(200),
+        );
+        let url: url::Url = "h2://unresolved.invalid".parse().unwrap();
+        let attempts = AtomicUsize::new(0);
+        let tunnel = dialer
+            .connect(&url, |stream| {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                let local = stream.local_addr().unwrap();
+                assert_eq!(local, primary);
+                async move { Ok(crate::tunnel::ring::create_ring_tunnel_pair().0) }
+            })
+            .await;
+        assert!(tunnel.is_ok(), "{tunnel:?}");
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            dialer.cached_source_winner(dialer.winner_key(remote)),
+            Some(primary)
+        );
     }
 
     #[test]

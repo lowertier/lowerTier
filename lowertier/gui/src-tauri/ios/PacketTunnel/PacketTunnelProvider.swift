@@ -6,6 +6,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var bridge: PacketBridge?
     private var instanceName: String?
     private var instanceID: String?
+    private var pathObserver: NSKeyValueObservation?
     private var generation = 0
     private var starting: ((Error?) -> Void)?
 
@@ -53,13 +54,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     ipv6.includedRoutes = [NEIPv6Route(destinationAddress: network, networkPrefixLength: NSNumber(value: prefix))]
                     settings.ipv6Settings = ipv6
                 }
-                settings.mtu = 1280
+                let mtu = prepared["mtu"] as? Int ?? 1280
+                settings.mtu = NSNumber(value: mtu)
                 self.setTunnelNetworkSettings(settings) { error in
                     self.work.async {
                         guard generation == self.generation else { return }
                         do {
                             if let error { throw error }
                             let bridge = PacketBridge(
+                                mtu: mtu,
                                 deliver: { [weak provider = self] packets, protocols in
                                     provider?.packetFlow.writePackets(packets, withProtocols: protocols) ?? false
                                 },
@@ -69,6 +72,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                             guard config.withCString({ run_network_instance($0) }) == 0 else { throw self.coreError() }
                             self.instanceName = name
                             self.instanceID = id
+                            self.startPathObservation(generation: generation)
                             self.waitUntilReady(bridge, generation: generation, deadline: Date().addingTimeInterval(20))
                         } catch { self.fail(error, generation: generation) }
                     }
@@ -126,8 +130,32 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
     }
 
+    private func startPathObservation(generation: Int) {
+        pathObserver?.invalidate()
+        pathObserver = observe(\.defaultPath, options: [.old, .new]) { [weak self] provider, _ in
+            guard let self else { return }
+            let status = provider.defaultPath?.status
+            self.work.async {
+                guard generation == self.generation, self.bridge != nil else { return }
+                switch status {
+                case .unsatisfied, .satisfiable, .invalid:
+                    self.reasserting = true
+                case .satisfied:
+                    if self.reasserting {
+                        self.reasserting = false
+                    }
+                default:
+                    break
+                }
+            }
+        }
+    }
+
     private func cleanup(_ completion: @escaping () -> Void) {
         generation += 1
+        pathObserver?.invalidate()
+        pathObserver = nil
+        reasserting = false
         bridge?.stop {}
         bridge = nil
         if let name = instanceName {
@@ -139,6 +167,21 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         instanceName = nil
         instanceID = nil
         completion()
+    }
+
+    override func sleep(completionHandler: @escaping () -> Void) {
+        work.async {
+            completionHandler()
+        }
+    }
+
+    override func wake() {
+        work.async {
+            guard self.bridge != nil else { return }
+            if self.defaultPath?.status == .satisfied && self.reasserting {
+                self.reasserting = false
+            }
+        }
     }
 
     override func stopTunnel(with reason: NEProviderStopReason, completionHandler: @escaping () -> Void) {

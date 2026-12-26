@@ -80,6 +80,17 @@ fn allowed_interface_ips(
     (ipv4, ipv6)
 }
 
+fn prioritize_default_source<T: Ord>(addrs: &mut Vec<T>, default: Option<T>) {
+    addrs.sort_unstable();
+    addrs.dedup();
+    if let Some(primary) = default {
+        if let Some(pos) = addrs.iter().position(|addr| *addr == primary) {
+            addrs.remove(pos);
+        }
+        addrs.insert(0, primary);
+    }
+}
+
 fn fallback_source_allowed(
     addr: IpAddr,
     interfaces: &[NetworkInterface],
@@ -515,29 +526,30 @@ impl IPCollector {
 
         let ipv4_interfaces = Self::collect_interfaces(net_ns.clone(), true).await;
         let all_interfaces = Self::collect_interfaces(net_ns.clone(), false).await;
-        let (ipv4, _) = allowed_interface_ips(&ipv4_interfaces, &policy);
-        let (_, ipv6) = allowed_interface_ips(&all_interfaces, &policy);
-        ret.interface_ipv4s = ipv4.into_iter().map(Into::into).collect();
-        ret.interface_ipv6s = ipv6.into_iter().map(Into::into).collect();
+        let (mut ipv4, _) = allowed_interface_ips(&ipv4_interfaces, &policy);
+        let (_, mut ipv6) = allowed_interface_ips(&all_interfaces, &policy);
 
         let _g = net_ns.guard();
-        if let Ok(v4_addr) = local_ipv4().await {
-            tracing::trace!("got local ipv4: {}", v4_addr);
-            if fallback_source_allowed(v4_addr.into(), &all_interfaces, &policy)
-                && !ret.interface_ipv4s.contains(&v4_addr.into())
-            {
-                ret.interface_ipv4s.push(v4_addr.into());
+        let default_v4 = match local_ipv4().await {
+            Ok(v4_addr) => {
+                tracing::trace!("got local ipv4: {}", v4_addr);
+                fallback_source_allowed(v4_addr.into(), &all_interfaces, &policy).then_some(v4_addr)
             }
-        }
+            Err(_) => None,
+        };
+        prioritize_default_source(&mut ipv4, default_v4);
 
-        if let Ok(v6_addr) = local_ipv6().await {
-            tracing::trace!("got local ipv6: {}", v6_addr);
-            if fallback_source_allowed(v6_addr.into(), &all_interfaces, &policy)
-                && !ret.interface_ipv6s.contains(&v6_addr.into())
-            {
-                ret.interface_ipv6s.push(v6_addr.into());
+        let default_v6 = match local_ipv6().await {
+            Ok(v6_addr) => {
+                tracing::trace!("got local ipv6: {}", v6_addr);
+                fallback_source_allowed(v6_addr.into(), &all_interfaces, &policy).then_some(v6_addr)
             }
-        }
+            Err(_) => None,
+        };
+        prioritize_default_source(&mut ipv6, default_v6);
+
+        ret.interface_ipv4s = ipv4.into_iter().map(Into::into).collect();
+        ret.interface_ipv6s = ipv6.into_iter().map(Into::into).collect();
 
         ret
     }
@@ -602,6 +614,37 @@ mod tests {
         let policy =
             UnderlayPolicy::new(&["pppoe-wan".to_owned(), "tailscale0".to_owned()], &[]).unwrap();
         assert!(allowed_interface_ips(&interfaces, &policy).0.is_empty());
+    }
+
+    #[test]
+    fn default_route_source_is_ordered_first_ahead_of_secondary_nics() {
+        let mut mac_nics = vec![
+            Ipv4Addr::new(172, 25, 3, 114), // Wi-Fi
+            Ipv4Addr::new(172, 25, 3, 118), // Gigabit Ethernet (default route)
+        ];
+        prioritize_default_source(&mut mac_nics, Some(Ipv4Addr::new(172, 25, 3, 118)));
+        assert_eq!(
+            mac_nics,
+            vec![
+                Ipv4Addr::new(172, 25, 3, 118),
+                Ipv4Addr::new(172, 25, 3, 114),
+            ]
+        );
+
+        let mut router_nics = vec![
+            Ipv4Addr::new(58, 147, 224, 220), // secondary PPPoE
+            Ipv4Addr::new(192, 168, 64, 23),  // primary wan0 (default route)
+            Ipv4Addr::new(172, 16, 0, 2),
+        ];
+        prioritize_default_source(&mut router_nics, Some(Ipv4Addr::new(192, 168, 64, 23)));
+        assert_eq!(
+            router_nics,
+            vec![
+                Ipv4Addr::new(192, 168, 64, 23),
+                Ipv4Addr::new(58, 147, 224, 220),
+                Ipv4Addr::new(172, 16, 0, 2),
+            ]
+        );
     }
 
     fn iface(name: &str, ips: &[&str]) -> NetworkInterface {

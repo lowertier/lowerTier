@@ -11,10 +11,17 @@ pub(crate) static INSTANCE_MANAGER: once_cell::sync::Lazy<Arc<NetworkInstanceMan
     once_cell::sync::Lazy::new(|| Arc::new(NetworkInstanceManager::new()));
 pub(crate) static ASYNC_RUNTIME: once_cell::sync::Lazy<Runtime> =
     once_cell::sync::Lazy::new(|| {
-        Builder::new_multi_thread()
-            .enable_all()
-            .build()
-            .expect("tokio runtime for lowertier-ffi")
+        let mut builder = Builder::new_multi_thread();
+        builder.enable_all();
+        #[cfg(target_os = "ios")]
+        {
+            // Stay safely inside iOS Network Extension's 50 MiB Jetsam memory limit.
+            builder
+                .worker_threads(1)
+                .max_blocking_threads(2)
+                .thread_keep_alive(std::time::Duration::from_secs(5));
+        }
+        builder.build().expect("tokio runtime for lowertier-ffi")
     });
 pub(crate) static INSTANCE_MUTATION_LOCK: once_cell::sync::Lazy<Mutex<()>> =
     once_cell::sync::Lazy::new(|| Mutex::new(()));
