@@ -114,7 +114,7 @@ test("disambiguatePeerNames qualifies dual-instance same-hostname peers without 
       { id: 104, alias: "", hostname: "peer-1.example", address: "192.0.2.14" },
       { id: 101, alias: "", hostname: "peer-1.example", address: "192.0.2.11" },
     ],
-    "jpaws",
+    "peer-3.example",
   );
   assert.equal(remoteNames.get(104), "peer-1.example (192.0.2.14)");
   assert.equal(remoteNames.get(101), "peer-1.example (192.0.2.11)");

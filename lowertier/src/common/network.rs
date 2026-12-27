@@ -873,7 +873,7 @@ mod tests {
         let mut router_nics = vec![
             Ipv4Addr::new(192, 0, 2, 20), // secondary PPPoE
             Ipv4Addr::new(203, 0, 113, 23),  // primary wan0 (default route)
-            Ipv4Addr::new(172, 16, 0, 2),
+            Ipv4Addr::new(198, 51, 100, 2),
         ];
         prioritize_default_source(&mut router_nics, Some(Ipv4Addr::new(203, 0, 113, 23)));
         assert_eq!(
@@ -881,7 +881,7 @@ mod tests {
             vec![
                 Ipv4Addr::new(203, 0, 113, 23),
                 Ipv4Addr::new(192, 0, 2, 20),
-                Ipv4Addr::new(172, 16, 0, 2),
+                Ipv4Addr::new(198, 51, 100, 2),
             ]
         );
     }

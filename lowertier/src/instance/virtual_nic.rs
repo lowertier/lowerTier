@@ -875,7 +875,7 @@ impl VirtualNic {
 
             #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
             return Err(anyhow::anyhow!(
-                "the automatic Ethernet adapter is supported only on Linux and FreeBSD"
+                "the Ethernet adapter is supported only on Linux and FreeBSD"
             )
             .into());
         } else {
@@ -974,7 +974,7 @@ impl VirtualNic {
         let adapter = self.global_ctx.interface_adapter;
         if adapter.uses_native_ethernet() {
             return Err(anyhow::anyhow!(
-                "the automatic Ethernet adapter is not supported by mobile virtual NICs"
+                "the Ethernet adapter is not supported by mobile virtual NICs"
             )
             .into());
         }
@@ -2377,11 +2377,10 @@ mod tests {
 
     #[test]
     fn automatic_adapter_and_bridge_mtu_preserve_lan_frames() {
-        let adapter = super::InterfaceAdapter::automatic();
-        let native_ethernet = cfg!(any(target_os = "linux", target_os = "freebsd"));
-
-        assert_eq!(adapter.uses_native_ethernet(), native_ethernet);
-        assert_eq!(VirtualNic::needs_tap_edge_adapter(adapter), native_ethernet);
+        let adapter = super::InterfaceAdapter::resolve("auto", false, true);
+        assert!(!VirtualNic::needs_tap_edge_adapter(adapter));
+        let bridge = super::InterfaceAdapter::resolve("auto", true, true);
+        assert!(VirtualNic::needs_tap_edge_adapter(bridge));
         {
             use crate::common::config::InterfaceAdapter;
             let mut flags = crate::common::config::gen_default_flags();

@@ -100,7 +100,13 @@ def main() -> None:
     for fn, args in calls(body):
         if fn == "opt":
             path, kind, _map, apply, default, doc = args
-            rows.append((unquote(path), kind_text(kind), unquote(default), APPLY[apply], unquote(doc)))
+            # The built-in SNI list lives in control_config.rs. Refer to the
+            # policy by name instead of publishing its entries as examples.
+            if default == "crate::common::control_config::DEFAULT_PASSTHROUGH_WHITELIST_TEXT":
+                value = "built-in whitelist"
+            else:
+                value = unquote(default)
+            rows.append((unquote(path), kind_text(kind), value, APPLY[apply], unquote(doc)))
         else:
             path, _map, apply, doc = args
             rows.append((unquote(path), "secret", "", APPLY[apply], unquote(doc)))

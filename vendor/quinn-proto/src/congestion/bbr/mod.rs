@@ -1318,7 +1318,7 @@ mod tests {
         config.initial_window(38_400);
         let mut controller = Bbr::new(Arc::new(config), MTU);
 
-        // Simulate two low-RTT Linux peers: jitter-low min_rtt = 1.1 ms, actual turnaround
+        // Simulate a low-latency path: jitter-low min_rtt = 1.1 ms, actual turnaround
         // (with 1 ms delayed-ACK / host scheduling) = 2.2 ms, starting at 200 Mbps (25 MB/s).
         let min_rtt = Duration::from_micros(1_100);
         let actual_rtt = Duration::from_micros(2_200);

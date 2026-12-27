@@ -63,6 +63,7 @@ Secrets are redacted in all output.
 | `network.secret_file` | path |  | instance restart | File that holds network.secret. |
 | `network.credential` | secret |  | instance restart | Signed credential bundle. Replaces network.secret. |
 | `network.credential_file` | path |  | instance restart | Store for credentials issued by this node. |
+| `network.interface_mode` | `auto` \| `tun` \| `tap` | `auto` | instance restart | Auto uses routed IP (TUN). Linux and FreeBSD use TAP for bridging or explicit tap. |
 | `network.cipher` | `chacha20-poly1305` \| `aes-gcm` \| `aes-256-gcm` | `chacha20-poly1305` | instance restart | Data cipher. Peers must agree. |
 
 ## `[address]`
@@ -70,8 +71,8 @@ Secrets are redacted in all output.
 | Option | Type | Default | Applies | What it does |
 | --- | --- | --- | --- | --- |
 | `address.ipv4` | string |  | instance restart | Virtual IPv4 address with prefix, for example 10.44.0.1/24. |
-| `address.ipv6` | string |  | instance restart | Virtual IPv6 address with prefix. |
-| `address.dhcp` | bool | `false` | instance restart | Choose a free virtual IPv4 address automatically. |
+| `address.ipv6` | string |  | instance restart | Virtual IPv6 address with prefix, "auto" for automatic intra-mesh ULA, or "off" to disable. |
+| `address.dhcp` | bool | `false` | instance restart | Assign virtual IPv4 and IPv6 addresses automatically when not set explicitly. |
 | `address.accept_delegated` | bool | `false` | live | Accept delegated IPv4/IPv6 addresses and prefixes from peers advertising [[delegate]] pools. |
 
 ## `[tun]`
@@ -90,6 +91,7 @@ Secrets are redacted in all output.
 | --- | --- | --- | --- | --- |
 | `transport.protocols` | list of strings |  | instance restart | Allowed transports: quic, h2, wss. Empty allows all. |
 | `transport.prefer` | `quic` \| `h2` \| `wss` | `quic` | instance restart | Initial transport priority. Measured connection quality takes precedence after setup. |
+| `transport.parallel` | `auto` \| `on` \| `off` | `auto` | live | Direct multi-connection flow balancing: auto stays on the single best connection while clean and spreads new flows onto healthy secondary connections only under queue pressure; on always balances concurrent flows across healthy connections; off uses one connection per peer. |
 | `transport.listen` | list of strings |  | instance restart | Listener URLs, for example quic://0.0.0.0:11012. |
 | `transport.advertise` | list of strings |  | instance restart | Public listener URLs announced to peers, for port mappings. |
 | `transport.h2.tcp_proxy` | `off` \| `on` \| `auto` | `off` | live | Native H2 TCP proxy streams. off uses packets; on requires streams in the supported scope; auto permits safe fallback. Applies to new flows. |
@@ -166,12 +168,16 @@ Secrets are redacted in all output.
 | `camouflage.wss_path` | string | `/ws` | new connections | WebSocket path. |
 | `camouflage.http_host` | string |  | new connections | HTTP authority for H2 and WSS. |
 | `camouflage.trusted_proxy_cidrs` | list of strings |  | new connections | Reverse proxies trusted for client addresses. |
+| `camouflage.passthrough.mode` | `off` \| `whitelist` \| `all` | `off` | new connections | Zero-copy SNI passthrough for real local TLS/QUIC servers on shared ports (e.g. 443): off disables passthrough; whitelist forwards only matching SNI domains; all forwards every non-VPN SNI. |
+| `camouflage.passthrough.tcp` | string |  | new connections | Real local TCP/TLS server address (host:port, e.g. 127.0.0.1:8443) for zero-copy SNI passthrough on H2/WSS listeners. |
+| `camouflage.passthrough.udp` | string |  | new connections | Real local UDP/QUIC server address (host:port, e.g. 127.0.0.1:8443) for direct inline SNI passthrough on QUIC listeners. |
+| `camouflage.passthrough.whitelist` | list of strings | `built-in whitelist` | new connections | Allowed SNI domains in whitelist mode (one per line; supports exact names and *.domain wildcards). |
 
 ## `[limits]`
 
 | Option | Type | Default | Applies | What it does |
 | --- | --- | --- | --- | --- |
-| `limits.memory_bytes` | size |  | process restart | Process memory budget. Default: RAM/16, 64MiB to 1GiB. |
+| `limits.memory_bytes` | size |  | process restart | Process memory budget. Default: RAM/16, 16MiB to 1GiB. |
 | `limits.receive_bps` | bit/s |  | live | Instance receive limit. Unlimited when absent. |
 | `limits.max_direct_peers` | integer | `32` | live | Maximum direct mesh peers kept open before relying on on-demand/relay links (0 for unlimited). |
 
@@ -182,7 +188,7 @@ Secrets are redacted in all output.
 | `l2.fdb_capacity` | integer | `16384` | instance restart | Forwarding database entries. |
 | `l2.fdb_age` | duration | `300` | instance restart | Forwarding database entry lifetime. |
 | `l2.flood_bytes_per_second` | size | `64MiB` | instance restart | Unknown-unicast, broadcast, and multicast budget per second. 0 disables. |
-| `l2.bridge` | bool | `false` | instance restart | Accept complete Ethernet frames from this admin node. |
+| `l2.bridge` | bool | `false` | instance restart | Enable Ethernet bridging on Linux and FreeBSD. Requires auto or tap and bridge authorization. |
 | `l2.max_macs_per_peer` | integer | `256` | instance restart | MAC addresses each peer may own. 0 disables the limit. |
 | `l2.mac_move_hold` | duration | `5` | instance restart | Hold time before a MAC may move to another peer. |
 | `l2.vlans` | list of integers |  | instance restart | Allowed VLAN IDs. Empty allows all; 0 means untagged. |

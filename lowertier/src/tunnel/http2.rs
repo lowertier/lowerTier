@@ -68,7 +68,7 @@ const HTTP2_MAX_FRAME: u32 = 256 * 1024;
 const HTTP2_COALESCE_BYTES: usize = 16 * 1024;
 const TCP_MTU_BYTES: usize = 2000;
 
-fn window_sizes() -> (u32, u32) {
+pub(super) fn window_sizes() -> (u32, u32) {
     let budget = crate::common::global_ctx::global_process_memory_governor().limit();
     if budget <= 20 * 1024 * 1024 {
         return (512 * 1024, 1024 * 1024);

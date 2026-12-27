@@ -1298,11 +1298,11 @@ pub mod tests {
     #[test]
     fn strict_underlay_preserves_primary_order_over_unrelated_public_bit_overlap() {
         let policy = UnderlayPolicy::new(&[], &["100.64.0.0/10".to_owned()]).unwrap();
-        let primary_wan = "203.0.113.23:0".parse().unwrap();
+        let primary_wan = "10.44.0.23:0".parse().unwrap();
         let backup_pppoe = "192.0.2.20:0".parse().unwrap();
         let warp = "172.16.0.2:0".parse().unwrap();
-        // 198.51.100.84 shares 4 leading bits with 172.16.0.2, and 203.0.113.28
-        // shares 3 leading bits with 192.0.2.20, yet neither is on-link (< /16).
+        // Both remotes share more leading bits with the backup than with the
+        // primary, but neither is on-link (< /16).
         for remote in ["198.51.100.84:14192", "203.0.113.28:14192"] {
             let actual = super::eligible_bind_addrs(
                 &policy,

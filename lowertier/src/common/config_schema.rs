@@ -403,7 +403,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         To("flags.interface_mode"),
         Restart,
         "auto",
-        "Linux kernel interface. Auto retains TAP. Use tun for routed IP only.",
+        "Auto uses routed IP (TUN). Linux and FreeBSD use TAP for bridging or explicit tap.",
     ),
     opt(
         "network.cipher",
@@ -905,7 +905,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         Same,
         NewConnections,
         crate::common::control_config::DEFAULT_PASSTHROUGH_WHITELIST_TEXT,
-        "Allowed SNI domains in whitelist mode (one per line; supports exact names and *.domain wildcards such as *.paypal.com).",
+        "Allowed SNI domains in whitelist mode (one per line; supports exact names and *.domain wildcards).",
     ),
     opt(
         "limits.memory_bytes",
@@ -961,7 +961,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         To("flags.enable_bridge"),
         Restart,
         "false",
-        "Accept complete Ethernet frames from this admin node.",
+        "Enable Ethernet bridging on Linux and FreeBSD. Requires auto or tap and bridge authorization.",
     ),
     opt(
         "l2.max_macs_per_peer",

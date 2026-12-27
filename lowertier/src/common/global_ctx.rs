@@ -1929,7 +1929,9 @@ pub mod tests {
     fn linux_interface_mode_drives_advertised_capabilities() {
         let mut flags = crate::common::config::gen_default_flags();
         for (config, env, ethernet) in [
-            ("auto", None, true),
+            ("auto", None, false),
+            ("tap", None, true),
+            ("auto", Some("tap"), true),
             ("tap", Some("tun"), false),
             ("tun", Some("tap"), true),
             ("tun", None, false),

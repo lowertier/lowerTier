@@ -302,8 +302,8 @@ pub enum InterfaceAdapter {
 }
 
 impl InterfaceAdapter {
-    pub fn automatic() -> Self {
-        if cfg!(any(target_os = "linux", target_os = "freebsd")) {
+    pub(crate) fn resolve(mode: &str, bridge: bool, supports_tap: bool) -> Self {
+        if supports_tap && (mode == "tap" || (mode == "auto" && bridge)) {
             Self::Tap
         } else {
             Self::Tun
@@ -338,11 +338,11 @@ impl InterfaceAdapter {
     #[cfg(any(target_os = "linux", test))]
     pub(crate) fn linux(flags: &Flags, mode: Option<&str>) -> anyhow::Result<Self> {
         Self::validate_override(flags, mode)?;
-        match mode.unwrap_or(&flags.interface_mode) {
-            "tun" => Ok(Self::Tun),
-            "auto" | "tap" => Ok(Self::Tap),
-            _ => anyhow::bail!("invalid network.interface_mode"),
-        }
+        Ok(Self::resolve(
+            mode.unwrap_or(&flags.interface_mode),
+            flags.enable_bridge,
+            true,
+        ))
     }
 
     pub(crate) fn for_startup(_flags: &Flags) -> Self {
@@ -353,7 +353,11 @@ impl InterfaceAdapter {
         )
         .expect("validated interface mode");
         #[cfg(not(target_os = "linux"))]
-        Self::automatic()
+        Self::resolve(
+            &_flags.interface_mode,
+            _flags.enable_bridge,
+            cfg!(target_os = "freebsd"),
+        )
     }
 
     pub fn uses_native_ethernet(self) -> bool {
@@ -2755,10 +2759,14 @@ socket_mark = 66
     }
 
     fn automatic_adapter_uses_the_platform_capability() {
-        assert_eq!(
-            InterfaceAdapter::automatic().uses_native_ethernet(),
-            cfg!(any(target_os = "linux", target_os = "freebsd"))
-        );
+        use InterfaceAdapter::{Tap, Tun};
+        for supported in [false, true] {
+            let ethernet = if supported { Tap } else { Tun };
+            assert_eq!(InterfaceAdapter::resolve("auto", false, supported), Tun);
+            assert_eq!(InterfaceAdapter::resolve("auto", true, supported), ethernet);
+            assert_eq!(InterfaceAdapter::resolve("tap", false, supported), ethernet);
+            assert_eq!(InterfaceAdapter::resolve("tun", false, supported), Tun);
+        }
     }
 
     fn rejects_removed_transport_schemes() {

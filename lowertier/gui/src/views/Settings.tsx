@@ -17,7 +17,8 @@ export const PAGE_TITLES = SETTINGS_PAGE_TITLES;
 // Curated sections per page. "All options" lists the full registry.
 const LAYOUT: Record<Exclude<Page, "advanced">, [string, string[]][]> = {
   general: [
-    ["This machine", ["node.hostname", "address.dhcp", "address.ipv4", "address.ipv6", "tun.mode", "tun.mtu"]],
+    ["This machine", ["node.hostname", "address.dhcp", "address.ipv4", "address.ipv6"]],
+    ["Virtual interface", ["tun.mode", "network.interface_mode", "l2.bridge", "tun.mtu"]],
     ["Network", ["network.name", "dns.accept", "dns.zone"]],
     ["Logs", ["log.console"]],
   ],
@@ -48,6 +49,8 @@ const LABELS: Record<string, string> = {
   "address.ipv4": "IPv4 address",
   "address.ipv6": "IPv6 address",
   "tun.mode": "Interface",
+  "network.interface_mode": "Packet mode",
+  "l2.bridge": "Ethernet bridging",
   "tun.mtu": "MTU",
   "network.name": "Network name",
   "dns.accept": "Accept DNS",

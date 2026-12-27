@@ -1244,8 +1244,10 @@ mod tests {
                     let mut stalled = incoming.recv().await.unwrap().accept().await.unwrap();
                     let filled = filled.clone();
                     writers.push(tokio::spawn(async move {
+                        // Fill the configured stream window before testing backpressure.
+                        let window = crate::tunnel::http2::window_sizes().0 as usize;
                         stalled
-                            .write_all(&vec![0x5a; 2 * 1024 * 1024])
+                            .write_all(&vec![0x5a; window])
                             .await
                             .unwrap();
                         stalled.flush().await.unwrap();
