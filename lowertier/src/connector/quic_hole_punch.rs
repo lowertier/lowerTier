@@ -931,12 +931,12 @@ mod tests {
                         } else if source == client_stun_addr {
                             server_mapping.send_to(&buffer[..n], server_addr).await.unwrap();
                         } else {
-                            // Hattori contacted the STUN port. Its filter rejects the new port.
+                            // The remote peer contacted the STUN port. Its filter rejects the new port.
                             blocked_count.fetch_add(1, Ordering::Relaxed);
                         }
                     }
                     packet = client_stun_mapping.recv_from(&mut stale_buffer) => {
-                        // The mapping for the rendezvous server cannot admit Hattori packets.
+                        // The mapping for the rendezvous server cannot admit peer packets.
                         assert_eq!(packet.unwrap().1, server_addr);
                     }
                     packet = client_peer_mapping.recv_from(&mut peer_buffer) => {
