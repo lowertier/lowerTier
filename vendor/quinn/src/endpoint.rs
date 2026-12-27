@@ -792,6 +792,31 @@ impl ReceiveBuffer {
         proto::ReceiveSlot::new(stride + stride.saturating_mul(8).min(32 * 1024))
     }
 
+    // An ordinary packet can be followed immediately by a full GRO train.
+    // Keep that entire writable suffix, amortizing its initialization over
+    // three strides of ordinary traffic. Limit extra storage to eight hot
+    // slots (active and retired combined), each at most 384 KiB.
+    fn rolling_size(&self, len: usize, stride: usize) -> usize {
+        if len > stride || len > 2048 || self.stride <= 32 * 1024 {
+            return 0;
+        }
+        let target = self.stride.saturating_mul(4).min(384 * 1024);
+        if target <= self.stride + 32 * 1024 {
+            return 0;
+        }
+        let large = self
+            .storage
+            .iter()
+            .chain(&self.retired)
+            .filter(|slot| slot.allocation_size() >= target)
+            .count();
+        if large < 8 {
+            target
+        } else {
+            0
+        }
+    }
+
     fn slots(&self) -> usize {
         self.storage.len()
     }
@@ -809,17 +834,22 @@ impl ReceiveBuffer {
 
         // Only probe a bounded number of retired allocations per message.
         // A slow application can pin at most one extra set of socket slots.
+        let rolling = self.rolling_size(len, stride);
         let mut replacement = None;
         for _ in 0..self.retired.len().min(2) {
             let mut candidate = self.retired.pop_front().unwrap();
-            if candidate.reclaim() {
+            if candidate.reclaim_for(rolling) {
                 replacement = Some(candidate);
                 break;
             }
             self.retired.push_back(candidate);
         }
         if replacement.is_none() && self.retired.len() < self.storage.len() {
-            replacement = Some(Self::slot(self.stride));
+            replacement = Some(if rolling == 0 {
+                Self::slot(self.stride)
+            } else {
+                proto::ReceiveSlot::new(rolling)
+            });
         }
         let Some(next) = replacement else {
             return self.storage[index].segments(len, stride, true);
@@ -1064,6 +1094,45 @@ mod tests {
             assert!(buffer.storage[0].remaining() >= buffer.stride);
         }
         assert!(buffer.retired.is_empty());
+    }
+
+    #[test]
+    fn ordinary_traffic_amortizes_initialization_and_still_accepts_full_gro() {
+        let mut buffer = ReceiveBuffer::new(1500, 64);
+        let mut initialized = 0;
+        for _ in 0..4096 {
+            let before = buffer.storage[0].writable().as_ptr();
+            drop(buffer.segments(0, 1342, 1342));
+            let slot = &mut buffer.storage[0];
+            if slot.writable().as_ptr() != before.wrapping_add(1342) {
+                initialized += slot.remaining();
+            }
+            assert!(slot.remaining() >= buffer.stride);
+        }
+        assert!(initialized < 4096 * 1342 * 14 / 10);
+        assert_eq!(buffer.segments(0, 96_000, 1500).count(), 64);
+    }
+
+    #[test]
+    fn rolling_growth_is_bounded_even_under_batch_pressure() {
+        let mut buffer = ReceiveBuffer::new(1500, 64);
+        for _ in 0..4 {
+            buffer.grow();
+        }
+        for _ in 0..500 {
+            for i in 0..buffer.slots() {
+                drop(buffer.segments(i, 1342, 1342));
+            }
+        }
+        assert!(
+            buffer
+                .storage
+                .iter()
+                .chain(&buffer.retired)
+                .filter(|slot| slot.allocation_size() > 128_768)
+                .count()
+                <= 8
+        );
     }
 
     #[test]

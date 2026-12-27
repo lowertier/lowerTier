@@ -60,11 +60,26 @@ impl ReceiveSlot {
         self.data.len()
     }
 
+    /// Full backing allocation, including prefixes held by consumers.
+    pub fn allocation_size(&self) -> usize {
+        self.allocation.bytes
+    }
+
     /// Retired slots no longer need their writable suffix.
     pub fn reclaim(&mut self) -> bool {
+        self.reclaim_for(0)
+    }
+
+    /// Grow only after all segments have been returned. Replace the slot
+    /// before initializing it so a promotion never clears both allocations.
+    pub fn reclaim_for(&mut self, minimum: usize) -> bool {
         self.data.clear();
         if !self.data.try_reclaim(self.allocation.bytes) {
             return false;
+        }
+        if minimum > self.allocation.bytes {
+            *self = Self::new(minimum);
+            return true;
         }
         self.data.resize(self.allocation.bytes, 0);
         debug_assert_eq!(
