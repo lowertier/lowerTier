@@ -4704,6 +4704,15 @@ impl AsyncUdpSocket for QuicDecoySocket {
         self.inner.try_send_partial(transmit)
     }
 
+    #[cfg(target_os = "linux")]
+    fn try_send_pair(
+        &self,
+        first: &quinn::udp::Transmit<'_>,
+        second: &quinn::udp::Transmit<'_>,
+    ) -> std::io::Result<usize> {
+        self.inner.try_send_pair(first, second)
+    }
+
     fn max_batch_segments(&self) -> usize {
         self.inner.max_batch_segments()
     }

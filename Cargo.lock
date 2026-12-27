@@ -5305,6 +5305,7 @@ dependencies = [
  "crc",
  "directories-next",
  "futures-io",
+ "libc",
  "pin-project-lite",
  "quinn-proto",
  "quinn-udp",

@@ -69,6 +69,8 @@ impl Connecting {
             conn: conn.clone(),
             tx_buf: Vec::new(),
             pending_transmit: None,
+            #[cfg(target_os = "linux")]
+            next: ReadyTransmit::default(),
         };
         runtime.spawn(Box::pin(
             async {
@@ -251,6 +253,47 @@ struct ConnectionDriver {
     /// Overflow slot if a concurrent `drive_transmit_now` already populated
     /// `State::buffered_transmit` while `ConnectionDriver` was sending lock-free.
     pending_transmit: Option<proto::Transmit>,
+    #[cfg(target_os = "linux")]
+    next: ReadyTransmit,
+}
+
+/// One additional transmit for short Linux GSO trains. Never wait to fill it.
+#[cfg(target_os = "linux")]
+#[derive(Default, Debug)]
+struct ReadyTransmit {
+    bytes: Vec<u8>,
+    transmit: Option<proto::Transmit>,
+}
+
+#[cfg(target_os = "linux")]
+impl ReadyTransmit {
+    fn send(
+        &mut self,
+        socket: &dyn AsyncUdpSocket,
+        first: &mut proto::Transmit,
+        bytes: &mut Vec<u8>,
+    ) -> io::Result<SendStatus> {
+        if let Some(second) = &self.transmit {
+            // A pending pair may have moved to a different socket after a rebind.
+            if socket.max_transmit_segments() > 1 && socket.max_batch_segments() > 1 {
+                let a = udp_transmit(first, &bytes[..first.size]);
+                let b = udp_transmit(second, &self.bytes[..second.size]);
+                match socket.try_send_pair(&a, &b) {
+                    Ok(2) => {
+                        self.transmit = None;
+                        return Ok(SendStatus::Complete);
+                    }
+                    Ok(1) => return Ok(SendStatus::Complete),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        return Ok(SendStatus::WouldBlock)
+                    }
+                    Err(e) if e.kind() != io::ErrorKind::Interrupted => return Err(e),
+                    _ => {} // Unsupported or interrupted before either transmit.
+                }
+            }
+        }
+        send_transmit_lock_free(socket, first, bytes)
+    }
 }
 
 impl Future for ConnectionDriver {
@@ -321,10 +364,26 @@ impl Future for ConnectionDriver {
                     .poll_transmit(now, max_datagrams, &mut this.tx_buf)
                 {
                     Some(t) => {
-                        transmits += match t.segment_size {
-                            None => 1,
-                            Some(s) => t.size.div_ceil(s), // round up
-                        };
+                        let count = t.segment_size.map_or(1, |s| t.size.div_ceil(s));
+                        transmits += count;
+                        #[cfg(target_os = "linux")]
+                        if count < max_datagrams / 2
+                            && transmits < MAX_TRANSMIT_DATAGRAMS
+                            && conn.socket.max_transmit_segments() > 1
+                            && conn.socket.max_batch_segments() > 1
+                        {
+                            // Only ask for work eligible at the *same* pacing instant.
+                            // Bound the two trains together by the original burst cap.
+                            let limit =
+                                (max_datagrams - count).min(MAX_TRANSMIT_DATAGRAMS - transmits);
+                            this.next.bytes.clear();
+                            if let Some(next) =
+                                conn.inner.poll_transmit(now, limit, &mut this.next.bytes)
+                            {
+                                transmits += next.segment_size.map_or(1, |s| next.size.div_ceil(s));
+                                this.next.transmit = Some(next);
+                            }
+                        }
                         t
                     }
                     None => break,
@@ -342,14 +401,29 @@ impl Future for ConnectionDriver {
             drop(conn);
             wakeups.wake_data(&this.conn.shared);
 
+            #[cfg(target_os = "linux")]
+            let send_result = this.next.send(&*socket, &mut t, &mut this.tx_buf);
+            #[cfg(not(target_os = "linux"))]
             let send_result = send_transmit_lock_free(&*socket, &mut t, &mut this.tx_buf);
 
             conn = this.conn.state.lock("poll");
 
             match send_result {
-                Ok(SendStatus::Complete) => {}
+                Ok(SendStatus::Complete) => {
+                    // A short sendmmsg consumed only the first train. Promote
+                    // the sealed second train ahead of any newer work.
+                    #[cfg(target_os = "linux")]
+                    if let Some(next) = this.next.transmit.take() {
+                        std::mem::swap(&mut this.tx_buf, &mut this.next.bytes);
+                        this.pending_transmit = Some(next);
+                    }
+                }
                 Ok(SendStatus::WouldBlock) => {
-                    if conn.buffered_transmit.is_none() {
+                    #[cfg(target_os = "linux")]
+                    let paired = this.next.transmit.is_some();
+                    #[cfg(not(target_os = "linux"))]
+                    let paired = false;
+                    if !paired && conn.buffered_transmit.is_none() {
                         std::mem::swap(&mut this.tx_buf, &mut conn.send_buffer);
                         conn.buffered_transmit = Some(t);
                     } else {
@@ -2233,6 +2307,61 @@ mod transmit_segment_tests {
     #[test]
     fn keeps_non_segmenting_sockets_usable() {
         assert_eq!(transmit_segment_capacity(0), 1);
+    }
+
+    #[cfg(all(target_os = "linux", feature = "runtime-tokio"))]
+    #[tokio::test]
+    async fn blocked_pair_retains_both_then_only_the_unsent_train() {
+        use super::*;
+        use crate::runtime::TokioRuntime;
+
+        let receiver = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let dest = receiver.local_addr().unwrap();
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        socket.set_nonblocking(true).unwrap();
+        let socket = TokioRuntime.wrap_udp_socket(socket).unwrap();
+        let make = |destination| proto::Transmit {
+            destination,
+            ecn: None,
+            size: 3,
+            segment_size: None,
+            src_ip: None,
+        };
+        let mut first = make(dest);
+        let mut bytes = b"one".to_vec();
+        let mut next = ReadyTransmit {
+            bytes: b"two".to_vec(),
+            // Only the second message fails. The driver must keep its bytes.
+            transmit: Some(make("127.0.0.1:0".parse().unwrap())),
+        };
+        let mut writable = socket.clone().create_io_poller();
+        loop {
+            match next.send(&*socket, &mut first, &mut bytes).unwrap() {
+                SendStatus::WouldBlock => {
+                    assert_eq!(bytes, b"one");
+                    assert_eq!(next.bytes, b"two");
+                    assert!(next.transmit.is_some());
+                    std::future::poll_fn(|cx| writable.as_mut().poll_writable(cx))
+                        .await
+                        .unwrap();
+                }
+                SendStatus::Complete => break,
+            }
+        }
+        let mut unsent = next.transmit.take().unwrap();
+        unsent.destination = dest;
+        assert!(matches!(
+            send_transmit_lock_free(&*socket, &mut unsent, &mut next.bytes).unwrap(),
+            SendStatus::Complete
+        ));
+        for expected in [b"one", b"two"] {
+            let mut buf = [0; 16];
+            let n = tokio::time::timeout(Duration::from_secs(2), receiver.recv(&mut buf))
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(&buf[..n], expected);
+        }
     }
 
     #[test]

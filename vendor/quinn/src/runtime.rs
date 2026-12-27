@@ -81,6 +81,13 @@ pub trait AsyncUdpSocket: Send + Sync + Debug + 'static {
         Ok(transmit.contents.len())
     }
 
+    /// Attempt two independently sealed transmits in order. Returns the number
+    /// of whole transmits accepted, or zero to use the ordinary partial-send path.
+    #[cfg(target_os = "linux")]
+    fn try_send_pair(&self, _first: &Transmit<'_>, _second: &Transmit<'_>) -> io::Result<usize> {
+        Ok(0)
+    }
+
     /// Segments supported by `try_send_partial`, independently of hardware GSO.
     fn max_batch_segments(&self) -> usize {
         1

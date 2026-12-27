@@ -22,6 +22,9 @@ use tokio::{
 
 use super::{AsyncTimer, AsyncUdpSocket, Runtime, UdpPollHelper};
 
+#[cfg(target_os = "linux")]
+mod linux;
+
 /// Process-wide counters at the Tokio quinn-udp boundary (excluding Darwin connected sends).
 pub mod udp_offload {
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
@@ -49,12 +52,13 @@ pub mod udp_offload {
     }
 
     pub(super) fn sent(tx: &udp::Transmit<'_>) {
+        sent_batch(|| segments(tx.contents.len(), tx.segment_size.unwrap_or(0)));
+    }
+
+    pub(super) fn sent_batch(count: impl FnOnce() -> u64) {
         if ENABLED.load(Relaxed) {
             COUNTERS[0].fetch_add(1, Relaxed);
-            COUNTERS[1].fetch_add(
-                segments(tx.contents.len(), tx.segment_size.unwrap_or(0)),
-                Relaxed,
-            );
+            COUNTERS[1].fetch_add(count(), Relaxed);
         }
     }
 
@@ -165,6 +169,8 @@ impl AsyncTimer for Sleep {
 struct UdpSocket {
     io: tokio::net::UdpSocket,
     inner: udp::UdpSocketState,
+    #[cfg(target_os = "linux")]
+    batch_disabled: std::sync::atomic::AtomicBool,
     // Socket mode is fixed before transfer to Quinn. Endpoint::rebind wraps a
     // new socket, so it obtains fresh state without querying the kernel per packet.
     #[cfg(target_os = "macos")]
@@ -192,6 +198,8 @@ impl UdpSocket {
             }),
             #[cfg(target_os = "macos")]
             connected_ecn: AtomicU8::new(0),
+            #[cfg(target_os = "linux")]
+            batch_disabled: std::sync::atomic::AtomicBool::new(false),
             inner: udp::UdpSocketState::new((&sock).into())?,
             io: tokio::net::UdpSocket::from_std(sock)?,
         })
@@ -329,10 +337,40 @@ impl AsyncUdpSocket for UdpSocket {
             return self.try_send_connected_partial(transmit);
         }
         if let Some(segment) = transmit.segment_size {
+            #[cfg(target_os = "linux")]
+            if segment != 0 && segment < transmit.contents.len() && self.max_transmit_segments() > 1
+            {
+                // send() absorbs GSO refusals. Use try_send so the very first
+                // refused train can be resubmitted without losing its packets.
+                match self.io.try_io(Interest::WRITABLE, || {
+                    self.inner.try_send((&self.io).into(), transmit)
+                }) {
+                    Ok(()) => {
+                        udp_offload::sent(transmit);
+                        return Ok(transmit.contents.len());
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Err(e),
+                    Err(e)
+                        if matches!(e.raw_os_error(), Some(libc::EIO | libc::EINVAL))
+                            && self.max_transmit_segments() == 1 => {}
+                    Err(error) => {
+                        // As in quinn-udp, other UDP errors are recoverable packet loss.
+                        tracing::debug!(?error, "UDP GSO send failed");
+                        return Ok(transmit.contents.len());
+                    }
+                }
+            }
             if self.max_transmit_segments() == 1
                 && segment != 0
                 && segment < transmit.contents.len()
             {
+                #[cfg(target_os = "linux")]
+                if self.max_batch_segments() > 1 {
+                    let sent = self.send_mmsg(|| linux::split(&self.io, transmit, segment))?;
+                    if sent != 0 {
+                        return Ok(sent);
+                    }
+                }
                 let first = udp::Transmit {
                     contents: &transmit.contents[..segment],
                     segment_size: None,
@@ -346,7 +384,23 @@ impl AsyncUdpSocket for UdpSocket {
         Ok(transmit.contents.len())
     }
 
+    #[cfg(target_os = "linux")]
+    fn try_send_pair(
+        &self,
+        first: &udp::Transmit<'_>,
+        second: &udp::Transmit<'_>,
+    ) -> io::Result<usize> {
+        self.send_mmsg(|| linux::pair(&self.io, first, second))
+    }
+
     fn max_batch_segments(&self) -> usize {
+        #[cfg(target_os = "linux")]
+        if !self
+            .batch_disabled
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return linux::LIMIT;
+        }
         1
     }
 
