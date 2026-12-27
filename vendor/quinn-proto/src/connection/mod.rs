@@ -2131,10 +2131,12 @@ impl Connection {
                     self.streams.retransmit(frame);
                 }
                 self.spaces[pn_space].pending |= info.retransmits;
-                self.path.mtud.on_non_probe_lost(packet, info.size);
+                self.path
+                    .mtud
+                    .on_non_probe_lost(packet, info.size, info.time_sent);
             }
 
-            if self.path.mtud.black_hole_detected(now) {
+            if self.path.mtud.black_hole_detected(now, self.path.rtt.get()) {
                 self.stats.path.black_holes_detected += 1;
                 self.path
                     .congestion
