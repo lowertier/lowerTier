@@ -414,12 +414,17 @@ impl Bbr {
     }
 
     fn maybe_reenter_startup(&mut self, app_limited: bool) {
+        // Only long-RTT WAN links (>= 20 ms) need Startup re-entry to recover from
+        // a decayed ProbeBw estimate; on low-RTT metro/LAN links ProbeBw's 1.25x
+        // cycle already doubles capacity in < 80 ms without risking 2.885x bursts
+        // into egress policers.
         if app_limited
             || self.recovery_state.in_recovery()
             || self.round_lost_bytes > 0
             || self.round_loss_events > 0
             || self.min_rtt == Duration::ZERO
             || self.min_rtt == Duration::MAX
+            || self.min_rtt < Duration::from_millis(20)
         {
             self.probe_bw_growth_rounds = 0;
             return;
@@ -435,10 +440,7 @@ impl Bbr {
         // cycling takes tens of seconds to recover. Re-enter Startup when clean
         // zero-loss traffic is trapped below init_cwnd on a WAN path, or when
         // ProbeBw observes sustained >= 20% zero-loss bandwidth growth.
-        if self.min_rtt >= Duration::from_millis(20)
-            && bdp < u128::from(self.init_cwnd)
-            && self.round_acked_bytes >= self.min_cwnd
-        {
+        if bdp < u128::from(self.init_cwnd) && self.round_acked_bytes >= self.min_cwnd {
             self.is_at_full_bandwidth = false;
             self.bw_at_last_round = bw;
             self.round_wo_bw_gain = 0;
@@ -469,6 +471,22 @@ impl Bbr {
 
     /// <https://datatracker.ietf.org/doc/html/draft-cardwell-iccrg-bbr-congestion-control#section-4.3.2.2>
     fn check_if_full_bw_reached(&mut self, app_limited: bool, in_flight: u64) {
+        let round_flight = self
+            .round_acked_bytes
+            .saturating_add(self.round_lost_bytes)
+            .max(in_flight.saturating_add(self.round_lost_bytes));
+        // Exit Startup immediately on sustained heavy loss even when app_limited
+        // or when bursty policer refills inflate max_bandwidth; otherwise a large
+        // Startup cwnd marks the connection app_limited and traps it at 2.885x gain.
+        let sustained_startup_loss = self.round_loss_events >= K_STARTUP_FULL_LOSS_COUNT
+            || (self.round_lost_bytes >= 3 * self.current_mtu
+                && round_flight >= self.init_cwnd
+                && u128::from(self.round_lost_bytes).saturating_mul(50)
+                    > u128::from(round_flight));
+        if sustained_startup_loss {
+            self.is_at_full_bandwidth = true;
+            return;
+        }
         if app_limited {
             return;
         }
@@ -496,16 +514,10 @@ impl Bbr {
         }
 
         self.round_wo_bw_gain += 1;
-        let round_flight = self
-            .round_acked_bytes
-            .saturating_add(self.round_lost_bytes)
-            .max(in_flight.saturating_add(self.round_lost_bytes));
-        let sustained_startup_loss = self.round_loss_events >= K_STARTUP_FULL_LOSS_COUNT
-            || (self.round_lost_bytes > self.current_mtu
-                && u128::from(self.round_lost_bytes).saturating_mul(50)
-                    > u128::from(round_flight));
+        let plateau_startup_loss = self.round_lost_bytes > self.current_mtu
+            && u128::from(self.round_lost_bytes).saturating_mul(50) > u128::from(round_flight);
         if self.round_wo_bw_gain >= K_ROUND_TRIPS_WITHOUT_GROWTH_BEFORE_EXITING_STARTUP as u64
-            || sustained_startup_loss
+            || plateau_startup_loss
         {
             self.is_at_full_bandwidth = true;
         }
@@ -1218,5 +1230,40 @@ mod tests {
         controller.on_end_acks(now + rtt_dur, 320_000, false, Some(5));
         assert_eq!(controller.mode, Mode::Startup);
         assert!(!controller.is_at_full_bandwidth);
+    }
+
+    #[test]
+    fn startup_exits_on_sustained_loss_even_when_app_limited_and_low_rtt_stays_in_probe_bw() {
+        const MTU: u16 = 1452;
+        let mut config = BbrConfig::default();
+        config.initial_window(38_400);
+        let mut controller = Bbr::new(Arc::new(config), MTU);
+        let rtt_dur = Duration::from_millis(2);
+        let mut rtt = RttEstimator::new(rtt_dur);
+        rtt.update(Duration::ZERO, rtt_dur);
+        let mut now = Instant::now();
+
+        // Inflated Startup cwnd causes app_limited=true while a 500 Mbps policer drops 25%.
+        controller.min_rtt = rtt_dur;
+        controller.cwnd = 1_500_000;
+        controller.on_sent(now, 120_000, 1);
+        controller.on_congestion_event(now + rtt_dur, now, false, 30_000);
+        controller.on_ack(now + rtt_dur, now, 90_000, true, &rtt);
+        controller.on_end_acks(now + rtt_dur, 0, true, Some(1));
+        assert!(controller.is_at_full_bandwidth);
+        assert_ne!(controller.mode, Mode::Startup);
+
+        // Once in ProbeBw on a 2 ms link, short >=20% bandwidth bursts must NOT
+        // re-enter 2.885x Startup (ProbeBw's 1.25x cycle already adapts in milliseconds).
+        now += rtt_dur;
+        controller.enter_probe_bandwidth_mode(now);
+        assert_eq!(controller.mode, Mode::ProbeBw);
+        for (pn, bytes) in [(2_u64, 100_000_u64), (3, 140_000), (4, 190_000)] {
+            now += rtt_dur;
+            controller.on_sent(now, bytes, pn);
+            controller.on_ack(now + rtt_dur, now, bytes, false, &rtt);
+            controller.on_end_acks(now + rtt_dur, bytes, false, Some(pn));
+            assert_eq!(controller.mode, Mode::ProbeBw);
+        }
     }
 }
