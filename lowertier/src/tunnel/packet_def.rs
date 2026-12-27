@@ -887,7 +887,13 @@ impl ZCPacket {
     }
 
     #[cfg(any(feature = "tun", test))]
-    #[cfg(any(target_os = "linux", target_os = "macos", target_os = "ios", test))]
+    #[cfg(any(
+        target_os = "linux",
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "windows",
+        test
+    ))]
     pub(crate) fn new_from_reusable_buf(
         buf: BytesMut,
         packet_type: ZCPacketType,
