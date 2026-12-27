@@ -81,7 +81,7 @@ test("one visible poll owns sampling and discards a reply from before disconnect
   expect(calls.map((call: any) => call.action)).toEqual(["poll", "poll", "poll", "poll"]);
 
   await page.getByRole("navigation").getByRole("button", { name: "Routes" }).click();
-  await expect(page.locator(".device-route").first()).toContainText("Mac Studio");
+  await expect(page.locator(".device-route").first()).toContainText("Apple Silicon workstation");
   await expect(page.locator(".device-route").first()).toContainText("10.44.0.2");
   await expect(page.locator(".device-route").first()).toContainText("1 hop");
   await expect(page.locator(".device-route").nth(2)).toContainText("2 hops");

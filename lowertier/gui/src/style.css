@@ -2283,11 +2283,22 @@ details.settings-group:not([open]) > summary {
 }
 
 @media (pointer: coarse) {
+  input:not([type="checkbox"], [type="radio"]), select, textarea {
+    font-size: max(16px, 1rem);
+  }
+
+  .tabs a,
+  .subnav a,
+  .target button,
+  .segmented [data-slot="segmented-control-item"] {
+    min-block-size: 44px;
+  }
+
   .iface-handle,
   .iface-move,
   .iface-remove {
-    min-inline-size: 36px;
-    min-block-size: 36px;
+    min-inline-size: 44px;
+    min-block-size: 44px;
   }
 }
 

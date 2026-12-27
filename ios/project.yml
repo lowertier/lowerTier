@@ -1,0 +1,63 @@
+name: LowTier
+options:
+  deploymentTarget:
+    iOS: "16.0"
+settings:
+  base:
+    TARGETED_DEVICE_FAMILY: "1,2"
+    LOWTIER_BUNDLE_ID: com.lowertier.app
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: 0.0.6
+    CURRENT_PROJECT_VERSION: 6
+    GENERATE_INFOPLIST_FILE: NO
+    OTHER_SWIFT_FLAGS: '$(inherited) -file-prefix-map "$(HOME)=/build/home" -debug-prefix-map "$(HOME)=/build/home"'
+  configs:
+    Release:
+      DEPLOYMENT_POSTPROCESSING: YES
+      STRIP_INSTALLED_PRODUCT: YES
+      STRIP_STYLE: all
+targets:
+  LowTier:
+    type: application
+    platform: iOS
+    sources:
+      - App
+      - ../lowertier/gui/src-tauri/plugins/vpn/ios/Sources/Shared.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(LOWTIER_BUNDLE_ID)
+        CODE_SIGN_ENTITLEMENTS: ../lowertier/gui/src-tauri/ios/App.entitlements
+        INFOPLIST_FILE: App.plist
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+    dependencies:
+      - target: LowTierPacketTunnel
+        embed: true
+      - sdk: NetworkExtension.framework
+  LowTierPacketTunnel:
+    type: app-extension
+    platform: iOS
+    sources:
+      - ../lowertier/gui/src-tauri/ios/PacketTunnel/PacketTunnelProvider.swift
+      - ../lowertier/gui/src-tauri/ios/PacketTunnel/PacketBridge.swift
+      - ../lowertier/gui/src-tauri/plugins/vpn/ios/Sources/Shared.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(LOWTIER_BUNDLE_ID).PacketTunnel
+        INFOPLIST_FILE: Extension.plist
+        CODE_SIGN_ENTITLEMENTS: ../lowertier/gui/src-tauri/ios/PacketTunnel/PacketTunnel.entitlements
+        APPLICATION_EXTENSION_API_ONLY: YES
+        SKIP_INSTALL: YES
+        SWIFT_OBJC_BRIDGING_HEADER: ../lowertier/gui/src-tauri/ios/PacketTunnel/LowTierFFI.h
+        OTHER_LDFLAGS: '$(inherited) "$(SRCROOT)/../target/aarch64-apple-ios/release/liblowertier_ffi.a"'
+    dependencies:
+      - sdk: NetworkExtension.framework
+      - sdk: Network.framework
+      - sdk: Security.framework
+      - sdk: SystemConfiguration.framework
+      - sdk: libresolv.tbd
+      - sdk: libiconv.tbd
+schemes:
+  LowTier:
+    build:
+      targets:
+        LowTier: all

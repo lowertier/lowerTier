@@ -7,6 +7,7 @@ import subprocess
 import sys
 
 app = Path(sys.argv[1]).resolve()
+native = "--native" in sys.argv[2:]
 extension = app / "PlugIns/LowTierPacketTunnel.appex"
 app_info = plistlib.loads((app / "Info.plist").read_bytes())
 extension_info = plistlib.loads((extension / "Info.plist").read_bytes())
@@ -25,6 +26,13 @@ assert "run_network_instance" not in app_symbols, "The host iOS app must not dup
 
 for folder, info in [(app, app_info), (extension, extension_info)]:
     binary = folder / info["CFBundleExecutable"]
+    if native:
+        assert sorted(info["UIDeviceFamily"]) == [1, 2], "Expected a universal iPhone and iPad bundle"
+        assert info["DTSDKName"].startswith("iphoneos"), "Expected a device SDK"
+        assert info["MinimumOSVersion"] == "16.0"
+        contents = binary.read_bytes()
+        assert b"/Users/" not in contents, "Remove local build paths before packaging"
+        assert b"Studio Mesh" not in contents, "Screenshot fixtures must stay outside the app"
     architectures = subprocess.check_output(["xcrun", "lipo", "-archs", str(binary)], text=True).split()
     assert architectures == ["arm64"], f"Unexpected architectures: {architectures}"
     output = subprocess.check_output(["xcrun", "otool", "-L", str(binary)], text=True)

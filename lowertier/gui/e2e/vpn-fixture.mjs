@@ -16,25 +16,25 @@ export function installVpnFixture(options = {}) {
   });
   const snapshot = () => ({
     sampled_at_unix_ms: Date.now(), instance: "ios",
-    node: { node: { hostname: "iPhone", ipv4_addr: "10.44.0.9/24", inst_id: "fixture-phone", peer_id: 1 } },
+    node: { node: { hostname: "Mobile", ipv4_addr: "10.44.0.9/24", inst_id: "fixture-phone", peer_id: 1 } },
     peers: options.members ? [
       { peer_id: 2, peer_key: "fixture-key-2", path_peer_ids: [1, 2], end_to_end_session_ready: true,
-        route: { hostname: "Mac Studio", ipv4_addr: { address: { addr: 170655746 } }, inst_id: "fixture-mac", version: "0.01" },
+        route: { hostname: "Apple Silicon workstation", ipv4_addr: { address: { addr: 170655746 } }, inst_id: "fixture-mac", version: "0.0.6" },
         conns: [{ conn_id: "fixture-quic", tunnel: { tunnel_type: "QUIC" }, stats: {
           rx_bytes: String(sequence * 750_000), tx_bytes: String(sequence * 250_000), latency_us: 3200,
         } }] },
       { peer_id: 3, peer_key: "fixture-key-3", path_peer_ids: [1, 3], end_to_end_session_ready: true,
-        route: { hostname: "Lab server", ipv4_addr: { address: { addr: 170655747 } }, inst_id: "fixture-lab", version: "0.01" },
+        route: { hostname: "Lab server", ipv4_addr: { address: { addr: 170655747 } }, inst_id: "fixture-lab", version: "0.0.6" },
         conns: [{ conn_id: "fixture-h2", tunnel: { tunnel_type: "H2" }, stats: {
           rx_bytes: String(sequence * 250_000), tx_bytes: String(sequence * 125_000), latency_us: 14600,
         } }] },
       { peer_id: 4, peer_key: "fixture-key-4", path_peer_ids: [1, 3, 4], end_to_end_session_ready: true,
-        route: { hostname: "Home NAS", ipv4_addr: { address: { addr: 170655748 } }, inst_id: "fixture-nas", version: "0.01", next_hop_peer_id: 3 },
+        route: { hostname: "Home NAS", ipv4_addr: { address: { addr: 170655748 } }, inst_id: "fixture-nas", version: "0.0.6", next_hop_peer_id: 3 },
         conns: [], rtt_us: 28600 },
     ] : [],
     routes: options.members ? [
       { destination: "2", policy: "hop", effective_policy: "hop", path_peer_ids: [1, 2], measured_rtt_us: 3200,
-        route: { peer_id: 2, hostname: "Mac Studio", ipv4_addr: { address: { addr: 170655746 } } } },
+        route: { peer_id: 2, hostname: "Apple Silicon workstation", ipv4_addr: { address: { addr: 170655746 } } } },
       { destination: "3", policy: "hop", effective_policy: "hop", path_peer_ids: [1, 3], measured_rtt_us: 14600,
         route: { peer_id: 3, hostname: "Lab server", ipv4_addr: { address: { addr: 170655747 } } } },
       { destination: "4", policy: "hop", effective_policy: "hop", path_peer_ids: [1, 3, 4], measured_rtt_us: 28600,

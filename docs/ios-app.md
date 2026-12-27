@@ -1,110 +1,46 @@
-# iOS app
+# LowTier for iPhone and iPad
 
-LowTier uses the existing Solid frontend in a Tauri 2 shell.
-A separate `NEPacketTunnelProvider` extension runs the Rust core.
-The app requires iOS 16 or later.
-The source builds an unsigned device app. A signed device test remains necessary.
+The universal SwiftUI app in `ios/` requires iOS or iPadOS 16 or later. The app manages one saved network. Its [packet tunnel extension](https://developer.apple.com/documentation/networkextension/nepackettunnelprovider) runs the Rust core, even when the app leaves the foreground.
 
-## Layout
+## Connect a device
 
-The same frontend bundle serves the browser interface and the native app.
-Tauri selects the app layout automatically.
-The browser query `?layout=app` shows the layout without VPN controls.
-The preview does not create peers or simulate a VPN connection.
-Connect and Settings open the same setup page in one tap.
-The setup form appears directly below the page heading.
-Selecting a main tab closes setup.
+1. Open **Connect → Set Up Network**. Choose **Quick Setup** for a shared secret or **Import TOML** to paste a profile or choose a file up to 256 KiB.
+2. For Quick Setup, enter the network name, secret, a unique private IPv4 address with a prefix such as `10.44.0.2/24`, and a reachable peer or tracker URL. Peer schemes are `quic://`, `h2://` and `wss://`.
+3. Save the profile and tap **Connect**. Approve the system VPN configuration prompt. The extension validates the full configuration when starting. A saved profile alone does not establish connectivity.
+4. Tap either local address to copy it. Confirm connectivity to a known member before relying on the tunnel.
 
-| Tab | Purpose |
-| --- | --- |
-| Connect | System VPN state, connection control, overlay address, traffic, and available machines |
-| Machines | Search network members and inspect transport, authentication, and traffic |
-| Routes | Inspect the current overlay forwarding state |
-| Settings | Replace the network profile, select appearance, and read recent logs |
+For a static IPv4 profile, leaving `address.ipv6` unset or choosing `"auto"` derives the same intra-mesh IPv6 ULA as the desktop core from the network and node identity. To disable it use `address.ipv6 = "off"`. Use a static IPv6 address with prefix to override it. The interface carries routed IP. Ethernet bridging requires a separate [TAP-capable node](ethernet.md).
 
-The layout supports safe areas, enlarged text, and light and dark appearance.
-The app polls the provider only while the VPN is connected and the app is visible.
-“VPN active” reports the system connection state. Peer availability is a separate result.
+**Connect On Demand** is optional. Enabling it installs an `NEOnDemandRuleConnect` in the system VPN preferences. A manual disconnect turns off the rule so the system does not immediately reconnect. To replace or remove the profile, turn off On Demand and disconnect. Replacing a profile can change the node identity.
 
-## Rendered pages
+## Find peers and inspect paths
 
-Open [the HTML review](ios-app-preview/index.html) to inspect the four tabs and setup states.
-The review contains 12 renders from the production frontend.
-Connected states use explicit browser fixtures.
-Each page identifies its fixture or browser-preview state.
-The exported pages contain no JavaScript.
-The exported controls are inactive.
-The tab links work as ordinary HTML links.
+- **Connect** shows the system VPN state, observed underlay, IP addresses and byte totals for the current peer connections. Counters can reset when a connection is replaced.
+- **Machines** searches names and addresses. Open a machine for its connection details. The hybrid session badge requires the core to report an established end-to-end session. A relay route alone is insufficient.
+- **Routes** lists destinations, hop counts and measured RTT. A direct link counts as one hop. Missing measurements show a dash.
+- **Settings** manages the profile, appearance and connection rules. Open **Network Path** to inspect cost, Low Data Mode and the last change. **Share Connection Log** exports recent in-memory lifecycle events, excluding raw core messages, secrets and peer addresses.
 
-From `lowertier/gui`, regenerate the pages with:
+The app uses native tabs, navigation stacks, forms, lists and sheets. Regular-width layouts use the adaptive sidebar on iPadOS 18 and later. System controls pick up [Apple’s navigation materials](https://developer.apple.com/design/human-interface-guidelines/materials) on supported releases. Grouped content uses semantic colors and scalable text. Light, dark and system appearance are available.
 
-```sh
-pnpm build
-pnpm render:app
-```
+The app samples the provider every two seconds while active and connected. A request identifier rejects late responses after a timeout or connection change. Snapshots request up to 256 peers and 256 routes. Browser access uses the separate Solid [web interface](web-interface.md). The browser preview at `?layout=app` has no native VPN privileges.
 
-The renderer checks widths of 320, 390, and 820 pixels.
-It also checks 200% text size at 320 pixels.
-Screenshots and validation records reside in `benchmark-results/.work/ios-review-20261116/renders/`.
-These checks do not establish signed device operation.
+## Network changes and sleep
 
-## Control sampling
+The extension combines `NWPathMonitor` with the provider’s `defaultPath` observation. It waits approximately 300 ms for changes to settle and ignores duplicate fingerprints. The snapshot includes interface type, status, cost, constraints, IP families and the last change time. Cellular is a path type and does not identify a radio generation.
 
-The app uses one poll for system status and the network snapshot.
-It waits one second after a connected poll completes.
-It waits two seconds in other system states.
-The app stops polling while hidden.
-Only one poll can remain active.
-Profile changes and visibility changes invalidate older replies.
-Late log replies cannot restore data after disconnection.
+An unavailable path puts the provider into reassertion. Recovery clears reassertion once the path is usable. Sleep suppresses transient notifications. Wake schedules a major refresh after approximately 400 ms of quiet.
 
-The Rust command awaits Tauri's asynchronous mobile plugin call.
-It does not allocate a blocking worker for the native callback.
-Command payloads remain JSON objects.
-The previous nested JSON string and its extra decode are removed.
-Swift retains its main queue for VPN manager ownership.
-Preference save and reload callbacks already run on the main thread under the NetworkExtension contract.
-The connect operation removes two redundant main-queue dispatches from those callbacks.
-Provider requests have a five-second reply deadline.
-A late provider response cannot complete the same invocation twice.
-The deadline releases the invocation without reopening provider admission.
-One provider request remains admitted until its callback returns or the VPN disconnects.
-Reassertion does not reopen admission.
-System connection generations invalidate previous snapshots and logs.
-This check also covers connections restarted outside the app.
+Following the distinction between minor and major changes in [Tailscale’s public engine](https://github.com/tailscale/tailscale/blob/main/wgengine/userspace.go), LowTier applies different recovery work to each event. This is LowTier’s own implementation.
 
-The app caches only the profile ID and name.
-The first metadata load reads the Keychain.
-Successful profile saves and deletion update the metadata cache.
-The extension can update credentials and identity without changing those metadata fields.
-The cache does not retain the configuration or credentials.
-
-The native snapshot reads `GetNode`, `ListPeers`, and `ListRoutes`.
-`ListRoutes` includes route paths.
-The app does not consume `ListPaths`, so sampling no longer fetches that response.
-Explicit read RPCs retain their existing allowlist.
-Native samples update current peers and rate counters without allocating browser chart histories.
-The browser daemon view retains its existing polling and chart histories.
-
-| Source operation | Before review | After review |
-| --- | --- | --- |
-| Visible app polling loops | Two | One |
-| Blocking workers per command | One | Zero |
-| Redundant preference callback dispatches per connect | Two | Zero |
-| Core RPC calls per native snapshot | Four | Three |
-| Steady status Keychain reads | One per sample | Zero after the first metadata load |
-| Native chart samples per series | Up to 120 | Zero |
-| Direct route display | Two endpoint nodes counted as two hops | One link counted as one hop |
-
-These counts describe removed work.
-They do not establish CPU time, process RSS, or packet throughput improvements.
+- A cost or constraint change refreshes STUN observations, wakes tracker and mapping tasks, and clears manual reconnect backoff.
+- A change of interface or IP family, restoration after path loss, or wake also invalidates cached NAT and IPv6 observations. Results from probes started on an older path cannot refill those caches.
+- Existing direct connections get an immediate liveness probe. If a connection has received no additional packets after four seconds and its receiver is not backpressured, the liveness task initiates closure. Active connections can survive the change. Actual recovery depends on transport, NAT and peer availability.
 
 ## Native packet path
 
 ```mermaid
 flowchart LR
-    UI["Shared Solid frontend"] --> Tauri["Tauri control plugin"]
-    Tauri --> Manager["NETunnelProviderManager"]
+    UI["SwiftUI"] --> Manager["NETunnelProviderManager"]
     Manager --> Extension["Packet tunnel extension"]
     OS["iOS IP stack"] <-->|NEPacketTunnelFlow| Extension
     Extension <-->|Bounded batch FFI| Core["LowTier Rust core"]
@@ -127,7 +63,7 @@ Writer generations reject errors from superseded interfaces.
 The extension fixes both interface MTUs at 1280 bytes.
 Profiles require a static `address.ipv4`.
 The OS captures that subnet and the explicit IPv4 routes in the profile.
-A static IPv6 address also installs its subnet route.
+An explicit or automatically derived IPv6 address also installs its subnet route.
 Overlay route changes do not automatically change OS capture routes.
 This version does not install VPN DNS settings or support DHCP address changes.
 
@@ -139,10 +75,9 @@ The extension saves a generated identity before it starts network operations.
 Reconnects therefore retain the node identity.
 Replacing a profile creates a new identity unless the imported configuration contains its existing private key.
 
-VPN preferences contain only the profile ID.
+The system VPN configuration stores the display name, provider identifier, connection rules and a profile ID. The provider reads the credentials from the shared Keychain.
 Shared UserDefaults contain the last connection error.
 Parser diagnostics that can contain configuration secrets do not reach shared diagnostics.
-The frontend does not save network credentials in browser storage.
 Imports must contain credentials directly. File references are rejected.
 
 The extension disables the embedded Web UI.
@@ -152,162 +87,32 @@ Allowed methods are `GetNode`, `ListPeers`, `ListRoutes`, `ListPaths`, `GetStats
 The provider selects the instance ID and rejects other methods.
 Profile replacement requires a disconnected VPN.
 
-## Build and signing
+## Build and sign
 
-Use macOS with a complete Xcode installation, Rust, `protoc`, pnpm, XcodeGen, and CocoaPods.
-Use the repository Rust toolchain and Cargo caches.
-
-From the repository root:
+Use an Apple Silicon Mac with Xcode, XcodeGen, Rust and `protoc`. Install the Rust `aarch64-apple-ios` target for the repository toolchain. From the repository root run the following command.
 
 ```sh
-rustup target add aarch64-apple-ios aarch64-apple-ios-sim
-cd lowertier/gui
-pnpm install --frozen-lockfile
-pnpm ios:init
+script/ios/package-native.sh
 ```
 
-`ios:init` generates the Tauri project and adds the packet extension.
-It also generates the app icons from the source SVG.
-It also writes the shared Keychain, App Group, and Network Extension entitlements.
-After manual project regeneration, run `python3 script/ios/configure.py` from the repository root.
+This builds the static core, generates the project from `ios/project.yml`, builds a Release device bundle without signing, checks the host and embedded extension, then validates a ZIP with `Payload/LowTier.app`. The default output directory is `benchmark-results/.work/ios-v0.0.6-shots/`. Pass a different output directory as the first argument if needed.
 
-The default identifiers are:
+For a signed device build, run `python3 script/ios/build-core.py`, generate the project with `(cd ios && xcodegen generate)`, then open `ios/LowTier.xcodeproj`. Configure the same development team on both targets. Use registered identifiers and matching provisioning profiles for the host and its `.PacketTunnel` extension. Both targets require the packet tunnel capability, a shared App Group and a shared Keychain access group. Update `LOWTIER_BUNDLE_ID` in the project specification if needed. Rebuild the static archive after Rust changes.
 
-| Item | Identifier |
-| --- | --- |
-| Containing app | `com.lowertier.app` |
-| Packet extension | `com.lowertier.app.PacketTunnel` |
-| App Group | `group.com.lowertier.app` |
-| Shared Keychain | `$(AppIdentifierPrefix)com.lowertier.app.shared` |
-
-Use a bundle identifier registered to your Apple Developer team.
-Set the identifier in `lowertier/gui/src-tauri/tauri.conf.json` before project generation.
-Select the same signing team for both targets in Xcode.
-Register the shared App Group.
-Include these capabilities in both provisioning profiles:
-
-- Network Extensions with `packet-tunnel-provider`.
-- App Groups.
-- Keychain Sharing with the shared access group.
-
-From `lowertier/gui`, run:
+## Local verification
 
 ```sh
-pnpm ios:dev
-pnpm ios:build
-```
-
-Keep the Tauri command running when Xcode calls its generated Rust build phase.
-That phase requires the CLI control server.
-Vite uses `TAURI_DEV_HOST` for physical-device development.
-It excludes the Rust and Swift build trees from file watching.
-Release builds retain the bundled frontend and the stricter production content security policy.
-
-The extension build phase runs:
-
-```sh
-cargo build --locked --release --target aarch64-apple-ios \
-  -p lowertier-ffi --no-default-features --features c-abi,packet-tunnel
-```
-
-The shell uses a separate Cargo workspace under `lowertier/gui/src-tauri`.
-Production shell builds enable `custom-protocol` to bundle the frontend.
-The mobile core omits GUI, TUI, and optional allocator features.
-Existing default FFI builds retain their previous core features.
-The extension links the explicit static archive.
-It does not load a core library from the build machine.
-
-## Performance and additional access
-
-Let `P` be packet count, `B` be payload bytes, and `N` be one OS input batch size.
-The adapter performs `O(P + B)` work.
-Input copies payloads into Rust packet storage.
-Output copies payloads into `Data` before the callback returns.
-Bridging input `Data` to `NSData` can add another copy.
-The adapter uses no local packet sockets.
-
-At 1 Gbit/s and 1280-byte packets, the payload rate is 125 MB/s and approximately 97,656 packets/s.
-Full batches require approximately 1,526 FFI input calls/s.
-Smaller or partial batches require more calls.
-These estimates exclude transport overhead.
-
-At MTU 1280, the two 128-packet rings can retain 327,680 payload bytes in total.
-This bound excludes packet headers, metadata, allocator capacity, in-progress batches, and existing NIC queues.
-The OS can retain a pending input batch of approximately `N × 1280` payload bytes.
-The WebView runs separately from the VPN extension.
-These source bounds do not establish process RSS, CPU cost, battery use, or device throughput.
-
-WireGuard's Apple adapter obtains a tunnel descriptor by scanning process descriptors for `com.apple.net.utun_control`.
-This avoids the Swift packet-flow bridge.
-Its implementation does not establish a supported descriptor API in `NEPacketTunnelFlow`.
-LowTier currently uses the public packet-flow contract.
-No additional entitlement that grants a supported raw tunnel descriptor has been verified.
-
-The increased-memory entitlement is device-dependent.
-Apple requires correct operation without the additional memory.
-Extra memory does not remove packet copies.
-The app does not request additional memory.
-
-Before selecting another packet API, compare both paths on the same signed device.
-Record delivery rate, latency, loss, retransmissions, useful throughput, extension RSS, and CPU time per delivered Gbit.
-Include IPv4, IPv6, small packets, MTU-sized packets, both directions, and network changes.
-Separate startup and compilation from packet transfer.
-No device performance improvement is claimed by this implementation.
-
-## Verification
-
-From the repository root:
-
-```sh
-cargo test --locked -p lowertier-ffi --no-default-features \
-  --features c-abi,packet-tunnel -- --test-threads=1
+cargo test --locked --lib -- network_changes tracker_discovery peer_conn_ping
+cargo test --locked -p lowertier-ffi --no-default-features --features c-abi,packet-tunnel -- --test-threads=1
 cargo test --locked -p lowertier-ffi --lib -- --test-threads=1
-```
-
-The packet tests cover profile identity, packet integrity, bounded admission, and cancellation.
-They also cover concurrent close, callback lifetime, ownership, reopen, and C/RPC lifecycle cleanup.
-The Swift fixture covers borrowed pointers, IPv4/IPv6 metadata, and batch boundaries.
-The control fixture runs the production Swift plugin with host VPN and Tauri fixtures:
-
-```sh
 python3 script/ios/test-control.py
+script/ios/render-native.sh
 ```
 
-It covers provider deadlines, admission after timeout, reassertion, connection generations, late replies, and cached profile metadata.
-It does not run Network Extension or real Tauri IPC.
-After building the app, check its embedded extension and runtime library paths:
+The Swift fixtures test the control bridge, packet batches, cancellation, path transitions and On Demand policy without changing system VPN preferences. The Catalyst runner hosts the SwiftUI views with synthetic snapshots at compact and regular widths. It writes 2× PNGs for 390 × 844, 820 × 1180 and 1180 × 820 point layouts. It runs independently of CoreSimulator. The fixture target is excluded from the iOS app. Label these images as Catalyst previews when using them in a demonstration. System chrome and safe areas may differ on hardware.
 
-```sh
-python3 script/ios/check-bundle.py \
-  lowertier/gui/src-tauri/gen/apple/build/release-iphoneos/LowTier.app
-```
+For an additional user-space check, complete [Carryseed](https://github.com/everettjf/carryseed) setup interactively and drag `LowTier.ipa` onto its running window. Check startup, setup, import, navigation, appearance and long text. Agent access is optional and must be enabled by the user. Importing an unsigned IPA does not establish that the environment supports signed Network Extensions, shared Keychain access or a real VPN.
 
-From `lowertier/gui`:
+## Signed-device checklist
 
-```sh
-pnpm test
-pnpm test:app
-pnpm build
-```
-
-The browser tests cover layout widths from 320 to 820 pixels, enlarged text, appearance,
-native command routing, credential storage, and system connection states.
-Native IPC is mocked in those tests.
-They do not establish a working signed VPN session.
-
-On November 16, 2026, the unsigned arm64 app and packet extension built with the installed iOS SDK.
-The Tauri production shell and the Rust device and simulator targets also compiled.
-SDK validation used the compiled production shell and a generated Xcode project without the CLI Rust rebuild phase.
-This host has no valid signing identity.
-Its CoreDevice and CoreSimulator frameworks do not match Xcode 27.2.
-SDK compilation works, but device installation and simulator execution remain unverified.
-Complete build records are in `benchmark-results/.work/ios-app-20261116/`.
-
-## References
-
-- [Tauri mobile plugins](https://v2.tauri.app/develop/plugins/develop-mobile/)
-- [Apple packet tunnel provider](https://developer.apple.com/documentation/networkextension/nepackettunnelprovider)
-- [Apple packet tunnel flow](https://developer.apple.com/documentation/networkextension/nepackettunnelflow)
-- [Network Extension entitlement](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.developer.networking.networkextension)
-- [Increased memory limit](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.developer.kernel.increased-memory-limit)
-- [WireGuard Apple adapter source](https://git.zx2c4.com/wireguard-apple/tree/Sources/WireGuardKit/WireGuardAdapter.swift)
+Test on both a phone and a tablet, including split view, large text, Reduce Transparency and both appearances. Verify the system consent prompt, Keychain persistence after restart, IPv4 and IPv6 delivery, On Demand and manual disconnect. During a sustained transfer, switch between Wi-Fi and cellular, interrupt connectivity, then lock and wake the device. Record time to the first delivered packet after each change, loss, latency, goodput, extension memory and CPU per delivered Gbit. Check that a delayed reply cannot repopulate a disconnected dashboard.

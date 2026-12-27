@@ -61,7 +61,7 @@ function NetworkForm(props: { onSave: (name: string, config: string) => Promise<
           if (!["quic:", "h2:", "wss:"].includes(new URL(peer).protocol)) throw new Error("Peer addresses must use quic://, h2://, or wss://.");
         }
         text = stringify({
-          node: { hostname: "iPhone", instance_name: "ios", threads: 1 },
+          node: { hostname: "Mobile", instance_name: "ios", threads: 1 },
           network: { name: String(data.get("network") ?? "").trim(), secret: String(data.get("secret") ?? "") },
           address: { ipv4: address },
           tun: { mode: "kernel", mtu: 1280 },
@@ -93,7 +93,7 @@ function NetworkForm(props: { onSave: (name: string, config: string) => Promise<
         }>
           <label class="device-field">Network name<input name="network" required autocapitalize="none" spellcheck={false} placeholder="office" /></label>
           <div class="device-field"><label for="profile-secret">Network secret</label><input id="profile-secret" name="secret" type="password" required autocomplete="current-password" autocapitalize="none" aria-describedby="profile-secret-hint" /><span id="profile-secret-hint">Use the same secret as the other network members.</span></div>
-          <div class="device-field"><label for="profile-address">Overlay address</label><input id="profile-address" name="address" required autocapitalize="none" spellcheck={false} inputmode="decimal" placeholder="10.44.0.9/24" aria-describedby="profile-address-hint" /><span id="profile-address-hint">Assign this iPhone its own unused address.</span></div>
+          <div class="device-field"><label for="profile-address">Overlay address</label><input id="profile-address" name="address" required autocapitalize="none" spellcheck={false} inputmode="decimal" placeholder="10.44.0.9/24" aria-describedby="profile-address-hint" /><span id="profile-address-hint">Assign this device its own unused address.</span></div>
           <div class="device-field"><label for="profile-peers">Peer addresses</label><textarea id="profile-peers" name="peers" rows="2" autocapitalize="none" spellcheck={false} placeholder="quic://192.0.2.10:11012" aria-describedby="profile-peers-hint" /><span id="profile-peers-hint">Enter one address per line. A tracker can replace known peer addresses.</span></div>
           <label class="device-field">Discovery trackers<textarea name="trackers" rows="2" autocapitalize="none" spellcheck={false} placeholder="https://your-tracker.example/announce" /></label>
         </Show>
@@ -147,6 +147,9 @@ export default function DeviceApp() {
   let timer: number | undefined;
   let disposed = false;
   let revision = 0;
+  // Native calls can complete before Solid publishes a batched signal update.
+  // Keep the scheduler independent of the rendered status.
+  let actionPending = false;
   let polling = false;
   let refreshPending = false;
   const connected = () => status().state === "connected";
@@ -180,14 +183,16 @@ export default function DeviceApp() {
   };
   const refresh = async () => {
     window.clearTimeout(timer);
-    if (disposed || document.hidden || busy()) return;
+    if (disposed || document.hidden || actionPending) return;
     if (polling) { refreshPending = true; return }
+    let interval = 2000;
     polling = true;
     refreshPending = false;
     const mine = revision;
     try {
       const next = await vpnCommand<VpnPoll>("poll");
       if (!disposed && mine === revision) {
+        interval = next.status.state === "connected" ? 1000 : 2000;
         applyStatus(next.status);
         if (next.status.state === "connected" && next.snapshot) updateSnapshot(next.snapshot);
         setPollError("");
@@ -196,19 +201,20 @@ export default function DeviceApp() {
       if (!disposed && mine === revision) setPollError(String(caught));
     } finally {
       polling = false;
-      if (!disposed && !document.hidden && !busy()) {
+      if (!disposed && !document.hidden && !actionPending) {
         if (refreshPending || mine !== revision) void refresh();
-        else timer = window.setTimeout(refresh, connected() ? 1000 : 2000);
+        else timer = window.setTimeout(refresh, interval);
       }
     }
   };
   const action = async (name: string, payload: Record<string, unknown> = {}, formHandlesError = false) => {
+    actionPending = true;
     setBusy(true);
     setFailure("");
     revision++;
     try { applyStatus(await vpnCommand<VpnStatus>(name, payload)); }
     catch (caught) { if (!formHandlesError) setFailure(caught instanceof Error ? caught.message : String(caught)); throw caught; }
-    finally { setBusy(false); refresh(); }
+    finally { actionPending = false; setBusy(false); void refresh(); }
   };
   const toggle = () => {
     if (!status().profile) { openSetup(); return }
@@ -270,12 +276,12 @@ export default function DeviceApp() {
             <section class={["device-connection", { online: connected() }]} aria-label="VPN connection">
               <div class="device-connection-top"><span class={["device-status", { online: connected() }]}><span />{labels[status().state]}</span><Glyph name="shield" /></div>
               <button type="button" class="device-power" aria-label={running() ? "Disconnect VPN" : status().profile ? "Connect VPN" : "Add a network"} disabled={changing()} onClick={toggle}><Glyph name="connect" size={46} /></button>
-              <div class="device-connection-title"><h2>{status().profile?.name || "Connect this iPhone"}</h2><p>{connected() ? visiblePeers().length ? `${visiblePeers().length} machines available` : "Looking for network members…" : status().profile ? "Ready to connect this iPhone." : "Connect your iPhone to your machines."}</p></div>
+              <div class="device-connection-title"><h2>{status().profile?.name || "Connect this device"}</h2><p>{connected() ? visiblePeers().length ? `${visiblePeers().length} machines available` : "Looking for network members…" : status().profile ? "Ready to connect this device." : "Connect this device to your machines."}</p></div>
               <button type="button" class="device-connect-button" disabled={changing()} onClick={toggle}>{changing() ? `${labels[status().state]}…` : running() ? "Disconnect" : status().profile ? "Connect" : "Add a network"}<Glyph name={running() ? "connect" : "arrow"} size={18} /></button>
               <Show when={connected() && status().connectedAt}><p class="device-connected-time">Active for {ago(now() - status().connectedAt!)}</p></Show>
             </section>
             <div class="device-overview-side">
-              <section class="device-card device-network-card"><div class="device-section-title"><h2>This iPhone</h2><span class="device-label">PRIVATE</span></div><p class="device-address">{node()?.ipv4_addr?.split("/")[0] || "No address yet"}</p><p class="device-secondary">{status().profile?.name || "No network configured"}</p><div class="device-network-footer"><span>MTU {status().mtu}</span><span>Native packet tunnel</span></div></section>
+              <section class="device-card device-network-card"><div class="device-section-title"><h2>This device</h2><span class="device-label">PRIVATE</span></div><p class="device-address">{node()?.ipv4_addr?.split("/")[0] || "No address yet"}</p><p class="device-secondary">{status().profile?.name || "No network configured"}</p><div class="device-network-footer"><span>MTU {status().mtu}</span><span>Native packet tunnel</span></div></section>
               <section class="device-traffic" aria-label="Current traffic">
                 <div class="device-card"><span class="device-traffic-icon"><Glyph name="down" size={19} /></span><span class="device-secondary">Download</span><b>{rate(incoming())}</b></div>
                 <div class="device-card"><span class="device-traffic-icon upload"><Glyph name="up" size={19} /></span><span class="device-secondary">Upload</span><b>{rate(outgoing())}</b></div>

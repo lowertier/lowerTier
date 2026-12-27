@@ -8,7 +8,7 @@ import { installVpnFixture } from "../../lowertier/gui/e2e/vpn-fixture.mjs";
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const frontend = join(root, "lowertier/gui");
 const output = resolve(process.argv[2] ?? join(root, "docs/ios-app-preview"));
-const evidence = join(root, "benchmark-results/.work/ios-review-20261116/renders");
+const evidence = join(root, "benchmark-results/.work/ios-v0.0.6-shots/browser-review");
 const require = createRequire(join(frontend, "package.json"));
 const { webkit } = require("@playwright/test");
 const pages = [
@@ -105,7 +105,7 @@ try {
     const html = await page.evaluate(({ title, fixture }) => {
       const clone = document.documentElement.cloneNode(true);
       clone.dataset.theme = document.documentElement.dataset.theme || (matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
-      clone.querySelector("title").textContent = `LowTier iOS · ${title}`;
+      clone.querySelector("title").textContent = `LowTier mobile web · ${title}`;
       clone.querySelectorAll("script, link[rel=modulepreload]").forEach((element) => element.remove());
       clone.querySelectorAll('link[rel="stylesheet"]').forEach((element) => element.remove());
       const stylesheet = document.createElement("link");
@@ -175,10 +175,10 @@ try {
   await writeFile(join(output, "index.html"), `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; form-action 'none'; base-uri 'none'">
-<title>LowTier iOS app review</title><link rel="stylesheet" href="app.css"></head>
+<title>LowTier mobile web review</title><link rel="stylesheet" href="app.css"></head>
 <body class="device-mode-active"><main class="render-gallery">
-<h1>LowTier iOS app review</h1>
-<p>These HTML pages come from the production frontend. Connected states use explicit browser fixtures.
+<h1>LowTier mobile web review</h1>
+<p>These HTML pages show the browser layout. The native SwiftUI app has a separate interface. Connected states use explicit browser fixtures.
 These renders do not establish a working VPN session. The page links work without JavaScript.</p>
 <ul class="render-pages">${links}</ul>
 <h2>Control path</h2>
