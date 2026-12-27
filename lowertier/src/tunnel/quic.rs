@@ -2518,7 +2518,10 @@ fn datagram_packet_group(bytes: &Bytes) -> Option<u64> {
     )))
 }
 
-fn packet_from_tunnel_payload(bytes: Bytes, header_length: usize) -> Result<ZCPacket, TunnelError> {
+fn packet_from_tunnel_payload(
+    bytes: BytesMut,
+    header_length: usize,
+) -> Result<ZCPacket, TunnelError> {
     if bytes.len().saturating_sub(header_length) < PEER_MANAGER_HEADER_SIZE {
         return Err(TunnelError::InvalidPacket(format!(
             "QUIC DATAGRAM is too short: {} < {}",
@@ -2526,9 +2529,6 @@ fn packet_from_tunnel_payload(bytes: Bytes, header_length: usize) -> Result<ZCPa
             PEER_MANAGER_HEADER_SIZE
         )));
     }
-    let bytes = bytes
-        .try_into_mut()
-        .unwrap_or_else(|bytes| BytesMut::from(bytes.as_ref()));
     Ok(ZCPacket::new_from_buf_with_prefix(
         bytes,
         header_length,
@@ -2538,7 +2538,7 @@ fn packet_from_tunnel_payload(bytes: Bytes, header_length: usize) -> Result<ZCPa
 
 #[cfg(test)]
 fn decode_quic_datagram(bytes: Bytes, stream_id: u64) -> Result<ZCPacket, TunnelError> {
-    match decode_quic_datagram_parts(bytes, stream_id)? {
+    match decode_quic_datagram_parts(bytes.into(), stream_id)? {
         DecodedDatagram::Whole(packet) => Ok(packet),
         DecodedDatagram::Fragment { .. } => Err(TunnelError::InvalidPacket(
             "CONNECT-IP DATAGRAM fragment needs reassembly".to_owned(),
@@ -2557,7 +2557,7 @@ enum DecodedDatagram {
 }
 
 fn decode_quic_datagram_parts(
-    bytes: Bytes,
+    bytes: BytesMut,
     stream_id: u64,
 ) -> Result<DecodedDatagram, TunnelError> {
     let (quarter_stream_id, quarter_length) = decode_quic_varint(&bytes).ok_or_else(|| {
@@ -2591,7 +2591,9 @@ fn decode_quic_datagram_parts(
                 id,
                 index,
                 count,
-                payload: bytes.slice(header_length + DATAGRAM_FRAGMENT_HEADER_LEN..),
+                payload: bytes
+                    .freeze()
+                    .slice(header_length + DATAGRAM_FRAGMENT_HEADER_LEN..),
             })
         }
         _ => Err(TunnelError::InvalidPacket(
@@ -2607,7 +2609,7 @@ fn decode_quic_datagram_parts(
 struct QuicHybridReader {
     reliable: mpsc::Receiver<BatchStreamItem>,
     connection: Arc<ConnWrapper>,
-    datagrams: Pin<Box<quinn::ReadDatagrams>>,
+    datagrams: Pin<Box<quinn::ReadDatagrams<BytesMut>>>,
     connect_stream_id: u64,
     poll_datagram_first: bool,
     datagrams_active: bool,
@@ -2626,7 +2628,7 @@ impl QuicHybridReader {
         let datagrams = Box::pin(
             connection
                 .conn
-                .read_datagrams(Vec::with_capacity(batch_limit), batch_limit),
+                .read_datagrams_mut(Vec::with_capacity(batch_limit), batch_limit),
         );
         Self {
             reliable,
@@ -2641,7 +2643,7 @@ impl QuicHybridReader {
         }
     }
 
-    fn decode_datagram_batch(&mut self, datagrams: &mut Vec<Bytes>) -> Option<PacketBatch> {
+    fn decode_datagram_batch(&mut self, datagrams: &mut Vec<BytesMut>) -> Option<PacketBatch> {
         let _stage =
             self.connection
                 .telemetry
@@ -2680,7 +2682,7 @@ impl QuicHybridReader {
                     self.datagrams.as_mut().set(
                         self.connection
                             .conn
-                            .read_datagrams(datagrams, packet_batch_limit()),
+                            .read_datagrams_mut(datagrams, packet_batch_limit()),
                     );
                     if let Some(batch) = batch {
                         return Poll::Ready(Some(Ok(batch)));
@@ -7343,7 +7345,7 @@ mod tests {
         let mut reassembly = DatagramFragments::new();
         let mut assembled = None;
         for fragment in fragments {
-            if let Some(packet) = reassembly.ingest(fragment, 0) {
+            if let Some(packet) = reassembly.ingest(fragment.into(), 0) {
                 assembled = Some(packet);
             }
         }
@@ -7360,6 +7362,21 @@ mod tests {
             select_quic_delivery(&control, Some(usize::MAX)),
             QuicDelivery::ReliableStream
         );
+    }
+
+    #[test]
+    fn quic_datagram_shared_mutable_slot_reaches_zcpacket_in_place() {
+        let mut packet = ZCPacket::new_with_payload(&[0xab; 1024]);
+        packet.fill_peer_manager_hdr(7, 9, crate::tunnel::packet_def::PacketType::Data as u8);
+        let encoded = encode_quic_datagram(packet, 0);
+        let mut slot = BytesMut::zeroed(encoded.len() * 2);
+        slot[..encoded.len()].copy_from_slice(&encoded);
+        let bytes = slot.split_to(encoded.len());
+        let ptr = bytes[connect_ip_datagram_overhead(0)..].as_ptr();
+        let packet = DatagramFragments::new().ingest(bytes, 0).unwrap();
+        assert_eq!(packet.tunnel_payload().as_ptr(), ptr);
+        assert_eq!(packet.payload(), &[0xab; 1024]);
+        assert!(slot.iter().all(|&b| b == 0));
     }
 
     #[test]

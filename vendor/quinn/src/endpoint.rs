@@ -752,7 +752,8 @@ impl std::ops::Deref for EndpointRef {
 /// datagram limit, connection flow-control windows and kernel socket buffers.
 /// Every slot always fits the socket's full GRO segment count.
 struct ReceiveBuffer {
-    storage: Vec<u8>,
+    storage: Vec<proto::ReceiveSlot>,
+    retired: VecDeque<proto::ReceiveSlot>,
     stride: usize,
     initial_slots: usize,
     low_usage_since: Option<Instant>,
@@ -776,30 +777,69 @@ impl ReceiveBuffer {
             BATCH_SIZE
         };
         Self {
-            storage: vec![0; stride * initial_slots],
+            storage: (0..initial_slots).map(|_| Self::slot(stride)).collect(),
+            retired: VecDeque::new(),
             stride,
             initial_slots,
             low_usage_since: None,
         }
     }
 
+    fn slot(stride: usize) -> proto::ReceiveSlot {
+        // Keep several ordinary receives in the same allocation even on
+        // GRO-capable sockets that rarely return a coalesced message.
+        // A 1500 x 64 GRO slot stays below 128 KiB including rolling space.
+        proto::ReceiveSlot::new(stride + stride.saturating_mul(8).min(32 * 1024))
+    }
+
     fn slots(&self) -> usize {
-        self.storage.len() / self.stride
+        self.storage.len()
+    }
+
+    fn segments(
+        &mut self,
+        index: usize,
+        len: usize,
+        stride: usize,
+    ) -> impl Iterator<Item = proto::ReceiveSegment> + use<> {
+        let slot = &mut self.storage[index];
+        if slot.remaining() - len >= self.stride {
+            return slot.segments(len, stride, false);
+        }
+
+        // Only probe a bounded number of retired allocations per message.
+        // A slow application can pin at most one extra set of socket slots.
+        let mut replacement = None;
+        for _ in 0..self.retired.len().min(2) {
+            let mut candidate = self.retired.pop_front().unwrap();
+            if candidate.reclaim() {
+                replacement = Some(candidate);
+                break;
+            }
+            self.retired.push_back(candidate);
+        }
+        if replacement.is_none() && self.retired.len() < self.storage.len() {
+            replacement = Some(Self::slot(self.stride));
+        }
+        let Some(next) = replacement else {
+            return self.storage[index].segments(len, stride, true);
+        };
+        let mut retired = mem::replace(&mut self.storage[index], next);
+        let segments = retired.segments(len, stride, false);
+        self.retired.push_back(retired);
+        segments
     }
 
     fn grow(&mut self) {
         self.low_usage_since = None;
         let slots = self.slots().saturating_mul(2).min(BATCH_SIZE);
-        self.storage.resize(self.stride * slots, 0);
+        self.storage.resize_with(slots, || Self::slot(self.stride));
     }
 
     fn reset(&mut self) {
         self.low_usage_since = None;
-        let length = self.stride * self.initial_slots;
-        if self.storage.len() > length {
-            self.storage.truncate(length);
-            self.storage.shrink_to_fit();
-        }
+        self.storage.truncate(self.initial_slots);
+        self.retired.clear();
     }
 
     fn observe_usage(&mut self, messages: usize, now: Instant) {
@@ -810,9 +850,8 @@ impl ReceiveBuffer {
         }
         let since = self.low_usage_since.get_or_insert(now);
         if now.saturating_duration_since(*since) >= std::time::Duration::from_secs(30) {
-            self.storage
-                .truncate(self.stride * (slots / 2).max(self.initial_slots));
-            self.storage.shrink_to_fit();
+            self.storage.truncate((slots / 2).max(self.initial_slots));
+            self.retired.clear();
             self.low_usage_since = Some(now);
         }
     }
@@ -866,13 +905,20 @@ impl RecvState {
         let mut peak_messages = 0;
         let mut metas = [RecvMeta::default(); BATCH_SIZE];
         let slots = self.recv_buf.slots();
-        let mut iovs: [IoSliceMut; BATCH_SIZE] = {
-            let mut bufs = self.recv_buf.storage.chunks_mut(self.recv_buf.stride);
-            // Empty suffix descriptors never reach the socket implementation.
-            std::array::from_fn(|_| IoSliceMut::new(bufs.next().unwrap_or(&mut [])))
-        };
         loop {
-            match socket.poll_recv(cx, &mut iovs[..slots], &mut metas[..slots]) {
+            let received = {
+                let stride = self.recv_buf.stride;
+                let mut slots_iter = self.recv_buf.storage.iter_mut();
+                let mut iovs: [IoSliceMut; BATCH_SIZE] = std::array::from_fn(|_| {
+                    IoSliceMut::new(
+                        slots_iter
+                            .next()
+                            .map_or(&mut [][..], |slot| &mut slot.writable()[..stride]),
+                    )
+                });
+                socket.poll_recv(cx, &mut iovs[..slots], &mut metas[..slots])
+            };
+            match received {
                 Poll::Ready(Ok(msgs)) => {
                     peak_messages = peak_messages.max(msgs);
                     let logical_datagrams = metas
@@ -884,15 +930,10 @@ impl RecvState {
                     let connection_events = &mut self.connection_events;
                     let batch_hint = logical_datagrams.clamp(2, 64);
                     let mut response_buffer = Vec::new();
-                    for (meta, buf) in metas.iter().zip(iovs.iter()).take(msgs) {
-                        // Give each logical packet one independent allocation. Both
-                        // `proto::Endpoint::handle` (which converts `BytesMut` via
-                        // `Vec::from`, copying any shared slice) and downstream
-                        // `Bytes::try_into_mut` require uniquely owned packet storage.
-                        for segment in buf[..meta.len].chunks(meta.stride) {
-                            let buf = segment.to_vec();
+                    for (index, meta) in metas[..msgs].iter().enumerate() {
+                        for buf in self.recv_buf.segments(index, meta.len, meta.stride) {
                             response_buffer.clear();
-                            match endpoint.handle_owned(
+                            match endpoint.handle_mut(
                                 now,
                                 meta.addr,
                                 meta.dst_ip,
@@ -937,8 +978,6 @@ impl RecvState {
                         }
                     }
                     if msgs == slots && slots < BATCH_SIZE {
-                        // No packet or IoSlice may retain a reference across growth.
-                        drop(iovs);
                         self.recv_buf.grow();
                         return Ok(PollProgress {
                             received_connection_packet,
@@ -947,7 +986,6 @@ impl RecvState {
                     }
                 }
                 Poll::Pending => {
-                    drop(iovs);
                     self.recv_buf.observe_usage(peak_messages, now);
                     return Ok(PollProgress {
                         received_connection_packet,
@@ -965,8 +1003,7 @@ impl RecvState {
             }
             if receive_cycle_complete(*receive_work) {
                 // A saturated cycle is not a quiet interval even if each syscall
-                // returned few messages. Drop views before any possible resize.
-                drop(iovs);
+                // returned few messages.
                 self.recv_buf.low_usage_since = None;
                 return Ok(PollProgress {
                     received_connection_packet,
@@ -981,7 +1018,7 @@ fn logical_datagram_count(len: usize, stride: usize) -> usize {
     if len == 0 {
         0
     } else {
-        len.div_ceil(stride.max(1))
+        len.div_ceil(if stride == 0 { len } else { stride })
     }
 }
 
@@ -1014,10 +1051,48 @@ mod tests {
     use udp::BATCH_SIZE;
 
     #[test]
+    fn single_messages_advance_without_replacing_the_gro_slot() {
+        let mut buffer = ReceiveBuffer::new(1500, 64);
+        let start = buffer.storage[0].writable().as_ptr() as usize;
+        let mut held = Vec::new();
+        for i in 1..=20 {
+            held.push(buffer.segments(0, 1342, 1342).next().unwrap());
+            assert_eq!(
+                buffer.storage[0].writable().as_ptr() as usize,
+                start + i * 1342
+            );
+            assert!(buffer.storage[0].remaining() >= buffer.stride);
+        }
+        assert!(buffer.retired.is_empty());
+    }
+
+    #[test]
+    fn gro_slots_recycle_after_backpressure_and_preserve_short_tail() {
+        let mut buffer = ReceiveBuffer::new(1500, 64);
+        let slots = buffer.slots();
+        let mut held = Vec::new();
+        for i in 0..slots * 2 {
+            let index = i % slots;
+            let packets: Vec<_> = buffer.segments(index, 60_001, 1200).collect();
+            assert_eq!(packets.len(), 51);
+            held.push(packets);
+            assert!(buffer.storage[index].remaining() >= buffer.stride);
+            assert!(buffer.retired.len() <= slots);
+        }
+        assert_eq!(buffer.retired.len(), slots);
+        drop(held);
+        let previous = buffer.storage[0].writable().as_ptr();
+        drop(buffer.segments(0, 60_001, 1200));
+        assert_ne!(buffer.storage[0].writable().as_ptr(), previous);
+        assert_eq!(buffer.retired.len(), slots);
+    }
+
+    #[test]
     fn gro_work_count_uses_logical_datagrams() {
         assert_eq!(logical_datagram_count(64 * 1350, 1350), 64);
         assert_eq!(logical_datagram_count(63 * 1350 + 700, 1350), 64);
         assert_eq!(logical_datagram_count(1350, 1350), 1);
+        assert_eq!(logical_datagram_count(1350, 0), 1);
     }
 
     #[test]
@@ -1029,23 +1104,30 @@ mod tests {
     fn gro_scratch_starts_small_and_grows_to_the_existing_batch_ceiling() {
         let mut buffer = ReceiveBuffer::new(1500, 64);
         let initial_slots = super::INITIAL_GRO_SLOTS.min(BATCH_SIZE);
-        let initial_len = 1500 * 64 * initial_slots;
         assert_eq!(buffer.slots(), initial_slots);
-        assert_eq!(buffer.storage.len(), initial_len);
-        buffer.storage.fill(0xa5);
+        for slot in &mut buffer.storage {
+            assert!(slot.remaining() >= 1500 * 64);
+            slot.writable().fill(0xa5);
+        }
         for _ in 0..16 {
-            let previous = buffer.storage.len();
+            let previous = buffer.slots();
             buffer.grow();
             assert!(buffer.slots() <= BATCH_SIZE);
-            assert_eq!(&buffer.storage[..initial_len], vec![0xa5; initial_len]);
-            assert!(buffer.storage[previous..].iter().all(|byte| *byte == 0));
+            for slot in &mut buffer.storage[..initial_slots] {
+                assert!(slot.writable().iter().all(|&b| b == 0xa5));
+            }
+            for slot in &mut buffer.storage[previous..] {
+                assert!(slot.writable().iter().all(|&b| b == 0));
+            }
         }
-        assert_eq!(buffer.storage.len(), 1500 * 64 * BATCH_SIZE);
+        assert_eq!(buffer.slots(), BATCH_SIZE);
         buffer.reset();
-        assert_eq!(buffer.storage.len(), initial_len);
-        assert!(buffer.storage.capacity() < 1500 * 64 * BATCH_SIZE || BATCH_SIZE <= initial_slots);
+        assert_eq!(buffer.slots(), initial_slots);
+        assert!(buffer.retired.is_empty());
         buffer.grow();
-        assert!(buffer.storage[initial_len..].iter().all(|byte| *byte == 0));
+        for slot in &mut buffer.storage[initial_slots..] {
+            assert!(slot.writable().iter().all(|&b| b == 0));
+        }
     }
 
     #[test]
@@ -1056,7 +1138,7 @@ mod tests {
         buffer.grow();
         buffer.reset();
         assert_eq!(buffer.storage.as_ptr(), allocation);
-        assert_eq!(buffer.storage.len(), 1500 * BATCH_SIZE);
+        assert!(buffer.storage.iter().all(|s| s.remaining() >= 1500));
     }
 
     #[test]
@@ -1081,10 +1163,8 @@ mod tests {
         assert_eq!(buffer.slots(), (slots / 2).max(buffer.initial_slots));
         buffer.grow();
         assert_eq!(buffer.slots(), slots);
-        assert!(
-            buffer.storage[1500 * 64 * (slots / 2).max(buffer.initial_slots)..]
-                .iter()
-                .all(|b| *b == 0)
-        );
+        for slot in &mut buffer.storage[(slots / 2).max(buffer.initial_slots)..] {
+            assert!(slot.writable().iter().all(|&b| b == 0));
+        }
     }
 }

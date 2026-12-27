@@ -26,7 +26,7 @@ use crate::{
 pub struct PartialDecode {
     plain_header: ProtectedHeader,
     buf: io::Cursor<BytesMut>,
-    retained_bytes: usize,
+    retention: crate::receive::Retention,
 }
 
 #[allow(clippy::len_without_is_empty)]
@@ -40,10 +40,10 @@ impl PartialDecode {
     ) -> Result<(Self, Option<BytesMut>), PacketDecodeError> {
         // External slices can hide a larger allocation. Recover its capacity before splitting.
         let storage: Vec<u8> = bytes.into();
-        let retained_bytes = storage.capacity();
+        let retention = storage.capacity();
         Self::new_with_retained_bytes(
             BytesMut::from(Bytes::from(storage)),
-            retained_bytes,
+            retention.into(),
             cid_parser,
             supported_versions,
             grease_quic_bit,
@@ -52,12 +52,12 @@ impl PartialDecode {
 
     pub(crate) fn new_with_retained_bytes(
         bytes: BytesMut,
-        retained_bytes: usize,
+        retention: crate::receive::Retention,
         cid_parser: &(impl ConnectionIdParser + ?Sized),
         supported_versions: &[u32],
         grease_quic_bit: bool,
     ) -> Result<(Self, Option<BytesMut>), PacketDecodeError> {
-        debug_assert!(retained_bytes >= bytes.len());
+        debug_assert!(retention.bytes >= bytes.len());
         let mut buf = io::Cursor::new(bytes);
         let plain_header =
             ProtectedHeader::decode(&mut buf, cid_parser, supported_versions, grease_quic_bit)?;
@@ -71,7 +71,7 @@ impl PartialDecode {
                 Self {
                     plain_header,
                     buf,
-                    retained_bytes,
+                    retention,
                 },
                 None,
             )),
@@ -84,7 +84,7 @@ impl PartialDecode {
                     Self {
                         plain_header,
                         buf,
-                        retained_bytes,
+                        retention,
                     },
                     rest,
                 ))
@@ -97,8 +97,8 @@ impl PartialDecode {
         self.buf.get_ref()
     }
 
-    pub(crate) fn retained_bytes(&self) -> usize {
-        self.retained_bytes
+    pub(crate) fn retention(&self) -> crate::receive::Retention {
+        self.retention
     }
 
     pub(crate) fn initial_header(&self) -> Option<&ProtectedInitialHeader> {
@@ -156,7 +156,7 @@ impl PartialDecode {
         let Self {
             plain_header,
             mut buf,
-            retained_bytes,
+            retention,
         } = self;
 
         if let Initial(ProtectedInitialHeader {
@@ -194,7 +194,7 @@ impl PartialDecode {
                 }),
                 header_data,
                 payload: bytes,
-                retained_bytes,
+                retention,
             });
         }
 
@@ -249,7 +249,7 @@ impl PartialDecode {
             header,
             header_data: PacketHeaderBytes::split_from(&mut bytes, header_len),
             payload: bytes,
-            retained_bytes,
+            retention,
         })
     }
 
@@ -318,7 +318,7 @@ pub(crate) struct Packet {
     pub(crate) header: Header,
     pub(crate) header_data: PacketHeaderBytes,
     pub(crate) payload: BytesMut,
-    pub(crate) retained_bytes: usize,
+    pub(crate) retention: crate::receive::Retention,
 }
 
 impl Packet {
@@ -335,7 +335,7 @@ pub(crate) struct InitialPacket {
     pub(crate) header: InitialHeader,
     pub(crate) header_data: PacketHeaderBytes,
     pub(crate) payload: BytesMut,
-    pub(crate) retained_bytes: usize,
+    pub(crate) retention: crate::receive::Retention,
 }
 
 impl From<InitialPacket> for Packet {
@@ -344,7 +344,7 @@ impl From<InitialPacket> for Packet {
             header: Header::Initial(x.header),
             header_data: x.header_data,
             payload: x.payload,
-            retained_bytes: x.retained_bytes,
+            retention: x.retention,
         }
     }
 }
@@ -1081,27 +1081,27 @@ mod tests {
         let server = initial_keys(Version::V1, dcid, Side::Server, &suite);
         let supported_versions = crate::DEFAULT_SUPPORTED_VERSIONS.to_vec();
         buf.extend_from_within(..);
-        let retained_bytes = buf.capacity();
+        let retention = crate::receive::Retention::from(buf.capacity());
         let pointer = buf.as_ptr();
         let (decode, rest) = PartialDecode::new_with_retained_bytes(
             BytesMut::from(Bytes::from(buf)),
-            retained_bytes,
+            retention,
             &FixedLengthConnectionIdParser::new(0),
             &supported_versions,
             false,
         )
         .unwrap();
         assert_eq!(decode.data().as_ptr(), pointer);
-        assert_eq!(decode.retained_bytes(), retained_bytes);
+        assert_eq!(decode.retention().bytes, retention.bytes);
         let (tail, rest) = PartialDecode::new_with_retained_bytes(
             rest.unwrap(),
-            retained_bytes,
+            retention,
             &FixedLengthConnectionIdParser::new(0),
             &supported_versions,
             false,
         )
         .unwrap();
-        assert_eq!(tail.retained_bytes(), retained_bytes);
+        assert_eq!(tail.retention().bytes, retention.bytes);
         assert_eq!(tail.data(), decode.data());
         assert!(rest.is_none());
         let mut packet = decode.finish(Some(&*server.header.remote)).unwrap();

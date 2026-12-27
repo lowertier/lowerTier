@@ -281,7 +281,7 @@ impl DatagramFragments {
         }
     }
 
-    pub(super) fn ingest(&mut self, bytes: Bytes, stream_id: u64) -> Option<ZCPacket> {
+    pub(super) fn ingest(&mut self, bytes: BytesMut, stream_id: u64) -> Option<ZCPacket> {
         match decode_quic_datagram_parts(bytes, stream_id) {
             Ok(DecodedDatagram::Whole(packet)) => Some(packet),
             Ok(DecodedDatagram::Fragment {

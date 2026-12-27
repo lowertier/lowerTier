@@ -13,7 +13,7 @@ use std::{
     task::{ready, Context, Poll, Waker},
 };
 
-use bytes::Bytes;
+use bytes::{Bytes, BytesMut};
 use pin_project_lite::pin_project;
 use rustc_hash::FxHashMap;
 use thiserror::Error;
@@ -580,9 +580,28 @@ impl Connection {
     ///
     /// This method reuses `datagrams` and waits until one datagram is ready.
     /// It moves at most `max_datagrams` entries under one connection lock.
-    pub fn read_datagrams(&self, mut datagrams: Vec<Bytes>, max_datagrams: usize) -> ReadDatagrams {
+    pub fn read_datagrams(&self, datagrams: Vec<Bytes>, max_datagrams: usize) -> ReadDatagrams {
+        self.read_batch(datagrams, max_datagrams, |d| d.recv())
+    }
+
+    /// Receive a bounded batch of mutable payloads, preserving socket views.
+    pub fn read_datagrams_mut(
+        &self,
+        datagrams: Vec<BytesMut>,
+        max_datagrams: usize,
+    ) -> ReadDatagrams<BytesMut> {
+        self.read_batch(datagrams, max_datagrams, |d| d.recv_mut())
+    }
+
+    fn read_batch<T>(
+        &self,
+        mut datagrams: Vec<T>,
+        max_datagrams: usize,
+        read: fn(&mut proto::Datagrams<'_>) -> Option<T>,
+    ) -> ReadDatagrams<T> {
         datagrams.clear();
         ReadDatagrams {
+            read,
             conn: self.0.clone(),
             datagrams: Some(datagrams),
             max_datagrams: max_datagrams.max(1),
@@ -1294,17 +1313,18 @@ impl Future for ReadDatagram<'_> {
 
 pin_project! {
     /// Future produced by [`Connection::read_datagrams`].
-    pub struct ReadDatagrams {
+    pub struct ReadDatagrams<T = Bytes> {
         conn: ConnectionRef,
-        datagrams: Option<Vec<Bytes>>,
+        read: fn(&mut proto::Datagrams<'_>) -> Option<T>,
+        datagrams: Option<Vec<T>>,
         max_datagrams: usize,
         #[pin]
         notify: OwnedNotified,
     }
 }
 
-impl Future for ReadDatagrams {
-    type Output = Result<Vec<Bytes>, ConnectionError>;
+impl<T> Future for ReadDatagrams<T> {
+    type Output = Result<Vec<T>, ConnectionError>;
 
     fn poll(self: Pin<&mut Self>, ctx: &mut Context<'_>) -> Poll<Self::Output> {
         let mut this = self.project();
@@ -1314,7 +1334,7 @@ impl Future for ReadDatagrams {
             .as_mut()
             .expect("a completed datagram batch future cannot be polled again");
         while datagrams.len() < *this.max_datagrams {
-            let Some(datagram) = state.inner.datagrams().recv() else {
+            let Some(datagram) = (this.read)(&mut state.inner.datagrams()) else {
                 break;
             };
             datagrams.push(datagram);

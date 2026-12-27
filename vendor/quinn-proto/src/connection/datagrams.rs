@@ -6,7 +6,8 @@ use std::{
     },
 };
 
-use bytes::Bytes;
+use crate::receive::Retention;
+use bytes::{Bytes, BytesMut};
 use thiserror::Error;
 use tracing::{debug, trace};
 
@@ -233,6 +234,14 @@ impl Datagrams<'_> {
         self.conn.datagrams.recv()
     }
 
+    /// Receive mutable storage without freezing disjoint socket views.
+    pub fn recv_mut(&mut self) -> Option<BytesMut> {
+        self.conn.datagrams.pop().map(|data| match data {
+            Payload::Mutable(data) => data,
+            Payload::Shared(data) => data.into(),
+        })
+    }
+
     /// Bytes available in the outgoing datagram buffer
     ///
     /// When greater than zero, [`send`](Self::send)ing a datagram of at most this size is
@@ -257,6 +266,8 @@ pub(super) struct DatagramState {
     /// Payload bytes not yet delivered to the application.
     pub(super) recv_buffered: usize,
     recv_retained: usize,
+    // Count the complete allocation once while any sibling remains queued.
+    slot_refs: rustc_hash::FxHashMap<std::num::NonZeroUsize, usize>,
     incoming: VecDeque<ReceivedDatagram>,
     outgoing: VecDeque<OutgoingDatagram>,
     pub(super) outgoing_total: usize,
@@ -306,9 +317,29 @@ struct OutgoingDatagram {
     queued_at: Instant,
 }
 
+pub(super) enum Payload {
+    Mutable(BytesMut),
+    Shared(Bytes),
+}
+
+impl From<Datagram> for Payload {
+    fn from(frame: Datagram) -> Self {
+        Self::Shared(frame.data)
+    }
+}
+
+impl AsRef<[u8]> for Payload {
+    fn as_ref(&self) -> &[u8] {
+        match self {
+            Self::Mutable(data) => data,
+            Self::Shared(data) => data,
+        }
+    }
+}
+
 struct ReceivedDatagram {
-    data: Bytes,
-    retained_bytes: usize,
+    data: Payload,
+    retention: Retention,
 }
 
 impl DatagramState {
@@ -400,8 +431,8 @@ impl DatagramState {
     }
     pub(super) fn received(
         &mut self,
-        mut datagram: Datagram,
-        mut retained_bytes: usize,
+        datagram: impl Into<Payload>,
+        retained: impl Into<Retention>,
         window: &Option<usize>,
         drop_policy: DatagramReceiveDropPolicy,
     ) -> Result<bool, TransportError> {
@@ -414,43 +445,63 @@ impl DatagramState {
             Some(x) => *x,
         };
 
-        if datagram.data.len() > window {
+        let mut data = datagram.into();
+        let mut retention = retained.into();
+        let len = data.as_ref().len();
+        if len > window {
             return Err(TransportError::PROTOCOL_VIOLATION("oversized datagram"));
         }
 
         // Bound metadata for tiny and empty frames, including deque capacity growth.
-        let max_datagrams = window.div_ceil(2 * std::mem::size_of::<ReceivedDatagram>());
+        // Even tiny nonzero windows can hold two frames. Keep the byte
+        // limits authoritative when the queue metadata outweighs their data.
+        let max_datagrams = window
+            .div_ceil(2 * std::mem::size_of::<ReceivedDatagram>())
+            .max(2);
         let was_empty = self.incoming.is_empty();
-        if max_datagrams == 0 {
+        if window == 0 {
             return Ok(false);
         }
-        if retained_bytes > window {
-            // A small frame can retain a large padded packet. Copy only that oversized allocation.
-            datagram.data = Bytes::copy_from_slice(&datagram.data);
-            retained_bytes = datagram.data.len();
-        }
-        if (datagram.data.len() + self.recv_buffered > window
-            || retained_bytes + self.recv_retained > window
-            || self.incoming.len() >= max_datagrams)
-            && drop_policy == DatagramReceiveDropPolicy::Newest
+        // Compact tiny payloads and avoid evicting otherwise deliverable
+        // packets just to fit a new socket allocation in a small window.
+        let available = window.saturating_sub(self.recv_retained);
+        if retention.bytes > window
+            || (retention.bytes > 4096 && len < 512)
+            || (retention.bytes > available
+                && retention
+                    .slot
+                    .is_some_and(|id| !self.slot_refs.contains_key(&id)))
         {
-            debug!("dropping newest datagram");
-            return Ok(false);
+            let copy = BytesMut::from(data.as_ref());
+            retention = copy.capacity().into();
+            data = Payload::Mutable(copy);
         }
-        while datagram.data.len() + self.recv_buffered > window
-            || retained_bytes + self.recv_retained > window
-            || self.incoming.len() >= max_datagrams
-        {
+        loop {
+            // Evicting the last sibling changes the cost of accepting this view.
+            let charge = match retention.slot {
+                Some(id) if self.slot_refs.contains_key(&id) => 0,
+                _ => retention.bytes,
+            };
+            if len <= window.saturating_sub(self.recv_buffered)
+                && charge <= window.saturating_sub(self.recv_retained)
+                && self.incoming.len() < max_datagrams
+            {
+                self.recv_retained += charge;
+                break;
+            }
+            if drop_policy == DatagramReceiveDropPolicy::Newest {
+                debug!("dropping newest datagram");
+                return Ok(false);
+            }
             debug!("dropping stale datagram");
-            self.recv();
+            self.pop();
         }
-
-        self.recv_buffered += datagram.data.len();
-        self.recv_retained += retained_bytes;
-        self.incoming.push_back(ReceivedDatagram {
-            data: datagram.data,
-            retained_bytes,
-        });
+        if let Some(id) = retention.slot {
+            *self.slot_refs.entry(id).or_default() += 1;
+        }
+        self.recv_buffered += len;
+        self.incoming
+            .push_back(ReceivedDatagram { data, retention });
         Ok(was_empty)
     }
 
@@ -526,11 +577,35 @@ impl DatagramState {
         true
     }
 
-    pub(super) fn recv(&mut self) -> Option<Bytes> {
+    fn pop(&mut self) -> Option<Payload> {
         let datagram = self.incoming.pop_front()?;
-        self.recv_buffered -= datagram.data.len();
-        self.recv_retained -= datagram.retained_bytes;
+        self.recv_buffered -= datagram.data.as_ref().len();
+        let last = if let Some(id) = datagram.retention.slot {
+            let refs = self
+                .slot_refs
+                .get_mut(&id)
+                .expect("queued slot has a charge");
+            *refs -= 1;
+            if *refs == 0 {
+                self.slot_refs.remove(&id);
+                true
+            } else {
+                false
+            }
+        } else {
+            true
+        };
+        if last {
+            self.recv_retained -= datagram.retention.bytes;
+        }
         Some(datagram.data)
+    }
+
+    pub(super) fn recv(&mut self) -> Option<Bytes> {
+        self.pop().map(|data| match data {
+            Payload::Mutable(data) => data.freeze(),
+            Payload::Shared(data) => data,
+        })
     }
 }
 
@@ -557,6 +632,52 @@ pub enum SendDatagramError {
 #[cfg(test)]
 mod mtu_limit_tests {
     use super::*;
+
+    #[test]
+    fn gro_queue_charges_once_until_last_sibling_and_compacts_under_pressure() {
+        let mut slot = crate::ReceiveSlot::new(96_000);
+        let mut state = DatagramState::default();
+        let window = Some(97_000);
+        let policy = DatagramReceiveDropPolicy::Newest;
+        for segment in slot.segments(4096, 1024, false) {
+            state
+                .received(
+                    Payload::Mutable(segment.data),
+                    segment.retention,
+                    &window,
+                    policy,
+                )
+                .unwrap();
+            assert_eq!(state.recv_retained, 96_000);
+        }
+        assert_eq!(state.slot_refs.len(), 1);
+        for _ in 0..3 {
+            drop(state.pop().unwrap());
+            assert_eq!(state.recv_retained, 96_000);
+        }
+        let mut other = crate::ReceiveSlot::new(96_000);
+        let data = other.segments(900, 900, false).next().unwrap();
+        state
+            .received(Payload::Mutable(data.data), data.retention, &window, policy)
+            .unwrap();
+        assert_eq!(state.recv_retained, 96_900);
+        assert!(other.reclaim());
+        drop(state.pop().unwrap());
+        assert!(state.slot_refs.is_empty());
+        assert_eq!(state.recv_retained, 900);
+        drop(state.pop().unwrap());
+        assert_eq!(state.recv_retained, 0);
+        assert!(slot.reclaim());
+
+        let tiny = slot.segments(12, 1024, false).next().unwrap();
+        assert!(tiny.retention.general_parser);
+        state
+            .received(Payload::Mutable(tiny.data), tiny.retention, &window, policy)
+            .unwrap();
+        assert!(slot.reclaim());
+        assert_eq!(state.recv_retained, 12);
+        assert_eq!(state.recv().unwrap().len(), 12);
+    }
 
     #[test]
     fn persistent_queue_delay_pauses_admission_without_discarding_frames() {

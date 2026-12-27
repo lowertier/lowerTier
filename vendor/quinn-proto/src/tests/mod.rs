@@ -3693,6 +3693,100 @@ fn stream_gso() {
 }
 
 #[test]
+fn gro_slot_decrypts_disjoint_datagrams_in_place() {
+    let mut pair = Pair::default();
+    let (client, server) = pair.connect();
+    for value in 1..=3 {
+        pair.client_datagrams(client)
+            .send(Bytes::from(vec![value; 1024]), false)
+            .unwrap();
+    }
+    let now = pair.time;
+    let mut wire = Vec::new();
+    let tx = pair
+        .client_conn_mut(client)
+        .poll_transmit(now, 3, &mut wire)
+        .unwrap();
+    let stride = tx.segment_size.expect("GSO train");
+    assert_eq!(tx.size, stride * 3);
+    let mut slot = ReceiveSlot::new(96_000);
+    slot.writable()[..tx.size].copy_from_slice(&wire);
+    let base = slot.writable().as_ptr() as usize;
+    let remote = pair.client.addr;
+    for segment in slot.segments(tx.size, stride, false) {
+        let event = pair
+            .server
+            .handle_mut(now, remote, None, tx.ecn, segment, &mut Vec::new());
+        let Some(DatagramEvent::ConnectionEvent(ch, event)) = event else {
+            panic!("expected connection packet")
+        };
+        assert_eq!(ch, server);
+        pair.server_conn_mut(server).handle_event(event);
+    }
+    let mut views = Vec::new();
+    for i in 0..3 {
+        let mut data = pair.server_datagrams(server).recv_mut().unwrap();
+        assert_eq!(&data[..], &[i as u8 + 1; 1024]);
+        let start = data.as_ptr() as usize;
+        assert!(
+            start >= base + stride * i && start + data.len() <= base + stride * (i + 1),
+            "payload was copied out of its encrypted segment"
+        );
+        data[0] = 9;
+        views.push(data);
+    }
+    assert!(!slot.reclaim());
+    drop(views);
+    assert!(slot.reclaim());
+    assert_eq!(slot.writable().as_ptr() as usize, base);
+    assert_eq!(pair.server_conn_mut(server).stats().frame_rx.datagram, 3);
+}
+
+#[test]
+fn gro_short_tail_and_key_transition_use_regular_decoder() {
+    for update in [false, true] {
+        let mut pair = Pair::default();
+        let (client, server) = pair.connect();
+        if update {
+            pair.client_conn_mut(client).force_key_update();
+        }
+        for size in [1024, 768] {
+            pair.client_datagrams(client)
+                .send(Bytes::from(vec![0xde; size]), false)
+                .unwrap();
+        }
+        let now = pair.time;
+        let mut wire = Vec::new();
+        let tx = pair
+            .client_conn_mut(client)
+            .poll_transmit(now, 2, &mut wire)
+            .unwrap();
+        let stride = tx.segment_size.unwrap();
+        assert!(tx.size > stride && tx.size < 2 * stride);
+        let mut slot = ReceiveSlot::new(96_000);
+        let base = slot.writable().as_ptr() as usize;
+        slot.writable()[..tx.size].copy_from_slice(&wire);
+        let remote = pair.client.addr;
+        for segment in slot.segments(tx.size, stride, false) {
+            let event = pair
+                .server
+                .handle_mut(now, remote, None, tx.ecn, segment, &mut Vec::new());
+            let Some(DatagramEvent::ConnectionEvent(_, event)) = event else {
+                panic!("missing packet")
+            };
+            pair.server_conn_mut(server).handle_event(event);
+        }
+        for size in [1024, 768] {
+            let data = pair.server_datagrams(server).recv_mut().unwrap();
+            assert_eq!(data.as_ref(), vec![0xde; size]);
+            // The immutable parser cannot transfer shared storage to recv_mut.
+            let in_slot = (base..base + tx.size).contains(&(data.as_ptr() as usize));
+            assert_eq!(in_slot, !update && size == 1024);
+        }
+    }
+}
+
+#[test]
 fn datagram_gso() {
     let _guard = subscribe();
     let mut pair = Pair::default();

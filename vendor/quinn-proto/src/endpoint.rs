@@ -172,13 +172,37 @@ impl Endpoint {
         data: Vec<u8>,
         buf: &mut Vec<u8>,
     ) -> Option<DatagramEvent> {
-        let retained_bytes = data.capacity();
-        let data = BytesMut::from(Bytes::from(data));
+        let retention = data.capacity().into();
+        self.handle_mut(
+            now,
+            remote,
+            local_ip,
+            ecn,
+            crate::ReceiveSegment {
+                data: BytesMut::from(Bytes::from(data)),
+                retention,
+            },
+            buf,
+        )
+    }
+
+    /// Process one disjoint mutable UDP segment from the socket adapter.
+    #[doc(hidden)]
+    pub fn handle_mut(
+        &mut self,
+        now: Instant,
+        remote: SocketAddr,
+        local_ip: Option<IpAddr>,
+        ecn: Option<EcnCodepoint>,
+        segment: crate::ReceiveSegment,
+        buf: &mut Vec<u8>,
+    ) -> Option<DatagramEvent> {
+        let crate::ReceiveSegment { data, retention } = segment;
         // Partially decode packet or short-circuit if unable
         let datagram_len = data.len();
         let event = match PartialDecode::new_with_retained_bytes(
             data,
-            retained_bytes,
+            retention,
             &FixedLengthConnectionIdParser::new(self.local_cid_generator.cid_len()),
             &self.config.supported_versions,
             self.config.grease_quic_bit,
@@ -544,7 +568,7 @@ impl Endpoint {
                 header,
                 header_data: packet.header_data,
                 payload: packet.payload,
-                retained_bytes: packet.retained_bytes,
+                retention: packet.retention,
             },
             rest: event.remaining,
             crypto,

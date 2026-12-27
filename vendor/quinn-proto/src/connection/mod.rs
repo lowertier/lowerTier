@@ -7,7 +7,7 @@ use std::{
     sync::Arc,
 };
 
-use bytes::{Bytes, BytesMut};
+use bytes::{Buf, Bytes, BytesMut};
 use frame::StreamMetaVec;
 
 use rand::{RngExt, SeedableRng, rngs::StdRng};
@@ -20,7 +20,7 @@ use crate::{
     TransportErrorCode, VarInt,
     cid_generator::ConnectionIdGenerator,
     cid_queue::CidQueue,
-    coding::BufMutExt,
+    coding::{BufExt, BufMutExt},
     config::{ServerConfig, TransportConfig},
     crypto::{self, KeyPair, Keys, PacketKey},
     frame::{self, Close, Datagram, FrameStruct, NewConnectionId, NewToken},
@@ -1171,12 +1171,12 @@ impl Connection {
                 self.stats.udp_rx.datagrams += 1;
                 self.stats.udp_rx.bytes += first_decode.len() as u64;
                 let data_len = first_decode.len() + remaining.as_ref().map_or(0, BytesMut::len);
-                let retained_bytes = first_decode.retained_bytes();
+                let retention = first_decode.retention();
 
                 self.handle_decode(now, remote, ecn, first_decode);
                 if let Some(data) = remaining {
                     self.stats.udp_rx.bytes += data.len() as u64;
-                    self.handle_coalesced(now, remote, ecn, data, retained_bytes);
+                    self.handle_coalesced(now, remote, ecn, data, retention);
                 }
                 // Credit only the source path. Old-path traffic cannot fund a new path.
                 let received_path = if remote == self.path.remote {
@@ -2391,11 +2391,11 @@ impl Connection {
             false,
         );
 
-        let retained_bytes = packet.retained_bytes;
+        let retention = packet.retention;
         self.process_decrypted_packet(now, remote, Some(packet_number), packet.into())?;
         if let Some(data) = remaining {
             self.path.total_recvd = self.path.total_recvd.saturating_add(data.len() as u64);
-            self.handle_coalesced(now, remote, ecn, data, retained_bytes);
+            self.handle_coalesced(now, remote, ecn, data, retention);
         }
 
         self.config.qlog_sink.emit_recovery_metrics(
@@ -2585,13 +2585,13 @@ impl Connection {
         remote: SocketAddr,
         ecn: Option<EcnCodepoint>,
         data: BytesMut,
-        retained_bytes: usize,
+        retention: crate::receive::Retention,
     ) {
         let mut remaining = Some(data);
         while let Some(data) = remaining {
             match PartialDecode::new_with_retained_bytes(
                 data,
-                retained_bytes,
+                retention,
                 &FixedLengthConnectionIdParser::new(self.local_cid_state.cid_len()),
                 &[self.version],
                 self.endpoint_config.grease_quic_bit,
@@ -3102,7 +3102,24 @@ impl Connection {
         number: u64,
         packet: Packet,
     ) -> Result<(), TransportError> {
-        let payload = packet.payload.freeze();
+        // Only authenticated current-path 1-RTT data may take the shortcut.
+        // All frame processing still rejoins the normal ACK and timer logic.
+        let prefix = if remote == self.path.remote
+            && !packet.retention.general_parser
+            && matches!(packet.header, Header::Short { key_phase, .. } if key_phase == self.key_phase)
+        {
+            single_datagram_prefix(&packet.payload)
+        } else {
+            None
+        };
+        let payload_len = packet.payload.len();
+        let mut payload = packet.payload;
+        let (payload, single) = if let Some(prefix) = prefix {
+            payload.advance(prefix);
+            (Bytes::new(), Some(payload))
+        } else {
+            (payload.freeze(), None)
+        };
         let mut is_probing_packet = true;
         let mut path_denied = false;
         if remote != self.path.remote && self.path_policy.is_some() {
@@ -3145,9 +3162,25 @@ impl Connection {
             }
         }
         let mut close = None;
-        let payload_len = payload.len();
         let mut ack_eliciting = false;
-        for result in frame::Iter::new(payload)? {
+        let frames = if let Some(data) = single {
+            self.stats.frame_rx.datagram += 1;
+            trace!(len = data.len(), "got datagram frame");
+            ack_eliciting = true;
+            is_probing_packet = false;
+            if self.datagrams.received(
+                datagrams::Payload::Mutable(data),
+                packet.retention,
+                &self.config.datagram_receive_buffer_size,
+                self.config.datagram_receive_drop_policy,
+            )? {
+                self.events.push_back(Event::DatagramReceived);
+            }
+            None
+        } else {
+            Some(frame::Iter::new(payload)?)
+        };
+        for result in frames.into_iter().flatten() {
             let frame = result?;
             let span = match frame {
                 Frame::Padding => continue,
@@ -3418,7 +3451,7 @@ impl Connection {
                 Frame::Datagram(datagram) => {
                     if self.datagrams.received(
                         datagram,
-                        packet.retained_bytes,
+                        packet.retention,
                         &self.config.datagram_receive_buffer_size,
                         self.config.datagram_receive_drop_policy,
                     )? {
@@ -4025,6 +4058,9 @@ impl Connection {
             }
         }
 
+        if result.incoming_key_update || result.outgoing_key_update_acked {
+            packet.retention.general_parser = true;
+        }
         if result.incoming_key_update {
             trace!("key update authenticated");
             self.update_keys(Some((result.number, now)), true);
@@ -4632,6 +4668,20 @@ impl SentFrames {
     }
 }
 
+// Only accept a complete one-byte DATAGRAM type and an exact payload.
+// Unknown, malformed and mixed packets go through the normal parser.
+fn single_datagram_prefix(payload: &[u8]) -> Option<usize> {
+    let (&ty, mut rest) = payload.split_first()?;
+    match ty {
+        0x30 => Some(1),
+        0x31 => {
+            let len = rest.get_var().ok()?;
+            (len == rest.len() as u64).then_some(payload.len() - rest.len())
+        }
+        _ => None,
+    }
+}
+
 /// Compute the negotiated idle timeout based on local and remote max_idle_timeout transport parameters.
 ///
 /// According to the definition of max_idle_timeout, a value of `0` means the timeout is disabled; see <https://www.rfc-editor.org/rfc/rfc9000#section-18.2-4.4.1.>
@@ -4651,6 +4701,26 @@ fn negotiate_max_idle_timeout(x: Option<VarInt>, y: Option<VarInt>) -> Option<Du
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_exact_datagram_frames_take_mutable_path() {
+        assert_eq!(single_datagram_prefix(&[0x30, 0x11]), Some(1));
+        assert_eq!(single_datagram_prefix(&[0x31, 0x40, 1, 0x11]), Some(3));
+        let mixed = [2, 0, 0, 0, 0, 0x31, 1, 9];
+        assert_eq!(single_datagram_prefix(&mixed), None);
+        let mut frames = frame::Iter::new(Bytes::copy_from_slice(&mixed)).unwrap();
+        assert!(matches!(frames.next(), Some(Ok(Frame::Ack(_)))));
+        assert!(matches!(frames.next(), Some(Ok(Frame::Datagram(d))) if d.data[..] == [9]));
+        assert_eq!(single_datagram_prefix(&[0x31, 1, 9, 0]), None);
+        for broken in [&[0x31][..], &[0x31, 0x40], &[0x31, 2, 1]] {
+            assert_eq!(single_datagram_prefix(broken), None);
+            assert!(frame::Iter::new(Bytes::copy_from_slice(broken))
+                .unwrap()
+                .next()
+                .unwrap()
+                .is_err());
+        }
+    }
 
     #[test]
     fn negotiate_max_idle_timeout_commutative() {

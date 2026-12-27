@@ -75,6 +75,10 @@ pub use crate::endpoint::{
     AcceptError, ConnectError, ConnectionHandle, DatagramEvent, Endpoint, Incoming, RetryError,
 };
 
+mod receive;
+#[doc(hidden)]
+pub use receive::{ReceiveSegment, ReceiveSlot};
+
 mod packet;
 pub use packet::{
     ConnectionIdParser, FixedLengthConnectionIdParser, LongType, PacketDecodeError, PartialDecode,
