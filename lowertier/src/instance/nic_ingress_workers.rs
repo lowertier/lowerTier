@@ -1,150 +1,84 @@
-//! Persistent delivery lifetimes using the fair-ingress owner's existing credits.
-//!
-//! Each worker owns one fixed job slot. No mailbox semaphore or additional
-//! packet budget is needed: a slot cannot be reused until its completion is
-//! consumed. Completion order is FIFO across workers and flow order is enforced
-//! by the unchanged admission queue.
-use std::{future::Future, sync::Arc};
-
-use crossbeam::queue::ArrayQueue;
-use parking_lot::Mutex;
-use tokio::{sync::Notify, task::JoinSet};
+//! The ingress owner polls one delivery per active flow. A pending delivery
+//! keeps its admission credit until the owner consumes its completion.
+use std::{
+    collections::VecDeque,
+    future::{Future, poll_fn},
+    panic::{AssertUnwindSafe, catch_unwind},
+    task::Poll,
+};
+use tokio_util::sync::ReusableBoxFuture;
 
 use super::nic_ingress::ACTIVE_FLOW_LIMIT;
 use crate::tunnel::batch::PacketBatch;
 
-pub(super) type IngressJob = (u64, PacketBatch);
-pub(super) type IngressCompletion = (usize, u64);
+type Delivery<'a> = ReusableBoxFuture<'a, ()>;
 
-struct JobSlot {
-    job: Mutex<Option<IngressJob>>,
-    ready: Notify,
+pub(super) struct NicDeliveries<'a, F> {
+    deliver: F,
+    active: VecDeque<(u64, Delivery<'a>)>,
+    spare: Vec<Delivery<'a>>,
+    completions: usize,
 }
 
-pub(super) struct JobReceiver(Arc<JobSlot>);
-
-impl JobReceiver {
-    /// One consumer per slot. A stored Notify permit covers a send between the
-    /// empty check and suspension; taking a job has no intervening await.
-    pub(super) async fn recv(&mut self) -> Option<IngressJob> {
-        loop {
-            if let Some(job) = self.0.job.lock().take() {
-                return Some(job);
-            }
-            self.0.ready.notified().await;
-        }
-    }
-}
-
-struct Completions {
-    queue: ArrayQueue<IngressCompletion>,
-    ready: Notify,
-}
-
-#[derive(Clone)]
-pub(super) struct CompletionSender(Arc<Completions>);
-
-impl CompletionSender {
-    pub(super) async fn send(&self, value: IngressCompletion) -> Result<(), String> {
-        self.0
-            .queue
-            .push(value)
-            .map_err(|_| "NIC completion ring unexpectedly full".to_owned())?;
-        self.0.ready.notify_one();
-        Ok(())
-    }
-}
-
-pub(super) struct NicIngressWorkers {
-    workers: JoinSet<()>,
-    slots: Box<[Arc<JobSlot>]>,
-    completed: Arc<Completions>,
-    free: Vec<usize>,
-    busy: [Option<u64>; ACTIVE_FLOW_LIMIT],
-}
-
-impl NicIngressWorkers {
-    pub(super) fn new<F, Fut>(make_worker: F) -> Self
-    where
-        F: Fn(usize, JobReceiver, CompletionSender) -> Fut,
-        Fut: Future<Output = ()> + Send + 'static,
-    {
-        let completed = Arc::new(Completions {
-            queue: ArrayQueue::new(ACTIVE_FLOW_LIMIT),
-            ready: Notify::new(),
-        });
-        let mut workers = JoinSet::new();
-        let mut slots = Vec::with_capacity(ACTIVE_FLOW_LIMIT);
-        for index in 0..ACTIVE_FLOW_LIMIT {
-            let slot = Arc::new(JobSlot {
-                job: Mutex::new(None),
-                ready: Notify::new(),
-            });
-            workers.spawn(make_worker(
-                index,
-                JobReceiver(slot.clone()),
-                CompletionSender(completed.clone()),
-            ));
-            slots.push(slot);
-        }
+impl<'a, F, Fut> NicDeliveries<'a, F>
+where
+    F: FnMut(u64, PacketBatch) -> Fut,
+    Fut: Future<Output = ()> + Send + 'a,
+{
+    pub(super) fn new(deliver: F) -> Self {
         Self {
-            workers,
-            slots: slots.into_boxed_slice(),
-            completed,
-            free: (0..ACTIVE_FLOW_LIMIT).rev().collect(),
-            busy: [None; ACTIVE_FLOW_LIMIT],
+            deliver,
+            active: VecDeque::with_capacity(ACTIVE_FLOW_LIMIT),
+            spare: Vec::with_capacity(ACTIVE_FLOW_LIMIT),
+            completions: 0,
         }
     }
 
     pub(super) fn is_empty(&self) -> bool {
-        self.free.len() == ACTIVE_FLOW_LIMIT
+        self.active.is_empty()
     }
 
     pub(super) fn submit(&mut self, hash: u64, batch: PacketBatch) -> Result<(), String> {
-        let index = self.free.pop().ok_or("NIC delivery slots exhausted")?;
-        debug_assert!(self.busy[index].is_none());
-        let slot = &self.slots[index];
-        {
-            let mut job = slot.job.lock();
-            if job.is_some() {
-                self.free.push(index);
-                return Err("NIC delivery slot reused before consumption".to_owned());
-            }
-            self.busy[index] = Some(hash);
-            *job = Some((hash, batch));
+        if self.active.len() == ACTIVE_FLOW_LIMIT {
+            return Err("NIC delivery slots exhausted".into());
         }
-        slot.ready.notify_one();
+        let future = (self.deliver)(hash, batch);
+        let slot = if let Some(mut slot) = self.spare.pop() {
+            slot.set(future);
+            slot
+        } else {
+            Delivery::new(future)
+        };
+        self.active.push_back((hash, slot));
         Ok(())
     }
 
-    /// Only the admission owner consumes completions. Always drain the ring
-    /// before awaiting its coalescing notification. Unexpected task exit is
-    /// terminal and is checked before accepting any completion.
     pub(super) async fn next(&mut self) -> Result<u64, String> {
-        loop {
-            if let Some(exited) = self.workers.try_join_next() {
-                return Err(format!("persistent NIC delivery worker exited: {exited:?}"));
-            }
-            if let Some((index, hash)) = self.completed.queue.pop() {
-                let slot = self
-                    .busy
-                    .get_mut(index)
-                    .ok_or("invalid NIC completion slot")?;
-                if *slot != Some(hash) {
-                    return Err("NIC completion did not match its active flow".to_owned());
-                }
-                *slot = None;
-                self.free.push(index);
-                return Ok(hash);
-            }
-            tokio::select! {
-                biased;
-                exited = self.workers.join_next() => {
-                    return Err(format!("persistent NIC delivery worker exited: {exited:?}"));
-                }
-                _ = self.completed.ready.notified() => {}
-            }
+        // Give the biased select a chance to poll TUN even when every new
+        // delivery is immediately ready. Losing this select drops no work.
+        if self.completions == ACTIVE_FLOW_LIMIT {
+            self.completions = 0;
+            tokio::task::yield_now().await;
         }
+        poll_fn(|cx| {
+            // One round at most. All pending futures register the owner waker.
+            for _ in 0..self.active.len() {
+                let (hash, mut slot) = self.active.pop_front().unwrap();
+                match catch_unwind(AssertUnwindSafe(|| slot.poll(cx))) {
+                    Ok(Poll::Pending) => self.active.push_back((hash, slot)),
+                    Ok(Poll::Ready(())) => {
+                        self.spare.push(slot);
+                        self.completions += 1;
+                        return Poll::Ready(Ok(hash));
+                    }
+                    Err(_) => {
+                        return Poll::Ready(Err(format!("NIC delivery panicked for flow {hash}")));
+                    }
+                }
+            }
+            Poll::Pending
+        })
+        .await
     }
 }
 
@@ -165,25 +99,17 @@ mod tests {
         PacketBatch::singleton(ZCPacket::new_with_payload(&[value; 1200]))
     }
 
-    fn echo_workers(started: Arc<AtomicUsize>) -> NicIngressWorkers {
-        NicIngressWorkers::new(move |index, mut jobs, completed| {
-            let started = started.clone();
-            async move {
-                started.fetch_add(1, Ordering::Relaxed);
-                while let Some((hash, packet)) = jobs.recv().await {
-                    assert_eq!(packet[0].payload()[0], hash as u8);
-                    if completed.send((index, hash)).await.is_err() {
-                        return;
-                    }
-                }
-            }
+    fn echo_workers()
+    -> NicDeliveries<'static, impl FnMut(u64, PacketBatch) -> std::future::Ready<()>> {
+        NicDeliveries::new(|hash, packet| {
+            assert_eq!(packet[0].payload()[0], hash as u8);
+            std::future::ready(())
         })
     }
 
     #[tokio::test]
-    async fn reuses_fixed_workers_for_many_batches() {
-        let started = Arc::new(AtomicUsize::new(0));
-        let mut workers = echo_workers(started.clone());
+    async fn reuses_one_slot_for_many_serial_batches() {
+        let mut workers = echo_workers();
         for value in 0..200_u64 {
             workers.submit(value, batch(value as u8)).unwrap();
             assert_eq!(
@@ -195,13 +121,12 @@ mod tests {
             );
             assert!(workers.is_empty());
         }
-        assert_eq!(started.load(Ordering::Relaxed), ACTIVE_FLOW_LIMIT);
+        assert_eq!(workers.spare.len(), 1);
     }
 
     #[tokio::test]
-    async fn active_slots_bound_all_mailboxes_and_completions() {
-        let started = Arc::new(AtomicUsize::new(0));
-        let mut workers = echo_workers(started);
+    async fn active_slots_bound_unconsumed_deliveries() {
+        let mut workers = echo_workers();
         for value in 0..ACTIVE_FLOW_LIMIT as u64 {
             workers.submit(value, batch(value as u8)).unwrap();
         }
@@ -223,18 +148,13 @@ mod tests {
     #[tokio::test]
     async fn blocked_bulk_flow_does_not_block_independent_completion() {
         let release = Arc::new(Notify::new());
-        let mut workers = NicIngressWorkers::new({
+        let mut workers = NicDeliveries::new({
             let release = release.clone();
-            move |index, mut jobs, completed| {
+            move |hash, _| {
                 let release = release.clone();
                 async move {
-                    while let Some((hash, _)) = jobs.recv().await {
-                        if hash == 1 {
-                            release.notified().await;
-                        }
-                        if completed.send((index, hash)).await.is_err() {
-                            return;
-                        }
+                    if hash == 1 {
+                        release.notified().await;
                     }
                 }
             }
@@ -259,22 +179,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn queue_and_worker_handoff_preserve_same_flow_fifo() {
+    async fn queue_and_deliveries_preserve_same_flow_fifo() {
         let observed = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let mut workers = NicIngressWorkers::new({
+        let mut workers = NicDeliveries::new({
             let observed = observed.clone();
-            move |index, mut jobs, completed| {
+            move |_, batch| {
                 let observed = observed.clone();
                 async move {
-                    while let Some((hash, batch)) = jobs.recv().await {
-                        observed
-                            .lock()
-                            .unwrap()
-                            .extend(batch.iter().map(|packet| packet.payload()[0]));
-                        if completed.send((index, hash)).await.is_err() {
-                            return;
-                        }
-                    }
+                    observed
+                        .lock()
+                        .unwrap()
+                        .extend(batch.iter().map(|packet| packet.payload()[0]));
                 }
             }
         });
@@ -296,11 +211,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn worker_panic_is_terminal_instead_of_stranding_a_flow() {
-        let mut workers = NicIngressWorkers::new(|_index, mut jobs, _completed| async move {
-            if jobs.recv().await.is_some() {
-                panic!("intentional worker failure");
-            }
+    async fn delivery_panic_is_terminal_instead_of_stranding_a_flow() {
+        let mut workers = NicDeliveries::new(|_, _| async {
+            panic!("intentional delivery failure");
         });
         workers.submit(9, batch(9)).unwrap();
         assert!(
@@ -312,8 +225,8 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn concurrent_completion_ring_conserves_every_active_slot() {
-        let mut workers = echo_workers(Arc::new(AtomicUsize::new(0)));
+    async fn concurrent_deliveries_conserve_every_active_slot() {
+        let mut workers = echo_workers();
         timeout(Duration::from_secs(20), async {
             for round in 0..1000_u64 {
                 let first = round * ACTIVE_FLOW_LIMIT as u64;
@@ -342,7 +255,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancelling_a_completion_wait_does_not_lose_notification() {
-        let mut workers = echo_workers(Arc::new(AtomicUsize::new(0)));
+        let mut workers = echo_workers();
         let mut pending = Box::pin(workers.next());
         assert!(futures::poll!(pending.as_mut()).is_pending());
         drop(pending);
@@ -366,11 +279,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dropping_owner_cancels_all_persistent_workers() {
+    async fn dropping_owner_cancels_all_pending_deliveries() {
         let dropped = Arc::new(AtomicUsize::new(0));
-        let workers = NicIngressWorkers::new({
+        let mut workers = NicDeliveries::new({
             let dropped = dropped.clone();
-            move |_index, _jobs, _completed| {
+            move |_, _| {
                 let guard = DropCounter(dropped.clone());
                 async move {
                     let _guard = guard;
@@ -378,14 +291,27 @@ mod tests {
                 }
             }
         });
-        tokio::task::yield_now().await;
+        for hash in 0..ACTIVE_FLOW_LIMIT as u64 {
+            workers.submit(hash, batch(hash as u8)).unwrap();
+        }
+        assert!(futures::poll!(Box::pin(workers.next())).is_pending());
         drop(workers);
-        timeout(Duration::from_secs(2), async {
-            while dropped.load(Ordering::Acquire) != ACTIVE_FLOW_LIMIT {
-                tokio::task::yield_now().await;
-            }
-        })
-        .await
-        .unwrap();
+        assert_eq!(dropped.load(Ordering::Acquire), ACTIVE_FLOW_LIMIT);
+    }
+
+    #[tokio::test]
+    async fn ready_deliveries_yield_to_read_and_survive_cancelled_select() {
+        let mut deliveries = echo_workers();
+        for hash in 0..ACTIVE_FLOW_LIMIT as u64 {
+            deliveries.submit(hash, batch(hash as u8)).unwrap();
+            assert_eq!(deliveries.next().await.unwrap(), hash);
+        }
+        deliveries.submit(99, batch(99)).unwrap();
+        tokio::select! {
+            biased;
+            _ = deliveries.next() => panic!("starved ready NIC read"),
+            _ = std::future::ready(()) => {}
+        }
+        assert_eq!(deliveries.next().await.unwrap(), 99);
     }
 }

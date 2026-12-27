@@ -86,31 +86,6 @@ use zerocopy::{NativeEndian, NetworkEndian};
 
 use super::tap_mac::TapMac;
 
-fn persistent_nic_deliveries(
-    mgr: &Arc<PeerManager>,
-    adapter: InterfaceAdapter,
-) -> super::nic_ingress_workers::NicIngressWorkers {
-    super::nic_ingress_workers::NicIngressWorkers::new(|index, mut jobs, completed| {
-        let mgr = Arc::clone(mgr);
-        async move {
-            while let Some((hash, batch)) = jobs.recv().await {
-                {
-                    let _stage = mgr
-                        .get_global_ctx_ref()
-                        .dataplane_telemetry()
-                        .sample_stage_with_shape(DataplaneStage::NicIngress, || {
-                            (batch.len(), batch.buffer_byte_len())
-                        });
-                    NicCtx::do_forward_nic_batch_to_peers(batch, mgr.as_ref(), adapter).await;
-                }
-                if completed.send((index, hash)).await.is_err() {
-                    return;
-                }
-            }
-        }
-    })
-}
-
 fn parse_interface_mac(value: &str) -> Option<[u8; 6]> {
     let mut mac = [0_u8; 6];
     let mut parts = value.split(':');
@@ -1554,7 +1529,18 @@ impl NicCtx {
             mgr.get_global_ctx_ref().stats_manager(),
             adapter.uses_native_ethernet(),
         );
-        let mut deliveries = persistent_nic_deliveries(&mgr, adapter);
+        let mut deliveries = super::nic_ingress_workers::NicDeliveries::new(|_, batch| {
+            let mgr = mgr.as_ref();
+            async move {
+                let _stage = mgr
+                    .get_global_ctx_ref()
+                    .dataplane_telemetry()
+                    .sample_stage_with_shape(DataplaneStage::NicIngress, || {
+                        (batch.len(), batch.buffer_byte_len())
+                    });
+                Self::do_forward_nic_batch_to_peers(batch, mgr, adapter).await;
+            }
+        });
         let native_ethernet = adapter.uses_native_ethernet();
         let mut open = true;
         let mut read_bytes = 0;
