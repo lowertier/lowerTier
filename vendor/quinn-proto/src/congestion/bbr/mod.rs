@@ -46,6 +46,7 @@ pub struct Bbr {
     exit_probe_rtt_at: Option<Instant>,
     probe_rtt_last_started_at: Option<Instant>,
     min_rtt: Duration,
+    smoothed_rtt: Duration,
     exiting_quiescence: bool,
     pacing_rate: u64,
     max_acked_packet_number: u64,
@@ -93,6 +94,7 @@ impl Bbr {
             exit_probe_rtt_at: None,
             probe_rtt_last_started_at: None,
             min_rtt: Duration::MAX,
+            smoothed_rtt: Duration::ZERO,
             exiting_quiescence: false,
             pacing_rate: 0,
             max_acked_packet_number: 0,
@@ -172,9 +174,10 @@ impl Bbr {
 
     fn update_gain_cycle_phase(&mut self, now: Instant, in_flight: u64) {
         // In most cases, the cycle is advanced after an RTT passes.
+        let cycle_rtt = self.bdp_rtt();
         let mut should_advance_gain_cycling = self
             .last_cycle_start
-            .map(|last_cycle_start| now.duration_since(last_cycle_start) > self.min_rtt)
+            .map(|last_cycle_start| now.duration_since(last_cycle_start) > cycle_rtt)
             .unwrap_or(false);
         // If the pacing gain is above 1.0, the connection is trying to probe the
         // bandwidth by increasing the number of bytes in flight to at least
@@ -281,12 +284,24 @@ impl Bbr {
         self.exiting_quiescence = false;
     }
 
-    fn get_target_cwnd(&self, gain: f32) -> u64 {
+    fn bdp_rtt(&self) -> Duration {
+        if self.min_rtt == Duration::MAX {
+            return Duration::MAX;
+        }
+        // Account for bounded non-queueing host/delayed-ACK turnaround (up to 2 ms)
+        // above a jitter-low min_rtt sample on low-RTT metro/LAN links so ProbeBw's
+        // target cwnd (2x BDP) and DRAIN_TO_TARGET (1x BDP) are not starved when
+        // actual packet-to-ACK RTT is ~2 ms while min_rtt dipped to ~1 ms.
+        let max_rtt = self.min_rtt.saturating_add(Duration::from_millis(2));
+        self.smoothed_rtt.clamp(self.min_rtt, max_rtt)
+    }
+
+    fn get_target_cwnd_for_rtt(&self, gain: f32, rtt: Duration) -> u64 {
         let bw = self.max_bandwidth.get_estimate();
-        if bw == 0 || self.min_rtt == Duration::MAX {
+        if bw == 0 || rtt == Duration::MAX {
             return self.init_cwnd;
         }
-        let bdp = u128::from(bw).saturating_mul(self.min_rtt.as_nanos());
+        let bdp = u128::from(bw).saturating_mul(rtt.as_nanos());
         let cwnd = ((gain as f64 * bdp as f64) / 1_000_000_000f64) as u64;
         // BDP estimate will be zero if no bandwidth samples are available yet.
         if cwnd == 0 {
@@ -295,10 +310,14 @@ impl Bbr {
         cwnd.max(self.min_cwnd)
     }
 
+    fn get_target_cwnd(&self, gain: f32) -> u64 {
+        self.get_target_cwnd_for_rtt(gain, self.bdp_rtt())
+    }
+
     fn get_probe_rtt_cwnd(&self) -> u64 {
         const K_MODERATE_PROBE_RTT_MULTIPLIER: f32 = 0.75;
         if PROBE_RTT_BASED_ON_BDP {
-            return self.get_target_cwnd(K_MODERATE_PROBE_RTT_MULTIPLIER);
+            return self.get_target_cwnd_for_rtt(K_MODERATE_PROBE_RTT_MULTIPLIER, self.min_rtt);
         }
         self.min_cwnd
     }
@@ -555,6 +574,7 @@ impl Controller for Bbr {
         self.max_bandwidth
             .on_ack(now, sent, bytes, self.round_count, app_limited);
         self.acked_bytes += bytes;
+        self.smoothed_rtt = rtt.get();
         let sample_rtt = rtt.latest();
         let expired = self.is_min_rtt_expired(now, app_limited);
         if expired || sample_rtt <= self.min_rtt {
@@ -1289,5 +1309,52 @@ mod tests {
         wan.on_end_acks(t + wan_rtt_dur, 154_000, false, Some(2));
         assert_eq!(wan.mode, Mode::Startup);
         assert!(!wan.is_at_full_bandwidth);
+    }
+
+    #[test]
+    fn low_rtt_probe_bw_avoids_cwnd_and_drain_starvation_with_delayed_ack_turnaround() {
+        const MTU: u16 = 1452;
+        let mut config = BbrConfig::default();
+        config.initial_window(38_400);
+        let mut controller = Bbr::new(Arc::new(config), MTU);
+
+        // Simulate two low-RTT Linux peers: jitter-low min_rtt = 1.1 ms, actual turnaround
+        // (with 1 ms delayed-ACK / host scheduling) = 2.2 ms, starting at 200 Mbps (25 MB/s).
+        let min_rtt = Duration::from_micros(1_100);
+        let actual_rtt = Duration::from_micros(2_200);
+        let mut rtt = RttEstimator::new(actual_rtt);
+        rtt.update(Duration::ZERO, actual_rtt);
+        let mut now = Instant::now();
+
+        controller.min_rtt = min_rtt;
+        controller.smoothed_rtt = actual_rtt;
+        controller.is_at_full_bandwidth = true;
+        // Seed bandwidth at 25 MB/s (200 Mbps) over 2.2 ms = 55 KB per round.
+        controller.on_sent(now, 55_000, 1);
+        controller.on_ack(now + actual_rtt, now, 55_000, false, &rtt);
+        controller.on_end_acks(now + actual_rtt, 55_000, false, Some(1));
+        now += actual_rtt;
+        controller.enter_probe_bandwidth_mode(now);
+
+        // cwnd must exceed 1.25 * 25 MB/s * 2.2 ms = 68.75 KB so ProbeUp is never CWND-starved,
+        // and DRAIN_TO_TARGET must exit 0.75x drain cleanly rather than staying trapped.
+        let mut pn = 2_u64;
+        for _ in 0..40 {
+            let rate = controller.pacing_rate.max(25_000_000);
+            let pace_bytes = ((rate as f64) * actual_rtt.as_secs_f64()) as u64;
+            let flight = pace_bytes.min(controller.window()).min(137_500); // 500 Mbps link cap
+            controller.on_sent(now, flight, pn);
+            now += actual_rtt;
+            controller.on_ack(now, now - actual_rtt, flight, false, &rtt);
+            controller.on_end_acks(now, flight, false, Some(pn));
+            pn += 1;
+        }
+        assert!(
+            controller.max_bandwidth.get_estimate() >= 50_000_000,
+            "expected ProbeBw to climb past 400 Mbps (50 MB/s), got {} B/s (cwnd={}, pacing={} B/s)",
+            controller.max_bandwidth.get_estimate(),
+            controller.window(),
+            controller.pacing_rate,
+        );
     }
 }
