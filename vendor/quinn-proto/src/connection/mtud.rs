@@ -454,6 +454,22 @@ impl BlackHoleDetector {
             .map(|burst| burst.smallest_packet_size)
             .min()
             .unwrap_or(self.min_mtu);
+        // A new, smaller loss can lower the candidate cutoff. Older losses
+        // of larger packets survived ACK filtering at their own sizes, but
+        // cannot count towards this cutoff across a successful delivery of
+        // that size. Keep the suffix so a real reduction still needs only
+        // four bursts following the last successful delivery.
+        let end = self
+            .acked_packets
+            .partition_point(|packet| packet.len >= min_suspicious_size);
+        if let Some(proof) = self.acked_packets[..end].last() {
+            self.suspicious_loss_bursts
+                .retain(|burst| burst.latest_non_probe >= proof.pn);
+            if self.suspicious_loss_bursts.len() <= BLACK_HOLE_THRESHOLD {
+                return None;
+            }
+        }
+
         let latest_suspicious_pn = self
             .suspicious_loss_bursts
             .iter()
@@ -666,6 +682,37 @@ mod tests {
             mtud.on_non_probe_lost(pn, 1354);
         }
         assert!(mtud.black_hole_detected(Instant::now()));
+        assert_eq!(mtud.current_mtu(), 1200);
+    }
+
+    #[test]
+    fn policer_loss_does_not_combine_distinct_size_thresholds() {
+        let mut mtud = MtuDiscovery::disabled(1452, 1200);
+        // Three isolated losses of slightly larger packets remain suspicious
+        // despite the successful 1342-byte traffic in between.
+        for pn in [10, 20, 30] {
+            mtud.on_non_probe_lost(pn, 1354);
+            mtud.on_acked(SpaceId::Data, pn + 1, 1342);
+            assert!(!mtud.black_hole_detected(Instant::now()));
+        }
+        // Check immediately on each loss, before the next ACK arrives.
+        for pn in 32..=1031 {
+            if pn % 10 == 0 {
+                mtud.on_non_probe_lost(pn, 1342);
+                assert!(!mtud.black_hole_detected(Instant::now()));
+            } else {
+                mtud.on_acked(SpaceId::Data, pn, 1342);
+            }
+        }
+        assert_eq!(mtud.current_mtu(), 1452);
+
+        // A subsequent path change drops every packet >= 1342. Only
+        // minimum-size packets get through, separating four loss bursts.
+        for pn in [1040, 1050, 1060, 1070] {
+            mtud.on_acked(SpaceId::Data, pn + 1, 1200);
+            mtud.on_non_probe_lost(pn, 1342);
+            assert_eq!(mtud.black_hole_detected(Instant::now()), pn == 1070);
+        }
         assert_eq!(mtud.current_mtu(), 1200);
     }
 
