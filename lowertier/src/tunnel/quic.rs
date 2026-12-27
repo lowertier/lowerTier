@@ -32,7 +32,8 @@ use futures::{Future, Sink, Stream, StreamExt};
 use parking_lot::{Mutex as ParkingMutex, RwLock};
 use quinn::{
     AckFrequencyConfig, AsyncUdpSocket, ClientConfig, ConnectError, Connection, ConnectionId,
-    DatagramReceiveDropPolicy, Endpoint, EndpointConfig, Incoming, ServerConfig, TransportConfig,
+    DatagramReceiveDropPolicy, Endpoint, EndpointConfig, Incoming, MtuDiscoveryConfig,
+    ServerConfig, TransportConfig,
     VarInt,
 };
 use std::collections::{HashMap, VecDeque};
@@ -1281,6 +1282,13 @@ pub fn transport_config(flags: &Flags) -> Result<Arc<TransportConfig>, TunnelErr
         .max_idle_timeout(Some(idle_timeout))
         .keep_alive_interval(Some(QUIC_KEEP_ALIVE_INTERVAL))
         .initial_mtu(QUIC_INITIAL_MTU)
+        .mtu_discovery_config(Some({
+            let mut mtud = MtuDiscoveryConfig::default();
+            // Recover from false policer-triggered black-hole reductions in 5s
+            // instead of Quinn's 60s default cooldown.
+            mtud.black_hole_cooldown(Duration::from_secs(5));
+            mtud
+        }))
         .enable_segmentation_offload(true)
         .ack_frequency_config(Some({
             let mut ack_frequency = AckFrequencyConfig::default();
@@ -2332,6 +2340,7 @@ fn observe_quic_path(connection: &Arc<ConnWrapper>) {
                     lost_bytes = stats.path.lost_bytes,
                     sent_packets = stats.path.sent_packets,
                     mtu = stats.path.current_mtu,
+                    black_holes = stats.path.black_holes_detected,
                     send_buffer_space = connection.conn.datagram_send_buffer_space(),
                     datagram_queue_sojourn_us = stats.path.datagram_queue_sojourn_us,
                     datagram_queue_dequeued = stats.path.datagram_queue_dequeued,

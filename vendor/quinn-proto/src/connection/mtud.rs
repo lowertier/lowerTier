@@ -146,13 +146,14 @@ impl MtuDiscovery {
     /// Returns true if a black hole was detected
     ///
     /// Calling this function will close the previous loss burst. If a black hole is detected, the
-    /// current MTU will be reset to `min_mtu`.
+    /// current MTU will be reset to the highest recently proven MTU below the suspicious loss
+    /// sizes (or `min_mtu` when no larger packets were delivered after the losses).
     pub(crate) fn black_hole_detected(&mut self, now: Instant) -> bool {
-        if !self.black_hole_detector.black_hole_detected() {
+        let Some(fallback_mtu) = self.black_hole_detector.black_hole_fallback_mtu() else {
             return false;
-        }
+        };
 
-        self.current_mtu = self.black_hole_detector.min_mtu;
+        self.current_mtu = fallback_mtu.min(self.current_mtu);
 
         if let Some(state) = &mut self.state {
             state.on_black_hole_detected(now);
@@ -435,16 +436,56 @@ impl BlackHoleDetector {
         });
     }
 
+    #[cfg(test)]
     fn black_hole_detected(&mut self) -> bool {
+        self.black_hole_fallback_mtu().is_some()
+    }
+
+    fn black_hole_fallback_mtu(&mut self) -> Option<u16> {
         self.finish_loss_burst();
 
         if self.suspicious_loss_bursts.len() <= BLACK_HOLE_THRESHOLD {
-            return false;
+            return None;
         }
+
+        let min_suspicious_size = self
+            .suspicious_loss_bursts
+            .iter()
+            .map(|burst| burst.smallest_packet_size)
+            .min()
+            .unwrap_or(self.min_mtu);
+        let latest_suspicious_pn = self
+            .suspicious_loss_bursts
+            .iter()
+            .map(|burst| burst.latest_non_probe)
+            .max()
+            .unwrap_or(0);
+        // Preserve the largest payload size proven deliverable *after* the suspicious
+        // bursts rather than collapsing straight to 1200 B when slightly larger
+        // coalesced packets (e.g. data + piggybacked ACK) dropped under policer loss.
+        // Add up to 3 bytes for PN-length variation (1..4 B) when proven > min_mtu,
+        // while staying strictly below `min_suspicious_size`.
+        let proven_mtu = self
+            .acked_packets
+            .iter()
+            .filter(|packet| {
+                packet.pn > latest_suspicious_pn
+                    && packet.len >= self.min_mtu
+                    && packet.len < min_suspicious_size
+            })
+            .map(|packet| packet.len)
+            .max();
+        let fallback_mtu = match proven_mtu {
+            Some(proven) if proven > self.min_mtu => proven
+                .saturating_add(3)
+                .min(min_suspicious_size.saturating_sub(1))
+                .max(self.min_mtu),
+            _ => self.min_mtu,
+        };
 
         self.suspicious_loss_bursts.clear();
 
-        true
+        Some(fallback_mtu)
     }
 
     /// Marks the end of the current loss burst, checking whether it was suspicious
@@ -626,6 +667,21 @@ mod tests {
         }
         assert!(mtud.black_hole_detected(Instant::now()));
         assert_eq!(mtud.current_mtu(), 1200);
+    }
+
+    #[test]
+    fn black_hole_preserves_proven_intermediate_mtu_above_min_mtu() {
+        let mut mtud = MtuDiscovery::disabled(1452, 1200);
+        // Normal 1326-byte data packets continue succeeding after 4 slightly larger
+        // (e.g. data + piggybacked ACK = 1354-byte) packets are lost under policer loss.
+        for pn in [10, 20, 30, 40] {
+            mtud.on_acked(SpaceId::Data, pn + 1, 1326);
+            mtud.on_non_probe_lost(pn, 1354);
+        }
+        assert!(mtud.black_hole_detected(Instant::now()));
+        // Must stay above 1326 (preserving room for 1280B overlay packets without
+        // fragmenting into two datagrams) and strictly below the 1354-byte losses.
+        assert_eq!(mtud.current_mtu(), 1329);
     }
 
     fn completed(mtud: &MtuDiscovery) -> bool {

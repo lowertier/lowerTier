@@ -475,15 +475,17 @@ impl Bbr {
             .round_acked_bytes
             .saturating_add(self.round_lost_bytes)
             .max(in_flight.saturating_add(self.round_lost_bytes));
-        // Exit Startup immediately on sustained heavy loss even when app_limited
-        // or when bursty policer refills inflate max_bandwidth; otherwise a large
-        // Startup cwnd marks the connection app_limited and traps it at 2.885x gain.
-        let sustained_startup_loss = self.round_loss_events >= K_STARTUP_FULL_LOSS_COUNT
-            || (self.round_lost_bytes >= 3 * self.current_mtu
-                && round_flight >= self.init_cwnd
-                && u128::from(self.round_lost_bytes).saturating_mul(50)
-                    > u128::from(round_flight));
-        if sustained_startup_loss {
+        // Exit Startup immediately on severe policer/collapse loss (>= 10% of round
+        // flight or >= K_STARTUP_FULL_LOSS_COUNT events with >= 8*MTU lost) even when
+        // app_limited or when bursty policer refills inflate max_bandwidth. Keep the
+        // threshold above normal 2-4% WAN background loss so long-RTT links finish
+        // Startup growth before plateau checks run.
+        let severe_startup_loss = self.round_lost_bytes >= 8 * self.current_mtu
+            && (self.round_loss_events >= K_STARTUP_FULL_LOSS_COUNT
+                || (round_flight >= self.init_cwnd
+                    && u128::from(self.round_lost_bytes).saturating_mul(10)
+                        > u128::from(round_flight)));
+        if severe_startup_loss {
             self.is_at_full_bandwidth = true;
             return;
         }
@@ -514,10 +516,12 @@ impl Bbr {
         }
 
         self.round_wo_bw_gain += 1;
-        let plateau_startup_loss = self.round_lost_bytes > self.current_mtu
-            && u128::from(self.round_lost_bytes).saturating_mul(50) > u128::from(round_flight);
+        let sustained_startup_loss = self.round_loss_events >= K_STARTUP_FULL_LOSS_COUNT
+            || (self.round_lost_bytes > self.current_mtu
+                && u128::from(self.round_lost_bytes).saturating_mul(50)
+                    > u128::from(round_flight));
         if self.round_wo_bw_gain >= K_ROUND_TRIPS_WITHOUT_GROWTH_BEFORE_EXITING_STARTUP as u64
-            || plateau_startup_loss
+            || sustained_startup_loss
         {
             self.is_at_full_bandwidth = true;
         }
@@ -1265,5 +1269,25 @@ mod tests {
             controller.on_end_acks(now + rtt_dur, bytes, false, Some(pn));
             assert_eq!(controller.mode, Mode::ProbeBw);
         }
+
+        // Normal 3% background loss on a 100 ms WAN link while Startup bandwidth is
+        // still climbing must NOT prematurely abort Startup.
+        let mut wan = Bbr::new(Arc::new(BbrConfig { initial_window: 38_400 }), MTU);
+        let wan_rtt_dur = Duration::from_millis(100);
+        let mut wan_rtt = RttEstimator::new(wan_rtt_dur);
+        wan_rtt.update(Duration::ZERO, wan_rtt_dur);
+        wan.min_rtt = wan_rtt_dur;
+        wan.cwnd = 200_000;
+        let mut t = Instant::now();
+        wan.on_sent(t, 100_000, 1);
+        wan.on_ack(t + wan_rtt_dur, t, 100_000, false, &wan_rtt);
+        wan.on_end_acks(t + wan_rtt_dur, 100_000, false, Some(1));
+        t += wan_rtt_dur;
+        wan.on_sent(t, 160_000, 2);
+        wan.on_congestion_event(t + wan_rtt_dur, t, false, 4 * u64::from(MTU));
+        wan.on_ack(t + wan_rtt_dur, t, 154_000, false, &wan_rtt);
+        wan.on_end_acks(t + wan_rtt_dur, 154_000, false, Some(2));
+        assert_eq!(wan.mode, Mode::Startup);
+        assert!(!wan.is_at_full_bandwidth);
     }
 }
