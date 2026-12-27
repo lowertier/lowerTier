@@ -1,20 +1,22 @@
 # Security
 
-lowertier uses its own protocol built from standard parts: TLS 1.3, Noise, X25519, and ChaCha20-Poly1305.
+lowertier uses its own protocol built from standard parts: TLS 1.3, hybrid Noise, X25519, ML-KEM-768 and authenticated encryption.
 It has not had an external security audit.
 
 ## Who may join
 
 A node is admitted when it proves either the shared `network.secret` or a signed credential issued by a member (`lowertier creds issue`).
 Every node also has an X25519 identity key, and every connection completes a Noise handshake against it:
-Noise XX between neighbors and Noise IK across relays, with SHA-256 and ChaCha20-Poly1305.
+hybrid Noise XX between neighbors and hybrid Noise IK between endpoints across relays. Both combine X25519 and ML-KEM-768 using Snow HFS and the `aws-lc-rs` KEM implementation. The hybrid exchange protects session secrets. Identity keys and signatures remain classical. See the [handshake suites](design/dataplane-crypto.md) and [key exchange limits](design/post-quantum-migration.md).
+
+There is no central management server. Public or self-hosted BitTorrent trackers supply candidates and peers gossip about reachability. Neither discovery mechanism grants membership. Protect each node’s management credentials and restrict who can issue signed credentials.
 
 Pin `peer.public_key` when a node must only ever talk to one specific identity, such as a shared relay.
 The admission secret in [camouflage](camouflage.md) adds a further check before a connection reaches the handshake.
 
 ## What is encrypted
 
-Every link is TLS 1.3: QUIC, HTTP/2, or WebSocket. The Noise handshake is bound to that TLS session through its exporter, so a proxy in the middle cannot splice two TLS sessions together.
+Each direct link uses TLS 1.3 with HTTP/3 over QUIC, HTTP/2 or secure WebSocket. The Noise handshake is bound to that TLS session through its exporter, so a proxy in the middle cannot splice two TLS sessions together.
 
 The endpoint with the lower peer ID serializes incoming and outgoing direct session handshakes.
 This ordering prevents simultaneous connections from reserving conflicting session transitions.

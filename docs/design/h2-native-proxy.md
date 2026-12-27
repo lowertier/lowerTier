@@ -85,12 +85,13 @@ Senders reuse retained H2 capacity after a queue wakeup.
 They do not wait for a new H2 capacity increase when credit is already available.
 Consumed or discarded DATA releases queue admission and wakes all native waiters.
 
-The standard receive settings start with a 2 MiB stream window and a 4 MiB connection window.
+The standard receive settings start with a 4 MiB stream window and an 8 MiB connection window.
+A process budget of 20 MiB or less reduces these to 512 KiB and 1 MiB. On Linux with a budget above 64 MiB, setting `LOWTIER_ENABLE_TCP_LARGE_BUFFERS` doubles the standard windows.
 Each admitted H2 native stream requires one reserved receive window plus 64 KiB of copy storage.
 The per-carrier receive reservation grows when native concurrency exceeds its previous peak.
 The existing process memory governor can refuse that growth or the copy storage.
 The governor's limit does not increase.
-The maximum standard reservation for 32 native streams is 66 MiB per endpoint.
+The maximum standard reservation for 32 native streams is 130 MiB per endpoint.
 Reservations describe governed storage, not total process RSS.
 
 For peak concurrency `N`, the target connection window is:

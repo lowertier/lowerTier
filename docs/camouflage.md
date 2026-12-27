@@ -1,7 +1,7 @@
 # Camouflage
 
 Camouflage lets a node share port 443 with ordinary HTTPS.
-Peers that prove the admission secret reach lowertier. Every other visitor is passed to a real website: either an upstream host or static files the node serves itself.
+Peers that prove the admission secret reach lowertier. Other visitors can reach an upstream website or static files. Without a suitable backend, a probe can be dropped.
 
 ## How it works
 
@@ -23,6 +23,12 @@ Different destinations spread across the list. A server accepts every listed nam
 This changes what a casual probe sees. It does not make lowertier traffic indistinguishable from browser traffic,
 and using a domain name as the TLS server name does not mean you hold its certificate.
 Examples here use `challenges.cloudflare.com` because it is reachable; choose your own.
+
+## Share port 443 with Caddy
+
+Use Caddy with the Layer 4 module for TCP passthrough. Match the configured SNI and ALPN, forward `h2` to the HTTP/2 listener and `http/1.1` to the WSS listener, and send ordinary website traffic to the web backend. Configure SNI routing for this arrangement. Forward the original TLS bytes to lowertier so its Noise exchange can bind the TLS exporter.
+
+UDP 443 is a separate listener. Caddy can route QUIC by SNI to lowertier and send other names to the website. Alternatively, let lowertier receive QUIC directly and forward website traffic to a local QUIC backend. Keep the admission marker enabled when peers and the website share a name. The example SNI `challenges.cloudflare.com` grants no certificate rights. Use a hostname and certificates you control for your site.
 
 ## Pass probes to an upstream site
 

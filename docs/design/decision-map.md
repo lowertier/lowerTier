@@ -90,10 +90,9 @@ Eligibility and background scheduling are separate decisions.
 
 ### D04: Network device backend
 
-**Source:** [InterfaceAdapter::automatic](../../lowertier/src/common/config.rs#L255), [VirtualNic::create_dev](../../lowertier/src/instance/virtual_nic.rs#L1000), [wrap_tun_device](../../lowertier/src/instance/virtual_nic.rs#L526).
+**Source:** [InterfaceAdapter::resolve](../../lowertier/src/common/config.rs#L305), [VirtualNic::create_dev](../../lowertier/src/instance/virtual_nic.rs#L1077), [wrap_tun_device](../../lowertier/src/instance/virtual_nic.rs#L595).
 
-Linux and FreeBSD select the TAP adapter.
-Other targets select the TUN adapter.
+All targets default to TUN. Linux and FreeBSD select TAP for explicit `tap` or `auto` with bridging enabled. Linux also accepts a process override.
 On Linux, device creation first tries the configured offload setting.
 An offload failure permits a second attempt without offload.
 A remaining Linux backend failure uses the `rust-tun` fallback.
@@ -431,18 +430,14 @@ D22 retains remote admission checks.
 D24 has been removed with the experimental backend.
 The local SOCKS5 [listener](../../lowertier/src/gateway/fast_socks5/server.rs#L108) also removes its fixed configuration object and unused authentication alternatives.
 The 10-second connector timeout and both proxy commands remain available.
-The [cleanup report](dead-options-cleanup.md) records the other unused APIs.
 
 ## Verification and limits
 
 The map follows inspected production functions and their direct callers.
-The permitted sequential library suite passed 556 tests after these removals.
-Two public-domain probes were excluded under the local-test policy.
-Both optional Caddy integration tests passed separately.
 The following tests protect relevant contracts:
 
 - [Lazy stack allocation, address changes, proxy shutdown, and the idle gate](../../lowertier/src/gateway/socks5.rs).
-- [Bounded HTTP/3 admission under concurrent opens](../../lowertier/src/tunnel/quic/proxy.rs).
+- [QUIC proxy capacity and admission boundaries](../../lowertier/src/tunnel/stream_proxy.rs).
 - [Immutable service-route snapshots and shared topology tables](../../lowertier/src/peers/service_route.rs).
 - [Asymmetric packet proxy paths](../../lowertier/src/peers/multipath_tests.rs).
 - [disabled_punchers_are_never_constructed](../../lowertier/src/instance/instance.rs#L782).

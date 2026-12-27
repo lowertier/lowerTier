@@ -105,31 +105,7 @@ It cannot repair a failed carrier.
 Admission policy should use capability, capacity, and open-health evidence.
 RTT alone does not establish that packet forwarding will outperform native streams.
 No throughput selector or new threshold follows from the H2 results.
-The jpaws-LA H2 measurements do not establish a QUIC gain.
-
-Focused tests cover refusal, capacity pressure, cancellation, recovery, and live mode changes.
-Shared state tests cover stale outcomes and single recovery ownership.
-WAN evidence must distinguish admission failures from packet loss and carrier failure.
-
-The November 17 jpaws-LA slow-reader test exposed shared-carrier pressure.
-Four unread native downloads blocked all six later short requests in `on`.
-They also blocked all six requests in `auto`, including packet fallback attempts.
-The packet-only control delivered six of six requests.
-Closing the unread transfers restored a native request on the same QUIC connection.
-
-Source inspection identifies two application dependencies.
-The packet writer waits for reliable completion before it accepts later DATAGRAM batches.
-A selected CONNECT-IP write also delays reads on that stream.
-These dependencies can propagate blocked stream writes into unrelated packet traffic.
-Shared connection-credit exhaustion is consistent with the observations.
-The experiment did not capture the exact blocked operation or active `MAX_DATA` state.
-
-Automatic admission does not resolve these dependencies.
-It improves capacity and explicit-refusal handling relative to the previous always-native policy.
-The default does not add a new native data path.
-Further isolation needs independent packet progress and protected control capacity.
-Larger windows alone do not establish that isolation.
-See the [jpaws-LA report](../performance/quic-auto-20261117.md) for measurements and limits.
+Test slow readers separately from packet loss. Verify that unrelated native streams and packet forwarding continue to make progress under shared connection pressure. A successful stream admission alone does not establish this.
 
 ## WSS
 

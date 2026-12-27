@@ -2,12 +2,16 @@
 
 Every node serves a management page. It lists machines, edits routes and settings, shows logs, creates join codes, and can manage other nodes across the network.
 
+The Solid control panel uses `@ui-sdk/solid`. Views follow the URL, so browser Back and Forward restore navigation. In Settings → General → Virtual interface, choose the packet mode and Ethernet bridging together. Restart the instance to apply them.
+
+For keyless access from a trusted local or overlay subnet, add its source CIDR to `gui.open`. Other allowed sources need the access key. Review [access](#access) before opening management to a whole subnet.
+
 ## Open it
 
 There are two ways to open the page:
 
 1. **Built into every running node.** By default, each instance serves the page on loopback (`gui.loopback_port`, default `15880`) and on its overlay IPv4 address at TCP port `15880` (`gui.port`).
-   Other members of the network can open `http://<overlay address>:15880/` with the node's access key (see [access](#access)).
+   Allowed members can open `http://10.44.0.1:15880/` using the node’s overlay address and access key (see [access](#access)).
    `[gui] enabled = false` turns both listeners off.
 2. **From the command line (`lowertier gui`).** Starts a local loopback proxy using your control token:
 
@@ -67,7 +71,7 @@ You can switch the page to manage any other reachable node across the network, u
 - You can pick a connected peer, a pinned alias from `control.keys` (or `default` when `control.default` is set), or enter any peer's `pubkey:<base64>` and an optional control phrase (`control.secret`).
 - While managing a remote node, **Machines**, **Routes**, **Logs**, and **Settings** read and edit that remote node. Click **Return to this machine** in the banner to switch back.
 
-Authorization on the remote node is governed by its `[control]` policy (`control.allow`, `control.grant`, or `control.secret`), not by `[gui]` settings. See [remote control](remote-control.md).
+Authorization on the remote node is governed by its `[control]` policy (`control.allow`, `control.grant`, or `control.secret`), not by `[gui]` settings. See [remote control](remote-management.md).
 
 ## Join codes
 
@@ -136,7 +140,7 @@ open = ["10.44.0.10/32"]          # sources that may connect and control without
 - Changes need an instance restart. Settings, Access edits the same options.
 
 The page is plain HTTP inside the encrypted overlay. Sources outside `allow` and `open` get no response, and at most 32 connections are served at once.
-The daemon-served `[gui]` listener is pinned to the local daemon and instance that serve it (it cannot switch to other local daemons on the same host), whereas `lowertier gui` can switch between local daemons and instances. Both can manage remote nodes across the network via [remote control](remote-control.md).
+The daemon-served `[gui]` listener is pinned to the local daemon and instance that serve it (it cannot switch to other local daemons on the same host), whereas `lowertier gui` can switch between local daemons and instances. Both can manage remote nodes across the network via [remote control](remote-management.md).
 With a userspace interface, the overlay listener runs inside the userspace stack.
 
 ## Security

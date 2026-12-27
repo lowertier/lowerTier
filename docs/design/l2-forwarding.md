@@ -2,7 +2,7 @@
 
 The [Ethernet guide](../ethernet.md) covers setup. This note records how frames are learned, flooded, filtered, and sized.
 
-Users do not select TAP or TUN.
+The default is TUN. On Linux and FreeBSD, `network.interface_mode = "tap"` selects TAP and `"auto"` selects TAP only when bridging is enabled.
 
 Set `l2.bridge = true` on each native Ethernet bridge.
 The command-line equivalent is `--set l2.bridge=true`.

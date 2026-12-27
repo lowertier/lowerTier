@@ -77,7 +77,6 @@ tcp_proxy = "auto"
 
 QUIC defaults to `auto`.
 H2 defaults to `off`.
-The retained test fleet explicitly selects H2 `auto`.
 Mode changes apply to new flows.
 Admitted streams continue after a mode change.
 Authentication loss or an ACL change can stop an admitted stream.

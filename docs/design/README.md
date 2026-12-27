@@ -6,6 +6,7 @@ The guides one level up cover setup and use.
 ## Protocol
 
 - [Fabric protocol version 4](fabric-protocol-v4.md): one dataplane for IP packets and Ethernet frames.
+- [Hybrid key exchange](post-quantum-migration.md) and its authentication limits.
 - [Dataplane cryptography](dataplane-crypto.md): ciphers, Noise, and the protocol boundary.
 - [Transport activation](protocol-activation.md): restricting an instance to some transports, and what it allocates.
 - [QUIC path migration](quic-rebinding.md): surviving NAT port and address changes.

@@ -8,13 +8,13 @@ A `[[path]]` steers this node's outbound traffic through chosen relays or relay 
 ```toml
 [[group]]
 name = "relays"
-nodes = ["<peer public key>", "10.144.0.7"]   # keys or virtual IPs, up to 32
+nodes = ["<peer public key>", "10.44.0.7"]   # keys or virtual IPs, up to 32
 mode = "parallel"       # parallel (default) | flow | failover
 weights = [2, 1]        # optional weights (1..=1000) for parallel or flow
 
 [[group]]
 name = "exits"
-nodes = ["10.144.0.21", "10.144.0.22"]
+nodes = ["10.44.0.21", "10.44.0.22"]
 mode = "flow"
 
 # Traffic to one peer stripes across r1 and r2 in layer 1, then crosses layer 2.
@@ -39,7 +39,7 @@ strict = true
 to = "10.8.0.0/16"
 layers = [
   "relays",
-  { nodes = ["10.144.0.8", "10.144.0.9"], mode = "flow", weights = [3, 1] },
+  { nodes = ["10.44.0.8", "10.44.0.9"], mode = "flow", weights = [3, 1] },
 ]
 gateway = "exits"
 strict = true

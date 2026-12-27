@@ -31,9 +31,10 @@ versioned packet protocol, not an ad-hoc AAD change.
 
 Every peer connection also uses Noise handshakes and session protections:
 
-- Noise XX with X25519, ChaChaPoly, and SHA-256 for direct peer authentication;
-- Noise IK with the same standard primitives on the relay path;
-- per-direction traffic keys, epoch rotation, sequence nonces, and replay windows.
+- Direct peers use `Noise_XXhfs_25519+MLKEM768_ChaChaPoly_SHA256`.
+- Endpoints across a relay use `Noise_IKhfs_25519+MLKEM768_ChaChaPoly_SHA256`.
+- Both mix X25519 with ML-KEM-768 through Snow HFS and `aws-lc-rs`.
+- Sessions use per-direction traffic keys, epoch rotation, sequence nonces and replay windows.
 
 This is still LowTier's protocol construction, not the complete WireGuard protocol. A future
 full WireGuard-compatible peer session would need a separately versioned handshake and packet
@@ -43,7 +44,7 @@ format rather than reusing the LowTier framing under a WireGuard name.
 
 Direct QUIC, HTTP/2, and WSS links bind the Noise handshake to the TLS exporter. Packets between
 directly connected peers then rely on that TLS 1.3 protection and skip the inner session AEAD
-(`PeerConn::encrypt_packet_if_needed`). Packets that cross a relay or a source-routed [path](paths.md) carry the inner
+(`PeerConn::encrypt_packet_if_needed`). Packets that cross a relay or a source-routed [path](../paths.md) carry the inner
 session AEAD, sealed by the source for the final destination, with the stable peer-header fields
 and any inner `ETMP` multipath sequence proof authenticated together.
 

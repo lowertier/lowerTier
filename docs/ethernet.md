@@ -1,11 +1,10 @@
 # Ethernet
 
-On Linux and FreeBSD, lowertier gives each node a TAP device, and IP traffic works with no further setup.
-Nodes with `l2.bridge = true` also exchange complete Ethernet frames, like ports on one switch:
-ARP, VLAN and QinQ tags, LLDP, broadcast, multicast, and any EtherType pass between them unchanged.
-macOS and Windows join the same network through a TUN device, which carries IP only.
+The default kernel interface is a routed L3 TUN on Linux, FreeBSD, macOS and Windows. Use it for ordinary IPv4 and IPv6 traffic. It carries IP packets directly and needs no Ethernet header reconstruction.
 
-lowertier picks TAP or TUN from the operating system. There is nothing to choose.
+Linux and FreeBSD also support L2 TAP. To keep a local Ethernet interface without accepting arbitrary frames from peers, set `network.interface_mode = "tap"`. For a shared Ethernet segment with ARP, VLANs, QinQ, LLDP and non-IP traffic, enable bridging on the participating nodes. The other nodes can stay on TUN.
+
+**Upgrading an existing TAP node?** If scripts, firewall rules or a system bridge depend on a TAP device, choose TAP or enable bridging before restarting. Check the device name and update rules that reference the old interface.
 
 ## Turn on full Ethernet
 
@@ -54,5 +53,5 @@ The [forwarding rules](design/l2-forwarding.md) describe learning, flooding, MAC
 
 ## TUN limits
 
-TUN on macOS and Windows carries IPv4 and IPv6 only: no ARP, no VLAN bridging, no non-IP protocols.
+TUN carries only IPv4 and IPv6 on every platform. It cannot carry ARP, VLAN tags or non-IP protocols.
 A Linux or FreeBSD node can bridge those devices instead.

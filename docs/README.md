@@ -8,7 +8,7 @@
 
 ## Connect
 
-- [Ethernet](ethernet.md): full Layer 2 between Linux and FreeBSD nodes, bridging a LAN.
+- [Ethernet](ethernet.md): opt-in Layer 2 on Linux and FreeBSD, bridging a LAN.
 - [Proxy mode](proxy-mode.md): join without root through a SOCKS5 or HTTP proxy.
 - [NAT traversal and discovery](nat-traversal.md): hole punching, trackers, and running your own tracker.
 - [Routing and relays](routing.md): relay policy, transit, exit nodes, and subnets.
@@ -19,7 +19,7 @@
 
 - [Web interface](web-interface.md): the management page, join codes, and its API.
 - [iOS app](ios-app.md): the shared frontend, native packet tunnel, builds, and signing.
-- [Remote control and SSH](remote-control.md): manage other nodes across the network.
+- [Remote control and SSH](remote-management.md): manage other nodes across the network.
 - [Troubleshooting](troubleshooting.md)
 
 ## Reference

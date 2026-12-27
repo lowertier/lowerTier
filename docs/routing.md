@@ -81,7 +81,7 @@ to = "internet"
 gateway = "<exit peer key or virtual IP>"
 ```
 
-A node shares a local IPv4 or IPv6 subnet with `[[export]]` (see [configuration](configuration.md#subnets-forwards-and-access)).
+A node shares a local IPv4 or IPv6 subnet with `[[export]]` (see [configuration](configuration.md#subnets-delegation-forwards-and-access)).
 Peers route to it automatically, or can restrict installed OS routes with `routes.manual` (accepting both IPv4 and IPv6 CIDRs).
 
 A node can also delegate individual IPv4/IPv6 addresses or sub-prefixes from a range it owns using `[[delegate]]` pools:

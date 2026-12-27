@@ -61,7 +61,7 @@ lowertier run --set network.name=office --set network.secret_file=office.secret 
 On a running node, `lowertier set`, `unset`, and `edit` save the change to the file and apply it.
 Each change reports whether it applied now, applies to new connections, or waits for a restart.
 Changes that need a restart require `--stage`; the node then restarts the affected instance.
-Add `--remote NODE` to apply the same commands to another node across the network (see [remote control](remote-control.md)), or edit them in the [web interface](web-interface.md).
+Add `--remote NODE` to apply the same commands to another node across the network (see [remote control](remote-management.md)), or edit them in the [web interface](web-interface.md).
 
 ```bash
 lowertier set relay.policy=latency relay.transit_bps_limit=50Mbit
@@ -76,14 +76,37 @@ An invalid edit keeps the running configuration, and `lowertier get` shows the e
 A node started with `--set` overrides does not reload its file; restart it instead.
 Run services with explicit files so changes survive a service restart.
 
+## Kernel interface and addresses
+
+With the default `tun.mode = "kernel"`, `network.interface_mode` selects which packets enter the device. Restart the instance after changing the interface or bridge setting.
+
+| Mode | Linux and FreeBSD | macOS and Windows |
+| --- | --- | --- |
+| `auto` (default) | L3 TUN, or TAP when `l2.bridge = true` | L3 TUN |
+| `tun` | L3 TUN | L3 TUN |
+| `tap` | L2 TAP | IP only (TUN) |
+
+`tun` conflicts with `l2.bridge = true`. On Linux, `LOWTIER_INTERFACE_MODE=tun` or `LOWTIER_INTERFACE_MODE=tap` overrides the device choice at process startup. The override cannot force TUN on a bridge. Choosing TAP alone does not authorize [complete Ethernet frames](ethernet.md).
+
+```toml
+[network]
+interface_mode = "auto"
+
+[address]
+ipv4 = "10.44.0.1/24"
+ipv6 = "auto"
+```
+
+Choose a distinct private IPv4 address per node. With IPv4 or DHCP enabled, omitting `address.ipv6` or choosing `"auto"` derives a stable intra-mesh IPv6 unique local address (ULA) on a /64. Set an explicit IPv6 address with a prefix length or use `"off"` to disable it.
+
 ## Interface MTU
 
-The configured `tun.mtu` and the effective IP MTU can differ.
-The retained fleet kernel adapters subtract 20 bytes when `l2.bridge = false`.
+Without bridging, the kernel interface MTU is `tun.mtu` minus 20 bytes.
+
 The userspace TCP proxy has a fixed MTU of 1280 bytes.
 Its device MTU does not follow `tun.mtu`.
 
-The `lt-` test fleet uses these values on native Linux and macOS:
+For example, these settings give both modes the same IP MTU.
 
 | Endpoint mode | `tun.mtu`, bytes | Effective IP MTU, bytes |
 | --- | ---: | ---: |
@@ -94,9 +117,6 @@ Verify the kernel interface MTU after the restart.
 Default values can be absent from `lowertier get tun` JSON output.
 An absent `mtu` field means the configured default of 1380 bytes.
 
-The fleet measurements and pending hosts are in the
-[fleet MTU report](performance/fleet-mtu-20261114.md).
-This value does not establish the correct MTU for every network.
 QUIC discovers its outer path MTU independently.
 It splits an overlay packet when that packet exceeds the current DATAGRAM limit.
 Delivery checks must include full-size packets on the actual paths.
@@ -244,7 +264,14 @@ The web interface edits the same rules.
 
 ## Underlay rules
 
-Keep lowertier off another VPN or a particular interface:
+The underlay carries connections between machines. Its IPv4 and IPv6 addresses are separate from the overlay addresses above. Rank local interfaces with `underlay.interfaces` or select bind IPs with `underlay.addresses`. Addresses are ranked within each family. A family omitted from the list keeps automatic selection.
+
+```toml
+[underlay]
+addresses = ["192.0.2.10", "2001:db8::10"]
+```
+
+Replace these examples with addresses assigned to the local machine. To exclude another VPN or a particular interface instead, use deny rules.
 
 ```toml
 [underlay]

@@ -1,13 +1,12 @@
 # lowertier
 
-lowertier puts your machines on one private network, wherever they are and however many NATs sit in front of them.
-Machines find each other through public BitTorrent trackers: no coordination server, no fixed address, no port forwarding.
+lowertier connects your machines across NATs without a central controller or hosted management service. Each node manages its own configuration and decides which peers to trust.
 
-- **Finds its own peers.** Give each machine the network name, its secret, and a few public trackers. Members discover each other's current addresses, punch direct paths through NAT, and relay for each other when a direct path fails.
-- **Real Ethernet.** Linux and FreeBSD nodes share a Layer 2 segment: ARP, VLANs, multicast, and any EtherType cross unchanged. macOS and Windows join the same network over IP.
-- **No root needed.** Any machine can join through a local SOCKS5 or HTTP proxy instead of a network device.
-- **Standard transports.** Traffic runs over QUIC (HTTP/3), HTTP/2, or WebSocket, all on TLS 1.3, and can share port 443 with a real website.
-- **One binary.** `lowertier` runs the node, manages it from the command line, and serves a web interface.
+- **Find peers.** Bootstrap with public or self-hosted BitTorrent trackers or a known peer. Members gossip about reachable peers, try direct paths and relay when needed. Admit a node with a shared secret or a signed credential from `lowertier creds issue`.
+- **Route IP by default.** Linux, FreeBSD, macOS and Windows use L3 TUN. Choose private IPv4 addresses and get an automatic intra-mesh IPv6 ULA. Linux and FreeBSD can opt into [Ethernet bridging](docs/ethernet.md) for ARP, VLANs and other frames.
+- **Protect traffic.** Hybrid Noise combines X25519 and ML-KEM-768 and binds direct sessions to TLS 1.3 exporters. Direct neighbors use transport encryption. Relays forward end-to-end sealed payloads.
+- **Choose a transport.** Use HTTP/3 over QUIC (`quic://`), HTTP/2 (`h2://`) or secure WebSocket (`wss://`). [Share port 443](docs/camouflage.md) with an ordinary website using Caddy.
+- **Run one binary.** Manage nodes through the CLI or the built-in [web interface](docs/web-interface.md). Userspace SOCKS5 and HTTP proxies work without a kernel interface.
 
 Documentation: **[lowertier.github.io](https://lowertier.github.io)**, or [docs/](docs/README.md) in this repository.
 
@@ -65,13 +64,12 @@ If you know an address, `--peer quic://192.0.2.10:11012` on `init` dials it dire
 | [Camouflage](docs/camouflage.md) | Port 443 with a website, CDNs |
 | [Web interface](docs/web-interface.md) | The management page and join codes |
 | [iOS app](docs/ios-app.md) | Shared frontend, native VPN, builds, and signing |
-| [Remote control](docs/remote-control.md) | Managing and SSH into other nodes |
+| [Remote control](docs/remote-management.md) | Managing and SSH into other nodes |
 | [Security](docs/security.md) | Admission, encryption, what observers see |
 | [Option reference](docs/options.md) | Every option |
 
 ## Status
 
-Release 0.01 is the first release. Peers must run the same major version: release 0.01 uses peer version 0.
 Configuration and protocol may still change between releases without a migration path.
 The protocol has not had an external security audit.
 
