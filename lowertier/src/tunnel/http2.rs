@@ -74,7 +74,10 @@ fn window_sizes() -> (u32, u32) {
         return (512 * 1024, 1024 * 1024);
     }
     if budget <= 64 * 1024 * 1024 {
-        return (2 * 1024 * 1024, 4 * 1024 * 1024);
+        // Match quic.rs medium-VPS profile (4 MiB stream / 8 MiB connection):
+        // H2 flow-control windows advertise receive credit without pre-allocating
+        // buffers, avoiding a 100 ms WAN BDP bottleneck on 512 MiB-1 GiB hosts.
+        return (HTTP2_STREAM_WINDOW, HTTP2_CONN_WINDOW);
     }
     // WINDOW_UPDATE is batched; leave credit for data sent during its round trip.
     let scale = if cfg!(target_os = "linux")

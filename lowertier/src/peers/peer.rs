@@ -317,9 +317,11 @@ impl Peer {
 
     fn best_connection(&self, policy: NextHopPolicy) -> Option<ArcPeerConn> {
         use crate::peers::multipath::{
-            DIRECT_DEGRADED_LOSS_PPM, DIRECT_LATENCY_BUCKET_US, direct_primary_rtt_ceiling_us,
+            DIRECT_DEGRADED_LOSS_PPM, DIRECT_LATENCY_BUCKET_US, DirectPrimaryKey,
+            direct_primary_rtt_ceiling_us, now_mono_us, recent_data_rx_rank,
         };
         let now = std::time::Instant::now();
+        let now_us = now_mono_us();
         let flags = self.global_ctx.flags_arc();
         let preferred_protocol = flags.default_protocol.as_str();
         let current_conn_id = self.default_conn_id.load();
@@ -344,31 +346,37 @@ impl Peer {
             .min_by_key(|entry| {
                 let conn = entry.value();
                 let loss_ppm = conn.routing_loss_ppm();
-                let degraded = loss_ppm >= DIRECT_DEGRADED_LOSS_PPM;
+                let is_degraded = loss_ppm >= DIRECT_DEGRADED_LOSS_PPM;
                 let latency_us = conn.effective_latency_us();
-                let much_slower_rtt = latency_us > 0 && u64::from(latency_us) > rtt_ceiling;
+                let is_much_slower_rtt = latency_us > 0 && u64::from(latency_us) > rtt_ceiling;
                 let source_rank = Self::source_rank_for_conn(conn, primary_v4, primary_v6);
                 let preferred_rank = Self::preferred_rank_for_conn(conn, preferred_protocol);
+                let recent_rx_rank = recent_data_rx_rank(conn.last_data_rx_us(), now_us);
                 let speed = use_speed
                     .then(|| {
                         conn.fresh_speed_sample(now)
                             .filter(|sample| sample.delivery_bps > 0)
                     })
                     .flatten();
-                (
-                    degraded,
-                    much_slower_rtt,
+                let conn_id = conn.get_conn_id();
+                DirectPrimaryKey {
+                    is_degraded,
+                    is_much_slower_rtt,
                     source_rank,
                     preferred_rank,
-                    use_speed && speed.is_none(),
-                    std::cmp::Reverse(speed.map_or(0, |sample| sample.delivery_bps)),
-                    latency_us == 0,
-                    latency_us / DIRECT_LATENCY_BUCKET_US,
-                    if use_speed { loss_ppm / 50_000 } else { 0 },
-                    latency_us,
-                    conn.get_conn_id() != current_conn_id,
-                    conn.get_conn_id(),
-                )
+                    missing_speed: use_speed && speed.is_none(),
+                    reverse_speed_bps: std::cmp::Reverse(
+                        speed.map_or(0, |sample| sample.delivery_bps),
+                    ),
+                    missing_latency: latency_us == 0,
+                    loss_bucket: if use_speed { loss_ppm / 50_000 } else { 0 },
+                    recent_rx_rank,
+                    not_current_primary: conn_id != current_conn_id,
+                    is_saturated: false,
+                    lat_bucket: latency_us / DIRECT_LATENCY_BUCKET_US,
+                    lat_exact: latency_us,
+                    conn_id,
+                }
             })
             .map(|entry| entry.value().clone())
     }
@@ -389,11 +397,13 @@ impl Peer {
         {
             let (conns, candidates) = self.collect_live_direct_candidates();
             if conns.len() > 1 {
-                let idx = self
-                    .direct_multipath
-                    .assign_flow(&candidates, flow_hash, parallel_mode);
+                let (idx, primary_idx) = self.direct_multipath.assign_flow_with_primary(
+                    &candidates,
+                    flow_hash,
+                    parallel_mode,
+                );
                 let selected = conns[idx].clone();
-                self.default_conn_id.store(selected.get_conn_id());
+                self.default_conn_id.store(conns[primary_idx].get_conn_id());
                 return Some(selected);
             }
         }
@@ -472,6 +482,8 @@ impl Peer {
         SmallVec<[DirectConnCandidate; 8]>,
     ) {
         let now = std::time::Instant::now();
+        let now_us = super::multipath::now_mono_us();
+        let current_conn_id = self.default_conn_id.load();
         let flags = self.global_ctx.flags_arc();
         let preferred_protocol = flags.default_protocol.as_str();
         let (primary_v4, primary_v6) = self.global_ctx.get_ip_collector().primary_local_ips();
@@ -488,8 +500,11 @@ impl Peer {
             let preferred_rank = Self::preferred_rank_for_conn(conn, preferred_protocol);
             let loss_ppm = conn.routing_loss_ppm();
             let source_rank = Self::source_rank_for_conn(conn, primary_v4, primary_v6);
+            let conn_id = conn.get_conn_id();
+            let recent_rx_rank =
+                super::multipath::recent_data_rx_rank(conn.last_data_rx_us(), now_us);
             let candidate = DirectConnCandidate {
-                conn_id: conn.get_conn_id(),
+                conn_id,
                 queued_bytes: snap.queued_bytes,
                 drain_rate_bps: snap.drain_rate_bps,
                 saturated: snap.saturated,
@@ -498,6 +513,8 @@ impl Peer {
                 preferred_rank,
                 loss_ppm,
                 source_rank,
+                recent_rx_rank,
+                is_current_primary: conn_id == current_conn_id,
             };
             entries.push((conn.clone(), candidate));
         }
@@ -526,9 +543,12 @@ impl Peer {
         {
             let (conns, candidates) = self.collect_live_direct_candidates();
             if conns.len() > 1 {
-                let idx = self
-                    .direct_multipath
-                    .assign_flow(&candidates, flow_hash, parallel_mode);
+                let (idx, primary_idx) = self.direct_multipath.assign_flow_with_primary(
+                    &candidates,
+                    flow_hash,
+                    parallel_mode,
+                );
+                self.default_conn_id.store(conns[primary_idx].get_conn_id());
                 conns[idx].send_msg(msg).await?;
                 return Ok(());
             }
@@ -556,6 +576,7 @@ impl Peer {
             if conns.len() > 1 {
                 let mut grouped: SmallVec<[(ArcPeerConn, PacketBatch); 4]> = SmallVec::new();
                 let mut last_choice: Option<(bool, NextHopPolicy, u64, PeerConnId)> = None;
+                let mut multipath_primary: Option<PeerConnId> = None;
                 for packet in batch {
                     let policy = Self::packet_connection_policy(&packet);
                     let flow_hash = packet
@@ -574,11 +595,12 @@ impl Peer {
                         continue;
                     }
                     let chosen_conn = if is_multipath {
-                        let idx = self.direct_multipath.assign_flow(
+                        let (idx, primary_idx) = self.direct_multipath.assign_flow_with_primary(
                             &candidates,
                             flow_hash,
                             parallel_mode,
                         );
+                        multipath_primary = Some(conns[primary_idx].get_conn_id());
                         conns[idx].clone()
                     } else {
                         let Some(conn) =
@@ -597,6 +619,9 @@ impl Peer {
                     } else {
                         grouped.push((chosen_conn, PacketBatch::singleton(packet)));
                     }
+                }
+                if let Some(primary_conn_id) = multipath_primary {
+                    self.default_conn_id.store(primary_conn_id);
                 }
                 if grouped.len() == 1 {
                     let (conn, sub_batch) = grouped.pop().unwrap();

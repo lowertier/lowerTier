@@ -464,6 +464,28 @@ const DIRECT_AUTO_LATENCY_SLACK_US: u64 = 5_000;
 pub(crate) const DIRECT_LATENCY_BUCKET_US: u32 = 10_000;
 pub(crate) const DIRECT_DEGRADED_LOSS_PPM: u32 = 300_000;
 const DIRECT_PRIMARY_RTT_PENALTY_SLACK_US: u64 = 20_000;
+const DIRECT_RECENT_DATA_RX_ACTIVE_US: u64 = 500_000;
+const DIRECT_RECENT_DATA_RX_WINDOW_US: u64 = 5_000_000;
+
+/// Quantized recency bucket for inbound user dataplane packets (`Data`/`Ethernet`).
+///
+/// `0` = active within 500 ms, `1` = recent within 5 s, `2` = none.
+/// Used to break same-tier ties symmetrically so peers reply on the same healthy
+/// connection without ping-ponging when two connections are simultaneously active.
+#[inline]
+pub(crate) fn recent_data_rx_rank(last_rx_us: u64, now_us: u64) -> u8 {
+    if last_rx_us == 0 {
+        return 2;
+    }
+    let age = now_us.saturating_sub(last_rx_us);
+    if age <= DIRECT_RECENT_DATA_RX_ACTIVE_US {
+        0
+    } else if age <= DIRECT_RECENT_DATA_RX_WINDOW_US {
+        1
+    } else {
+        2
+    }
+}
 
 pub(crate) fn direct_primary_rtt_ceiling_us(min_healthy_lat_us: u64) -> u64 {
     if min_healthy_lat_us > 0 && min_healthy_lat_us < u64::MAX {
@@ -517,6 +539,24 @@ fn summarize_direct_candidates(slice: &[DirectConnCandidate]) -> DirectCandidate
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct DirectPrimaryKey {
+    pub is_degraded: bool,
+    pub is_much_slower_rtt: bool,
+    pub source_rank: u8,
+    pub preferred_rank: u8,
+    pub missing_speed: bool,
+    pub reverse_speed_bps: std::cmp::Reverse<u64>,
+    pub missing_latency: bool,
+    pub loss_bucket: u32,
+    pub recent_rx_rank: u8,
+    pub not_current_primary: bool,
+    pub is_saturated: bool,
+    pub lat_bucket: u32,
+    pub lat_exact: u32,
+    pub conn_id: PeerConnId,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct DirectConnCandidate {
     pub conn_id: PeerConnId,
@@ -528,6 +568,8 @@ pub struct DirectConnCandidate {
     pub preferred_rank: u8,
     pub loss_ppm: u32,
     pub source_rank: u8,
+    pub recent_rx_rank: u8,
+    pub is_current_primary: bool,
 }
 
 struct DirectFlowTxState {
@@ -574,19 +616,7 @@ impl DirectMultipathScheduler {
         let rtt_penalty_ceiling = direct_primary_rtt_ceiling_us(summary.min_healthy_lat);
 
         let mut best_idx = 0;
-        let mut best_key = (
-            true,
-            true,
-            u8::MAX,
-            u8::MAX,
-            true,
-            std::cmp::Reverse(0_u64),
-            true,
-            u32::MAX,
-            u32::MAX,
-            u32::MAX,
-            PeerConnId::nil(),
-        );
+        let mut best_key: Option<DirectPrimaryKey> = None;
         for (i, c) in slice.iter().enumerate() {
             let is_degraded = summary.any_healthy && c.loss_ppm >= DIRECT_DEGRADED_LOSS_PPM;
             let is_saturated = summary.any_unsaturated && c.saturated;
@@ -607,24 +637,29 @@ impl DirectMultipathScheduler {
             } else {
                 c.latency_us
             };
-            // Keep healthy preferred primary NIC + protocol ahead of transient
-            // queue saturation so bursty high-rate QUIC flows are not demoted
-            // onto secondary NICs or TCP-over-TCP fallbacks.
-            let key = (
+            // Keep healthy, fast-RTT, primary-NIC, preferred-protocol connections
+            // pinned symmetrically (recent_rx_rank) with hysteresis (is_current_primary)
+            // ahead of transient saturation and load-induced RTT jitter so twin
+            // same-tier connections (e.g. dual-stack QUIC or static+punched QUIC)
+            // do not split TX/RX or flip-flop across flows.
+            let key = DirectPrimaryKey {
                 is_degraded,
                 is_much_slower_rtt,
-                c.source_rank,
-                c.preferred_rank,
+                source_rank: c.source_rank,
+                preferred_rank: c.preferred_rank,
+                missing_speed: false,
+                reverse_speed_bps: std::cmp::Reverse(speed_key),
+                missing_latency: c.latency_us == 0,
+                loss_bucket: c.loss_ppm / 50_000,
+                recent_rx_rank: c.recent_rx_rank,
+                not_current_primary: !c.is_current_primary,
                 is_saturated,
-                std::cmp::Reverse(speed_key),
-                c.latency_us == 0,
                 lat_bucket,
-                c.loss_ppm / 50_000,
                 lat_exact,
-                c.conn_id,
-            );
-            if key < best_key {
-                best_key = key;
+                conn_id: c.conn_id,
+            };
+            if best_key.is_none_or(|current| key < current) {
+                best_key = Some(key);
                 best_idx = i;
             }
         }
@@ -668,9 +703,19 @@ impl DirectMultipathScheduler {
         flow_hash: u64,
         mode: crate::common::config::DirectParallelMode,
     ) -> usize {
-        self.assign_flow_at(candidates, flow_hash, mode, Instant::now())
+        self.assign_flow_with_primary(candidates, flow_hash, mode).0
     }
 
+    pub fn assign_flow_with_primary(
+        &self,
+        candidates: &[DirectConnCandidate],
+        flow_hash: u64,
+        mode: crate::common::config::DirectParallelMode,
+    ) -> (usize, usize) {
+        self.assign_flow_with_primary_at(candidates, flow_hash, mode, Instant::now())
+    }
+
+    #[cfg(test)]
     fn assign_flow_at(
         &self,
         candidates: &[DirectConnCandidate],
@@ -678,18 +723,29 @@ impl DirectMultipathScheduler {
         mode: crate::common::config::DirectParallelMode,
         now: Instant,
     ) -> usize {
+        self.assign_flow_with_primary_at(candidates, flow_hash, mode, now)
+            .0
+    }
+
+    fn assign_flow_with_primary_at(
+        &self,
+        candidates: &[DirectConnCandidate],
+        flow_hash: u64,
+        mode: crate::common::config::DirectParallelMode,
+        now: Instant,
+    ) -> (usize, usize) {
         use crate::common::config::DirectParallelMode;
         debug_assert!(!candidates.is_empty());
         let count = candidates.len().min(DIRECT_MAX_CONNS);
         if count <= 1 {
-            return 0;
+            return (0, 0);
         }
 
         let slice = &candidates[..count];
         let summary = summarize_direct_candidates(slice);
         let primary_idx = Self::best_primary_index(slice, summary);
         if mode == DirectParallelMode::Off {
-            return primary_idx;
+            return (primary_idx, primary_idx);
         }
 
         let primary = slice[primary_idx];
@@ -768,6 +824,12 @@ impl DirectMultipathScheduler {
         let shard_idx = (flow_tag as usize) & (DIRECT_SHARD_COUNT - 1);
         let shard = &self.flows[shard_idx];
 
+        // Evicting an active TCP flow onto an idle sibling causes severe packet
+        // reordering. Use a generous RTT ceiling (2x the primary penalty ceiling)
+        // so normal load-induced queuing delay (e.g. +8-25ms relative to an idle
+        // sibling) never evicts a healthy pinned flow mid-transfer.
+        let sticky_lat_ceiling = direct_primary_rtt_ceiling_us(min_lat).saturating_mul(2);
+
         let sticky_allowed = |idx: usize| -> bool {
             let c = &candidates[idx];
             if any_healthy && c.loss_ppm >= DIRECT_DEGRADED_LOSS_PPM {
@@ -776,15 +838,12 @@ impl DirectMultipathScheduler {
             if (eligible & (1_u16 << idx)) != 0 {
                 return true;
             }
-            // Keep an already-pinned healthy flow on its active connection
-            // across transient queue saturation so TCP never suffers mid-flow
-            // cross-transport reordering.
             if mode == DirectParallelMode::Auto && primary_healthy {
                 c.source_rank <= primary.source_rank
                     && c.preferred_rank <= primary.preferred_rank
-                    && (c.latency_us == 0 || u64::from(c.latency_us) <= lat_ceiling)
+                    && (c.latency_us == 0 || u64::from(c.latency_us) <= sticky_lat_ceiling)
             } else {
-                c.saturated && (c.latency_us == 0 || u64::from(c.latency_us) <= lat_ceiling)
+                c.latency_us == 0 || u64::from(c.latency_us) <= sticky_lat_ceiling
             }
         };
 
@@ -803,7 +862,7 @@ impl DirectMultipathScheduler {
                     && sticky_allowed(idx)
                 {
                     state.last_tx = now;
-                    return idx;
+                    return (idx, primary_idx);
                 }
                 flows.remove(pos);
             }
@@ -885,7 +944,7 @@ impl DirectMultipathScheduler {
             && sticky_allowed(idx)
         {
             state.last_tx = now;
-            return idx;
+            return (idx, primary_idx);
         }
         if flows.len() >= DIRECT_MAX_FLOWS_PER_SHARD {
             flows.pop_front();
@@ -895,7 +954,7 @@ impl DirectMultipathScheduler {
             active_conn: candidates[chosen].conn_id,
             last_tx: now,
         });
-        chosen
+        (chosen, primary_idx)
     }
 }
 
@@ -1528,6 +1587,8 @@ mod tests {
                 preferred_rank: 0,
                 loss_ppm: 0,
                 source_rank: 0,
+                recent_rx_rank: 2,
+                is_current_primary: false,
             },
             DirectConnCandidate {
                 conn_id: c2,
@@ -1539,6 +1600,8 @@ mod tests {
                 preferred_rank: 1,
                 loss_ppm: 0,
                 source_rank: 0,
+                recent_rx_rank: 2,
+                is_current_primary: false,
             },
             DirectConnCandidate {
                 conn_id: c3,
@@ -1550,6 +1613,8 @@ mod tests {
                 preferred_rank: 2,
                 loss_ppm: 0,
                 source_rank: 0,
+                recent_rx_rank: 2,
+                is_current_primary: false,
             },
         ];
         for _ in 0..32 {
@@ -1687,6 +1752,8 @@ mod tests {
                 preferred_rank: 1,
                 loss_ppm: 0,
                 source_rank: 0,
+                recent_rx_rank: 2,
+                is_current_primary: false,
             },
             DirectConnCandidate {
                 conn_id: c3,
@@ -1698,6 +1765,8 @@ mod tests {
                 preferred_rank: 2,
                 loss_ppm: 0,
                 source_rank: 0,
+                recent_rx_rank: 2,
+                is_current_primary: false,
             },
         ];
         for flow in 0..8_u64 {
@@ -1726,6 +1795,8 @@ mod tests {
                 preferred_rank: 2,
                 loss_ppm: 0,
                 source_rank: 0,
+                recent_rx_rank: 2,
+                is_current_primary: false,
             },
             DirectConnCandidate {
                 conn_id: PeerConnId::new_v4(),
@@ -1737,6 +1808,8 @@ mod tests {
                 preferred_rank: 0,
                 loss_ppm: 0,
                 source_rank: 0,
+                recent_rx_rank: 2,
+                is_current_primary: false,
             },
         ];
         assert_eq!(
@@ -1756,6 +1829,8 @@ mod tests {
                 preferred_rank: 0,
                 loss_ppm: DIRECT_DEGRADED_LOSS_PPM,
                 source_rank: 1,
+                recent_rx_rank: 2,
+                is_current_primary: false,
             },
             DirectConnCandidate {
                 conn_id: PeerConnId::new_v4(),
@@ -1767,6 +1842,8 @@ mod tests {
                 preferred_rank: 0,
                 loss_ppm: 0,
                 source_rank: 0,
+                recent_rx_rank: 2,
+                is_current_primary: false,
             },
         ];
         assert_eq!(
@@ -1796,6 +1873,119 @@ mod tests {
     }
 
     #[test]
+    fn direct_multipath_keeps_pinned_flow_across_loaded_rtt_growth_and_prefers_symmetric_rx() {
+        use crate::common::config::DirectParallelMode;
+
+        let scheduler = DirectMultipathScheduler::new();
+        let c_v4 = PeerConnId::new_v4();
+        let c_v6 = PeerConnId::new_v4();
+        let t0 = Instant::now();
+
+        // Twin same-tier QUIC connections (e.g. IPv4 + IPv6, 2.3ms idle):
+        // pin a flow onto c_v4 first.
+        let mut twin = [
+            DirectConnCandidate {
+                conn_id: c_v4,
+                queued_bytes: 0,
+                drain_rate_bps: 500_000_000.0,
+                saturated: false,
+                latency_us: 2_300,
+                speed_bps: 0,
+                preferred_rank: 0,
+                loss_ppm: 0,
+                source_rank: 0,
+                recent_rx_rank: 2,
+                is_current_primary: true,
+            },
+            DirectConnCandidate {
+                conn_id: c_v6,
+                queued_bytes: 0,
+                drain_rate_bps: 500_000_000.0,
+                saturated: false,
+                latency_us: 2_300,
+                speed_bps: 0,
+                preferred_rank: 0,
+                loss_ppm: 0,
+                source_rank: 0,
+                recent_rx_rank: 2,
+                is_current_primary: false,
+            },
+        ];
+        assert_eq!(
+            scheduler.assign_flow_at(&twin, 1001, DirectParallelMode::Auto, t0),
+            0
+        );
+
+        // Under 450 Mbps load, c_v4's RTT rises to 8.6ms (well past idle 2.3ms * 1.25 + 5ms = 7.8ms)
+        // and briefly saturates. Pinned flow 1001 MUST NOT be evicted mid-transfer, and primary
+        // hysteresis keeps c_v4 primary.
+        twin[0].latency_us = 8_630;
+        twin[0].saturated = true;
+        assert_eq!(
+            scheduler.assign_flow_at(&twin, 1001, DirectParallelMode::Auto, t0),
+            0
+        );
+        // Same check on an 11ms WAN link rising to 30ms under load.
+        twin[0].latency_us = 29_910;
+        twin[1].latency_us = 11_420;
+        assert_eq!(
+            scheduler.assign_flow_at(&twin, 1001, DirectParallelMode::Auto, t0),
+            0
+        );
+
+        // Genuine path collapse (> 2x primary RTT penalty ceiling = 74ms) DOES evict.
+        twin[0].latency_us = 95_000;
+        assert_eq!(
+            scheduler.assign_flow_at(&twin, 1001, DirectParallelMode::Auto, t0),
+            1
+        );
+
+        // Symmetric reverse-path affinity: when peer sends user data on c_v6 (recent_rx_rank = 0),
+        // a new reply flow chooses c_v6 even if c_v4 had slightly lower idle RTT and was previous primary.
+        let symmetric = [
+            DirectConnCandidate {
+                conn_id: c_v4,
+                queued_bytes: 0,
+                drain_rate_bps: 0.0,
+                saturated: false,
+                latency_us: 2_200,
+                speed_bps: 0,
+                preferred_rank: 0,
+                loss_ppm: 0,
+                source_rank: 0,
+                recent_rx_rank: 2,
+                is_current_primary: true,
+            },
+            DirectConnCandidate {
+                conn_id: c_v6,
+                queued_bytes: 0,
+                drain_rate_bps: 0.0,
+                saturated: false,
+                latency_us: 2_600,
+                speed_bps: 0,
+                preferred_rank: 0,
+                loss_ppm: 0,
+                source_rank: 0,
+                recent_rx_rank: 0,
+                is_current_primary: false,
+            },
+        ];
+        assert_eq!(
+            scheduler.assign_flow_at(&symmetric, 2002, DirectParallelMode::Auto, t0),
+            1
+        );
+
+        // Lower-priority fallback (H2, preferred_rank = 2) with recent RX must NEVER
+        // override a healthy preferred primary (QUIC, preferred_rank = 0).
+        let mut fallback_rx = symmetric;
+        fallback_rx[1].preferred_rank = 2;
+        assert_eq!(
+            scheduler.assign_flow_at(&fallback_rx, 2003, DirectParallelMode::Auto, t0),
+            0
+        );
+    }
+
+    #[test]
     fn direct_multipath_assign_flow_is_deadlock_free_under_concurrent_threads() {
         use crate::common::config::DirectParallelMode;
         use std::sync::Arc;
@@ -1812,6 +2002,8 @@ mod tests {
                 preferred_rank: 0,
                 loss_ppm: 0,
                 source_rank: 0,
+                recent_rx_rank: 2,
+                is_current_primary: false,
             },
             DirectConnCandidate {
                 conn_id: PeerConnId::new_v4(),
@@ -1823,6 +2015,8 @@ mod tests {
                 preferred_rank: 1,
                 loss_ppm: 0,
                 source_rank: 0,
+                recent_rx_rank: 2,
+                is_current_primary: false,
             },
             DirectConnCandidate {
                 conn_id: PeerConnId::new_v4(),
@@ -1834,6 +2028,8 @@ mod tests {
                 preferred_rank: 2,
                 loss_ppm: 0,
                 source_rank: 0,
+                recent_rx_rank: 2,
+                is_current_primary: false,
             },
         ]);
 

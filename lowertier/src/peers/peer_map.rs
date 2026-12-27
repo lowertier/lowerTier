@@ -1201,9 +1201,9 @@ impl PeerMap {
                 );
                 let old = grant_candidates.get(&key).copied();
                 let previous_grant = previous.grants.get(&key).copied();
-                let revision = old
+                let revision = previous_grant
                     .map(|grant| grant.revision)
-                    .or_else(|| previous_grant.map(|grant| grant.revision))
+                    .or_else(|| old.map(|grant| grant.revision))
                     .unwrap_or_default();
                 if old.is_none_or(|old| old.noise_static_pubkey != noise_static_pubkey) {
                     changed_grants.insert(key);
@@ -1311,6 +1311,9 @@ impl PeerMap {
             }
             for key in changed_grants {
                 if let Some(grant) = grants.get_mut(&key) {
+                    grant.revision = generation;
+                }
+                if let Some(grant) = grant_candidates.get_mut(&key) {
                     grant.revision = generation;
                 }
             }

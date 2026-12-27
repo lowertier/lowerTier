@@ -8,7 +8,7 @@ use std::{
     pin::Pin,
     sync::{
         Arc,
-        atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering},
     },
 };
 
@@ -275,6 +275,23 @@ fn stamp_and_validate_incoming_identity(
         identity_valid &= packet.set_authenticated_session_id(session_id);
     }
     identity_valid
+}
+
+fn packet_batch_has_user_data(batch: &PacketBatch) -> bool {
+    batch.iter().any(|packet| {
+        let packet_type = packet
+            .parsed_metadata()
+            .map(|metadata| metadata.packet_type)
+            .or_else(|| {
+                packet
+                    .peer_manager_header()
+                    .map(|header| header.packet_type)
+            });
+        matches!(
+            packet_type,
+            Some(t) if t == PacketType::Data as u8 || t == PacketType::Ethernet as u8
+        )
+    })
 }
 
 fn packet_batch_is_direct_ping_pong(batch: &PacketBatch) -> bool {
@@ -1336,6 +1353,7 @@ pub struct PeerConn {
     throughput: Arc<Throughput>,
     loss_rate_stats: Arc<AtomicU32>,
     consecutive_ping_losses: Arc<AtomicU32>,
+    last_data_rx_us: Arc<AtomicU64>,
     speed_sample: Arc<parking_lot::RwLock<Option<SpeedSample>>>,
     speed_probe_receiver: Arc<parking_lot::Mutex<SpeedProbeReceiverState>>,
     speed_ack_sender: broadcast::Sender<ProbeAck>,
@@ -1486,6 +1504,7 @@ impl PeerConn {
             throughput,
             loss_rate_stats: Arc::new(AtomicU32::new(0)),
             consecutive_ping_losses: Arc::new(AtomicU32::new(0)),
+            last_data_rx_us: Arc::new(AtomicU64::new(0)),
             speed_sample: Arc::new(parking_lot::RwLock::new(None)),
             speed_probe_receiver: Arc::new(parking_lot::Mutex::new(
                 SpeedProbeReceiverState::default(),
@@ -4457,6 +4476,7 @@ impl PeerConn {
         });
 
         let receiver_pacer_for_recv = receiver_pacer.clone();
+        let last_data_rx_us = self.last_data_rx_us.clone();
         let global_ctx = self.global_ctx.clone();
         self.tasks.spawn(
             async move {
@@ -4507,6 +4527,10 @@ impl PeerConn {
 
                     let received_bytes = incoming.buffer_byte_len() as u64;
                     if packet_batch_is_direct_peer_data(&incoming) {
+                        if packet_batch_has_user_data(&incoming) {
+                            last_data_rx_us
+                                .store(crate::peers::multipath::now_mono_us(), Ordering::Relaxed);
+                        }
                         // Deliver the bulk batch while still answering liveness
                         // traffic: ping/pong-only batches are handled inline
                         // instead of waiting behind the parked delivery.
@@ -4736,6 +4760,10 @@ impl PeerConn {
                     }
 
                     if !data.is_empty() {
+                        if packet_batch_has_user_data(&data) {
+                            last_data_rx_us
+                                .store(crate::peers::multipath::now_mono_us(), Ordering::Relaxed);
+                        }
                         let packets = data.len();
                         let bytes = data.buffer_byte_len();
                         let retained_bytes = data.retained_buffer_capacity();
@@ -5149,6 +5177,10 @@ impl PeerConn {
 
     pub(crate) fn local_ip(&self) -> Option<std::net::IpAddr> {
         self.cached_local_ip
+    }
+
+    pub(crate) fn last_data_rx_us(&self) -> u64 {
+        self.last_data_rx_us.load(Ordering::Relaxed)
     }
 
     pub(crate) fn effective_latency_us(&self) -> u32 {
