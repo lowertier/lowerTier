@@ -833,6 +833,9 @@ fn handle_event(
                     GlobalCtxEvent::MulticastGroupsUpdated => {
                         event!(debug, "[{}] multicast membership changed", instance_id);
                     }
+                    GlobalCtxEvent::NetworkChanged { major, .. } => {
+                        event!(debug, major, "[{}] network path changed", instance_id);
+                    }
                     GlobalCtxEvent::PeerRoutesUpdated => {}
                 }
             } else {

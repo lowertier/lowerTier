@@ -78,6 +78,41 @@ pub unsafe extern "C" fn prepare_packet_tunnel_config(
     unsafe { packet_tunnel::prepare(config, output) }
 }
 
+/// Signal a change in the physical path of an active packet tunnel.
+///
+/// # Safety
+/// Both strings must be valid NUL-terminated UTF-8 for the duration of the call.
+#[cfg(feature = "packet-tunnel")]
+#[cfg_attr(feature = "c-abi", unsafe(no_mangle))]
+pub unsafe extern "C" fn packet_tunnel_notify_network_change(
+    name: *const c_char,
+    major: c_int,
+    reason: *const c_char,
+) -> c_int {
+    use state::{INSTANCE_MANAGER, find_instance_id_by_name};
+    let result = (|| -> Result<(), String> {
+        let name = unsafe { strings::c_str_to_string(name, "name") }?;
+        let reason = unsafe { strings::c_str_to_string(reason, "reason") }?;
+        let id = find_instance_id_by_name(&name).ok_or("Unknown tunnel instance")?;
+        let service = INSTANCE_MANAGER
+            .get_instance_service(&id)
+            .ok_or("Tunnel stopped")?;
+        let ctx = service.context().map_err(|error| error.to_string())?;
+        ctx.issue_event(
+            lowertier::common::global_ctx::GlobalCtxEvent::NetworkChanged {
+                major: major != 0,
+                reason,
+            },
+        );
+        Ok(())
+    })();
+    if let Err(message) = result {
+        error::set_error_msg(&message);
+        return -1;
+    }
+    0
+}
+
 /// Attach a public packet-flow adapter to an instance.
 ///
 /// The callback borrows each packet only during the call.

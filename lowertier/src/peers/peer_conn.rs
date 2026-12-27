@@ -4825,12 +4825,13 @@ impl PeerConn {
         let sink = self.sink.clone();
         let conn_id = self.conn_id;
         let peer_id = self.get_peer_id();
+        let network = self.global_ctx.network_changes();
         self.tasks.spawn(async move {
             tokio::select! {
                 error = sink.wait_for_failure() => {
                     tracing::warn!(target: "CORE", %conn_id, peer_id, %error, "peer send failed");
                 }
-                _ = pingpong.pingpong() => {
+                _ = pingpong.pingpong(network) => {
                     tracing::warn!(target: "CORE", %conn_id, peer_id, "peer liveness check stopped");
                 }
             }

@@ -59,3 +59,10 @@ run([
     ROOT / "script/ios/VpnControlTest.swift", "-o", EXECUTABLE,
 ], 120)
 run([EXECUTABLE], 30)
+
+tunnel = ROOT / "lowertier/gui/src-tauri/ios/PacketTunnel"
+shared = ROOT / "lowertier/gui/src-tauri/plugins/vpn/ios/Sources/Shared.swift"
+run(["xcrun", "swiftc", "-swift-version", "5", "-import-objc-header", tunnel / "LowTierFFI.h",
+     shared, tunnel / "PacketBridge.swift", ROOT / "script/ios/PacketFlowTest.swift",
+     "-o", OUT / "PacketFlowTest"], 120)
+run([OUT / "PacketFlowTest"], 30)

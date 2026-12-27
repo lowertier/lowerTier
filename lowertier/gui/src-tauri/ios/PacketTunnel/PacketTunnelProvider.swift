@@ -1,5 +1,6 @@
 import Foundation
 import NetworkExtension
+import Network
 
 final class PacketTunnelProvider: NEPacketTunnelProvider {
     private let work = DispatchQueue(label: "com.lowertier.vpn-control")
@@ -7,6 +8,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var instanceName: String?
     private var instanceID: String?
     private var pathObserver: NSKeyValueObservation?
+    private var monitor: NWPathMonitor?
+    private var recovery = PathRecovery()
     private var generation = 0
     private var starting: ((Error?) -> Void)?
 
@@ -133,22 +136,41 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     }
 
     private func startPathObservation(generation: Int) {
-        pathObserver?.invalidate()
-        pathObserver = observe(\.defaultPath, options: [.old, .new]) { [weak self] provider, _ in
-            guard let self else { return }
-            let status = provider.defaultPath?.status
-            self.work.async {
-                guard generation == self.generation, self.bridge != nil else { return }
-                switch status {
-                case .unsatisfied, .satisfiable, .invalid:
-                    self.reasserting = true
-                case .satisfied:
-                    if self.reasserting {
-                        self.reasserting = false
-                    }
-                default:
-                    break
-                }
+        let monitor = NWPathMonitor()
+        self.monitor = monitor
+        monitor.pathUpdateHandler = { [weak self] path in
+            guard let self, self.generation == generation else { return }
+            let value = PathFingerprint.read(path)
+            guard value != self.recovery.latest else { return }
+            self.recovery.latest = value
+            self.scheduleRecovery()
+        }
+        monitor.start(queue: work)
+        pathObserver = observe(\.defaultPath, options: [.initial, .new]) { [weak self] provider, _ in
+            let up = provider.defaultPath.map { $0.status == .satisfied }
+            self?.work.async { [weak self] in
+                guard let self, generation == self.generation, self.recovery.defaultAvailable != up else { return }
+                self.recovery.defaultAvailable = up
+                self.scheduleRecovery()
+            }
+        }
+    }
+
+    private func scheduleRecovery() {
+        guard !recovery.sleeping else { return }
+        recovery.invalidate()
+        let token = recovery.revision
+        let expected = generation
+        work.asyncAfter(deadline: .now() + recovery.delay) { [weak self] in
+            guard let self, self.generation == expected, token == self.recovery.revision,
+                  let name = self.instanceName, !self.recovery.sleeping else { return }
+            self.reasserting = self.recovery.offline
+            guard let change = self.recovery.settle(token) else { return }
+            let result = name.withCString { name in
+                change.reason.withCString { packet_tunnel_notify_network_change(name, change.major ? 1 : 0, $0) }
+            }
+            if result != 0 {
+                ProfileStore.diagnostics?.set("Path refresh unavailable.", forKey: "lastError")
             }
         }
     }
@@ -157,6 +179,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         generation += 1
         pathObserver?.invalidate()
         pathObserver = nil
+        monitor?.cancel()
+        monitor = nil
+        recovery = PathRecovery()
         reasserting = false
         bridge?.stop {}
         bridge = nil
@@ -173,6 +198,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
 
     override func sleep(completionHandler: @escaping () -> Void) {
         work.async {
+            self.recovery.sleep()
             completionHandler()
         }
     }
@@ -180,9 +206,8 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     override func wake() {
         work.async {
             guard self.bridge != nil else { return }
-            if self.defaultPath?.status == .satisfied && self.reasserting {
-                self.reasserting = false
-            }
+            self.recovery.wake()
+            self.scheduleRecovery()
         }
     }
 
@@ -212,7 +237,7 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                     let routes = try self.rpc("ListRoutes", ["include_paths": true, "page": ["limit": 256]])
                     response = [
                         "instance": self.instanceName ?? "", "sampled_at_unix_ms": Date().timeIntervalSince1970 * 1000,
-                        "node": node, "peers": peers["peers"] ?? [], "routes": routes["routes"] ?? []
+                        "underlay": self.recovery.metadata, "node": node, "peers": peers["peers"] ?? [], "routes": routes["routes"] ?? []
                     ]
                 } else if path.hasPrefix("rpc/") {
                     let method = String(path.dropFirst(4))

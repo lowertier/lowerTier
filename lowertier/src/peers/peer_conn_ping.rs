@@ -258,7 +258,9 @@ impl PeerConnPinger {
         resp.map_err(|_| Error::WaitRespError("wait ping response timeout".to_owned()))?
     }
 
-    pub async fn pingpong(&mut self) {
+    pub async fn pingpong(&mut self, mut network: tokio::sync::watch::Receiver<u64>) {
+        let mut epoch = *network.borrow();
+        let pressure = self.receive_backpressure.clone();
         let sink = self.sink.clone();
         let control_metrics = self.control_metrics.clone();
         let my_node_id = self.my_peer_id;
@@ -284,12 +286,32 @@ impl PeerConnPinger {
         self.tasks.spawn(
             async move {
                 let mut req_seq = 0;
+                let mut check = None;
                 loop {
-                    if !controller
-                        .wait_next_ping(&stopped_clone, &wakeup_notify_clone)
-                        .await
-                    {
-                        return Ok(());
+                    tokio::select! {
+                        changed = network.changed() => {
+                            if changed.is_err() { return Ok(()); }
+                            let next = *network.borrow_and_update();
+                            if next == epoch { continue; }
+                            epoch = next;
+                            // Probe this exact authenticated connection. A migrated
+                            // QUIC socket can survive if it receives fresh traffic.
+                            check = Some((tokio::time::Instant::now() + Duration::from_secs(4),
+                                controller.throughput.rx_packets()));
+                        }
+                        _ = async { if let Some((deadline, _)) = check {
+                            tokio::time::sleep_until(deadline).await;
+                        } }, if check.is_some() => {
+                            let (_, before) = check.take().unwrap();
+                            if before == controller.throughput.rx_packets()
+                                && !pressure.as_ref().is_some_and(|p| p.load(Ordering::Acquire)) {
+                                return Ok(());
+                            }
+                            continue;
+                        }
+                        active = controller.wait_next_ping(&stopped_clone, &wakeup_notify_clone) => {
+                            if !active { return Ok(()); }
+                        }
                     }
 
                     while pingpong_tasks.len() > 5 {

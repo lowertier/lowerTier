@@ -19,3 +19,4 @@ int delete_network_instance(const char *const *names, size_t count);
 int call_json_rpc(const char *service, const char *method, const char *domain,
                   const char *payload, const char **response);
 void free_string(const char *value);
+int packet_tunnel_notify_network_change(const char *name, int major, const char *reason);

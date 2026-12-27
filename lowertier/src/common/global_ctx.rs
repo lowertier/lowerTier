@@ -319,6 +319,7 @@ impl DelegatedTunAddr {
 
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum GlobalCtxEvent {
+    NetworkChanged { major: bool, reason: String },
     TunDeviceReady(String),
     TunDeviceError(String),
 
@@ -488,6 +489,9 @@ pub struct GlobalCtx {
     pub(crate) transport_retries: Arc<crate::connector::retry::TransportRetries>,
 
     event_bus: EventBus,
+    // Every change wakes subscribers. The value counts major transitions so
+    // a subsequent cost-only update cannot mask a pending path migration.
+    network_changes: tokio::sync::watch::Sender<u64>,
     control_generation: std::sync::atomic::AtomicU64,
 
     cached_ipv4: AtomicCell<Option<cidr::Ipv4Inet>>,
@@ -912,6 +916,7 @@ impl GlobalCtx {
             network,
 
             event_bus,
+            network_changes: tokio::sync::watch::channel(0).0,
             control_generation: std::sync::atomic::AtomicU64::new(1),
             transport_retries: Arc::default(),
             cached_ipv4: AtomicCell::new(None),
@@ -977,7 +982,17 @@ impl GlobalCtx {
         self.event_bus.subscribe()
     }
 
+    pub(crate) fn network_changes(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.network_changes.subscribe()
+    }
+
     pub fn issue_event(&self, event: GlobalCtxEvent) {
+        if let GlobalCtxEvent::NetworkChanged { major, .. } = &event {
+            self.get_stun_info_collector().trigger_redetect(*major);
+            self.network_changes.send_modify(|epoch| {
+                if *major { *epoch = epoch.wrapping_add(1); }
+            });
+        }
         self.control_generation.fetch_add(1, Ordering::Release);
         if let Err(e) = self.event_bus.send(event.clone()) {
             tracing::warn!(
@@ -1925,6 +1940,18 @@ impl GlobalCtx {
 
 #[cfg(test)]
 pub mod tests {
+    #[test]
+    fn network_changes_coalesce_without_losing_major_transitions() {
+        let ctx = get_mock_global_ctx();
+        let mut changes = ctx.network_changes();
+        for major in [false, true, false] {
+            ctx.issue_event(GlobalCtxEvent::NetworkChanged { major, reason: "test".into() });
+            assert!(changes.has_changed().unwrap());
+        }
+        assert_eq!(*changes.borrow_and_update(), 1);
+        assert!(!changes.has_changed().unwrap());
+    }
+
     #[test]
     fn linux_interface_mode_drives_advertised_capabilities() {
         let mut flags = crate::common::config::gen_default_flags();

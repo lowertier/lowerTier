@@ -437,16 +437,26 @@ impl ManualConnectorManager {
         let tasks = Arc::new(std::sync::Mutex::new(JoinSet::new()));
         join_joinset_background(tasks.clone(), "connector_reconnect_tasks".to_string());
 
+        let mut changes = data.global_ctx.network_changes();
         loop {
-            reconn_interval.tick().await;
+            tokio::select! {
+                _ = reconn_interval.tick() => {}
+                changed = changes.changed() => {
+                    if changed.is_err() { return; }
+                    let _guard = data.seeds.lock().unwrap();
+                    data.failures.clear();
+                    data.cold_until.clear();
+                }
+            }
             for dead_url in Self::collect_dead_conns(&data) {
                 if !Self::begin_reconnect(&data, &dead_url) {
                     continue;
                 }
                 let data = data.clone();
                 tasks.lock().unwrap().spawn(async move {
+                    let path = data.global_ctx.network_changes();
                     let result = Self::conn_reconnect(data.clone(), dead_url.clone()).await;
-                    Self::finish_reconnect(&data, dead_url, result.is_err());
+                    Self::finish_reconnect(&data, dead_url, result.is_err() && !path.has_changed().unwrap_or(true));
                 });
             }
         }
@@ -798,6 +808,26 @@ mod tests {
         assert!(!manager.data.connectors.contains(&new_target));
         assert!(manager.data.connectors.is_empty());
         assert!(manager.data.seeds.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn network_changes_wake_cold_connectors() {
+        let peer = crate::peers::tests::create_mock_peer_manager_secure(
+            "handoff".into(), "secret".into(),
+        ).await;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url: url::Url = format!("h2://{}", listener.local_addr().unwrap()).parse().unwrap();
+        let manager = ManualConnectorManager::new(peer.get_global_ctx(), peer.clone());
+        manager.data.failures.insert(url.clone(), 5);
+        manager.data.cold_until.insert(url.clone(), tokio::time::Instant::now() + Duration::from_secs(600));
+        manager.data.connectors.insert(url.clone());
+        tokio::task::yield_now().await;
+        peer.get_global_ctx().issue_event(GlobalCtxEvent::NetworkChanged {
+            major: true, reason: "handoff".into(),
+        });
+        tokio::time::timeout(Duration::from_secs(2), listener.accept()).await.unwrap().unwrap();
+        assert!(!manager.data.failures.contains_key(&url));
+        assert!(!manager.data.cold_until.contains_key(&url));
     }
 
     #[tokio::test]

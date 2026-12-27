@@ -915,6 +915,7 @@ async fn run_path(
             let protocol = protocol.clone();
             let connections = connections.clone();
             tasks.spawn(async move {
+                let mut network = ctx.network_changes();
                 loop {
                     let previous = *mapped_tx.borrow();
                     let mapped = match tcp.refresh_mapping(previous).await {
@@ -933,12 +934,11 @@ async fn run_path(
                             true
                         }
                     });
-                    tokio::time::sleep(if mapped.is_some() {
-                        Duration::from_secs(30)
-                    } else {
-                        Duration::from_secs(5)
-                    })
-                    .await;
+                    let seconds = if mapped.is_some() { 30 } else { 5 };
+                    tokio::select! {
+                        _ = tokio::time::sleep(Duration::from_secs(seconds)) => {}
+                        _ = network.changed() => { mapped_tx.send_replace(None); }
+                    }
                 }
                 #[allow(unreachable_code)]
                 Ok::<(), anyhow::Error>(())
@@ -950,6 +950,7 @@ async fn run_path(
             let (ctx, udp, packets) = (ctx.clone(), udp.clone(), packets.clone());
             let connections = connections.clone();
             tasks.spawn(async move {
+                let mut network = ctx.network_changes();
                 let mut observed = false;
                 let mut retry_multiplier = 1;
                 loop {
@@ -988,7 +989,15 @@ async fn run_path(
                     if observed {
                         retry_multiplier = 1;
                     }
-                    tokio::time::sleep(delay * retry_multiplier).await;
+                    tokio::select! {
+                        _ = tokio::time::sleep(delay * retry_multiplier) => {}
+                        _ = network.changed() => {
+                            mapped_tx.send_replace(None);
+                            observed = false;
+                            retry_multiplier = 1;
+                            continue;
+                        }
+                    }
                     if !observed {
                         retry_multiplier = (retry_multiplier * 2).min(12);
                     }
@@ -1100,6 +1109,7 @@ async fn tracker_loop(
     let mut cached_tracker = None;
     let mut address_index = 0usize;
     let mut mapping_changes = mapped.clone();
+    let mut network = ctx.network_changes();
     let mut next_event = Instant::now();
     loop {
         mapping_changes.borrow_and_update();
@@ -1245,6 +1255,12 @@ async fn tracker_loop(
         };
         tokio::select! {
             _ = tokio::time::sleep(interval) => {}
+            changed = network.changed() => {
+                if changed.is_err() { return Ok(()); }
+                cached_tracker = None;
+                started = true;
+                next_event = Instant::now();
+            }
             changed = connected.changed() => {
                 if changed.is_err() { return Ok(()); }
             }

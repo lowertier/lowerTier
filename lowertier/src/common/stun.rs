@@ -997,6 +997,7 @@ impl TcpNatTypeDetector {
 #[async_trait::async_trait]
 #[auto_impl::auto_impl(&, Arc, Box)]
 pub trait StunInfoCollectorTrait: Send + Sync {
+    fn trigger_redetect(&self, _clear_cache: bool) {}
     fn get_stun_info(&self) -> StunInfo;
     async fn get_udp_port_mapping(&self, local_port: u16) -> Result<SocketAddr, Error>;
     async fn get_udp_port_mapping_with_socket(
@@ -1083,6 +1084,7 @@ pub struct StunInfoCollector {
     public_ipv6: Arc<AtomicCell<Option<Ipv6Addr>>>,
     nat_test_result_time: Arc<AtomicCell<chrono::DateTime<Local>>>,
     redetect_notify: Arc<tokio::sync::Notify>,
+    path_epoch: Arc<std::sync::Mutex<u64>>,
     tasks: std::sync::Mutex<JoinSet<()>>,
     started: AtomicBool,
     nat_protocols: (bool, bool), // UDP, TCP; immutable after sharing.
@@ -1201,6 +1203,17 @@ impl StunInfoCollector {
 
 #[async_trait::async_trait]
 impl StunInfoCollectorTrait for StunInfoCollector {
+    fn trigger_redetect(&self, clear_cache: bool) {
+        if clear_cache {
+            let mut epoch = self.path_epoch.lock().unwrap();
+            *epoch = epoch.wrapping_add(1);
+            *self.udp_nat_test_result.write().unwrap() = None;
+            *self.tcp_nat_test_result.write().unwrap() = None;
+            self.public_ipv6.store(None);
+        }
+        self.redetect_notify.notify_waiters();
+    }
+
     fn get_stun_info(&self) -> StunInfo {
         self.start_stun_routine();
 
@@ -1427,6 +1440,7 @@ impl StunInfoCollector {
             public_ipv6: Arc::new(AtomicCell::new(None)),
             nat_test_result_time: Arc::new(AtomicCell::new(Local::now())),
             redetect_notify: Arc::new(tokio::sync::Notify::new()),
+            path_epoch: Default::default(),
             tasks: std::sync::Mutex::new(JoinSet::new()),
             started: AtomicBool::new(false),
             nat_protocols: (true, true),
@@ -1546,9 +1560,13 @@ impl StunInfoCollector {
             let udp_nat_test_result = self.udp_nat_test_result.clone();
             let nat_test_time = self.nat_test_result_time.clone();
             let redetect_notify = self.redetect_notify.clone();
+            let path_epoch = self.path_epoch.clone();
             let underlay_policy = self.underlay_policy.clone();
             self.tasks.lock().unwrap().spawn(async move {
                 loop {
+                    let change = redetect_notify.notified();
+                    tokio::pin!(change);
+                    let started = *path_epoch.lock().unwrap();
                     let udp_servers = stun_servers.read().unwrap().clone();
                     let udp_servers: Vec<String> = udp_servers
                         .iter()
@@ -1605,6 +1623,9 @@ impl StunInfoCollector {
 
                     let mut sleep_sec = 10;
                     if let Ok(resp) = &udp_ret {
+                        // A pre-handoff response must not repopulate the cleared cache.
+                        let epoch = path_epoch.lock().unwrap();
+                        if *epoch != started { continue; }
                         nat_test_time.store(Local::now());
                         *udp_nat_test_result.write().unwrap() = Some(resp.clone());
                         if nat_type != NatType::Unknown
@@ -1615,7 +1636,7 @@ impl StunInfoCollector {
                     }
 
                     tokio::select! {
-                        _ = redetect_notify.notified() => {}
+                        _ = &mut change => {}
                         _ = tokio::time::sleep(Duration::from_secs(sleep_sec)) => {}
                     }
                 }
@@ -1626,9 +1647,13 @@ impl StunInfoCollector {
             let tcp_nat_test_result = self.tcp_nat_test_result.clone();
             let nat_test_time = self.nat_test_result_time.clone();
             let redetect_notify = self.redetect_notify.clone();
+            let path_epoch = self.path_epoch.clone();
             let underlay_policy = self.underlay_policy.clone();
             self.tasks.lock().unwrap().spawn(async move {
                 loop {
+                    let change = redetect_notify.notified();
+                    tokio::pin!(change);
+                    let started = *path_epoch.lock().unwrap();
                     let tcp_servers = tcp_stun_servers.read().unwrap().clone();
                     let tcp_servers: Vec<String> = tcp_servers
                         .iter()
@@ -1652,6 +1677,9 @@ impl StunInfoCollector {
 
                     let mut sleep_sec = 10;
                     if let Ok(resp) = &tcp_ret {
+                        // A pre-handoff response must not repopulate the cleared cache.
+                        let epoch = path_epoch.lock().unwrap();
+                        if *epoch != started { continue; }
                         nat_test_time.store(Local::now());
                         *tcp_nat_test_result.write().unwrap() = Some(resp.clone());
                         if resp.nat_type() != NatType::Unknown {
@@ -1660,7 +1688,7 @@ impl StunInfoCollector {
                     }
 
                     tokio::select! {
-                        _ = redetect_notify.notified() => {}
+                        _ = &mut change => {}
                         _ = tokio::time::sleep(Duration::from_secs(sleep_sec)) => {}
                     }
                 }
@@ -1670,9 +1698,13 @@ impl StunInfoCollector {
         if !stun_servers_v6.read().unwrap().is_empty() {
             let stored_ipv6 = self.public_ipv6.clone();
             let redetect_notify = self.redetect_notify.clone();
+            let path_epoch = self.path_epoch.clone();
             let underlay_policy = self.underlay_policy.clone();
             self.tasks.lock().unwrap().spawn(async move {
                 loop {
+                    let change = redetect_notify.notified();
+                    tokio::pin!(change);
+                    let started = *path_epoch.lock().unwrap();
                     let servers = stun_servers_v6.read().unwrap().clone();
                     if servers.is_empty() {
                         break;
@@ -1680,6 +1712,9 @@ impl StunInfoCollector {
                     if let Some(x) =
                         Self::get_public_ipv6(&servers, underlay_policy.load_full()).await
                     {
+                        // A pre-handoff response must not repopulate the cleared cache.
+                        let epoch = path_epoch.lock().unwrap();
+                        if *epoch != started { continue; }
                         stored_ipv6.store(Some(x))
                     }
 
@@ -1690,7 +1725,7 @@ impl StunInfoCollector {
                     };
 
                     tokio::select! {
-                        _ = redetect_notify.notified() => {}
+                        _ = &mut change => {}
                         _ = tokio::time::sleep(Duration::from_secs(sleep_sec)) => {}
                     }
                 }
@@ -1843,6 +1878,18 @@ mod tests {
 #[cfg(test)]
 mod protocol_memory_tests {
     use super::*;
+    #[tokio::test]
+    async fn network_changes_refresh_only_stale_mappings() {
+        let collector = StunInfoCollector::new(vec![], vec![], vec![]);
+        collector.public_ipv6.store(Some(Ipv6Addr::LOCALHOST));
+        for major in [false, true] {
+            let wake = collector.redetect_notify.notified();
+            collector.trigger_redetect(major);
+            tokio::time::timeout(Duration::from_secs(1), wake).await.unwrap();
+            assert_eq!(collector.public_ipv6.load().is_none(), major);
+        }
+    }
+
     #[tokio::test]
     async fn discovery_starts_only_selected_workers_once() {
         for (udp, tcp) in [(false, false), (true, false), (false, true), (true, true)] {

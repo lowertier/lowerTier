@@ -1,3 +1,4 @@
+import NetworkExtension
 import Darwin
 import Foundation
 
@@ -57,6 +58,42 @@ struct PacketFlowTest {
     }
 
     static func main() throws {
+        var recovery = PathRecovery()
+        recovery.latest = PathFingerprint(status: "satisfied", interface: "Wi-Fi", expensive: false,
+                                          constrained: false, ipv4: true, ipv6: true)
+        let initial = recovery.settle(0)
+        require(initial == nil && recovery.delay == 0.3, "baseline")
+        recovery.latest?.expensive = true
+        recovery.invalidate()
+        let discarded = recovery.settle(0)
+        let cost = recovery.settle(1)
+        require(discarded == nil && cost?.major == false, "cost and debounce")
+        recovery.latest?.interface = "Cellular"
+        let cellular = recovery.settle(1)
+        require(cellular?.major == true, "handoff")
+        recovery.latest?.ipv4 = false
+        let family = recovery.settle(1)
+        require(family?.major == true, "family")
+        recovery.defaultAvailable = false
+        _ = recovery.settle(1)
+        recovery.defaultAvailable = true
+        let restored = recovery.settle(1)
+        require(restored?.reason == "restored", "restored")
+        recovery.sleep()
+        let silent = recovery.settle(2)
+        require(silent == nil, "sleep")
+        recovery.wake()
+        require(recovery.delay == 0.4, "wake settling")
+        let wake = recovery.settle(3)
+        let duplicate = recovery.settle(3)
+        require(wake?.major == true && wake?.reason == "wake" && duplicate == nil, "one wake")
+        require(JSONSerialization.isValidJSONObject(recovery.metadata), "snapshot metadata")
+        let manager = NETunnelProviderManager()
+        for enabled in [true, false] {
+            DemandPolicy.apply(enabled, to: manager)
+            require(manager.isOnDemandEnabled == enabled, "on demand flag")
+            require((manager.onDemandRules?.first is NEOnDemandRuleConnect) == enabled, "connect rule")
+        }
         let complete = DispatchSemaphore(value: 0)
         let stopped = DispatchSemaphore(value: 0)
         var replies: [Data] = []
