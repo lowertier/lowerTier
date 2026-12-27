@@ -181,6 +181,20 @@ fn effective_nic_mtu(
         .ok_or_else(|| anyhow::anyhow!("encrypted TUN MTU must exceed 20 bytes").into())
 }
 
+fn nic_sink(
+    adapter: InterfaceAdapter,
+    inner: Pin<Box<dyn PacketBatchSink>>,
+    local_mac: Option<Arc<TapMac>>,
+) -> Pin<Box<dyn PacketBatchSink>> {
+    match adapter {
+        InterfaceAdapter::Tun => inner,
+        InterfaceAdapter::Tap => Box::pin(HybridTapSink {
+            inner,
+            local_mac: local_mac.expect("TAP setup supplies the interface MAC"),
+        }),
+    }
+}
+
 struct HybridTapSink {
     inner: Pin<Box<dyn PacketBatchSink>>,
     local_mac: Arc<TapMac>,
@@ -574,10 +588,6 @@ impl Drop for VirtualNic {
 }
 
 impl VirtualNic {
-    fn interface_adapter() -> InterfaceAdapter {
-        InterfaceAdapter::automatic()
-    }
-
     fn needs_tap_edge_adapter(adapter: InterfaceAdapter) -> bool {
         adapter.uses_native_ethernet()
     }
@@ -851,7 +861,7 @@ impl VirtualNic {
 
     async fn create_tun(&self) -> Result<tun::platform::Device, Error> {
         let mut config = Configuration::default();
-        let adapter = Self::interface_adapter();
+        let adapter = self.global_ctx.interface_adapter;
         if adapter.uses_native_ethernet() {
             #[cfg(any(target_os = "linux", target_os = "freebsd"))]
             {
@@ -961,7 +971,7 @@ impl VirtualNic {
         tun_fd: std::os::fd::RawFd,
     ) -> Result<Box<dyn Tunnel>, Error> {
         let flags = self.global_ctx.get_flags();
-        let adapter = Self::interface_adapter();
+        let adapter = self.global_ctx.interface_adapter;
         if adapter.uses_native_ethernet() {
             return Err(anyhow::anyhow!(
                 "the automatic Ethernet adapter is not supported by mobile virtual NICs"
@@ -999,11 +1009,11 @@ impl VirtualNic {
     async fn create_linux_dev(&mut self, offload: bool) -> Result<Box<dyn Tunnel>, Error> {
         Self::ensure_tun_device_node().await;
         let flags = self.global_ctx.config.get_flags();
-        let effective_mtu = effective_nic_mtu(&flags, Self::interface_adapter())?;
+        let effective_mtu = effective_nic_mtu(&flags, self.global_ctx.interface_adapter)?;
         let kernel_mtu = u16::try_from(effective_mtu)
             .map_err(|_| anyhow::anyhow!("TUN MTU {effective_mtu} exceeds Linux u16 limits"))?;
 
-        let native_ethernet = Self::interface_adapter().uses_native_ethernet();
+        let native_ethernet = self.global_ctx.interface_adapter.uses_native_ethernet();
         let parallelism = std::thread::available_parallelism()
             .map(std::num::NonZeroUsize::get)
             .unwrap_or(1);
@@ -1143,7 +1153,7 @@ impl VirtualNic {
         }
 
         let flags = self.global_ctx.config.get_flags();
-        let mtu_in_config = effective_nic_mtu(&flags, Self::interface_adapter())?;
+        let mtu_in_config = effective_nic_mtu(&flags, self.global_ctx.interface_adapter)?;
         {
             // set mtu by ourselves, rust-tun does not handle it correctly on windows
             let _g = self.global_ctx.net_ns.guard();
@@ -1633,7 +1643,7 @@ impl NicCtx {
             return Err(anyhow::anyhow!("virtual NIC has no ingress queues").into());
         }
 
-        let adapter = VirtualNic::interface_adapter();
+        let adapter = self.global_ctx.interface_adapter;
         let cancellation = CancellationToken::new();
         let reported = Arc::new(AtomicBool::new(false));
         let close_notifier = self.close_notifier.clone();
@@ -2031,7 +2041,7 @@ impl NicCtx {
             }
         };
 
-        let adapter = VirtualNic::interface_adapter();
+        let adapter = self.global_ctx.interface_adapter;
         let hybrid_tap_mac = if VirtualNic::needs_tap_edge_adapter(adapter) {
             let ifname = self
                 .ifname()
@@ -2100,14 +2110,7 @@ impl NicCtx {
             .peer_mgr
             .upgrade()
             .ok_or_else(|| anyhow::anyhow!("peer manager not available"))?;
-        let sink: Pin<Box<dyn PacketBatchSink>> = if let Some(local_mac) = hybrid_tap_mac {
-            Box::pin(HybridTapSink {
-                inner: sink,
-                local_mac,
-            })
-        } else {
-            sink
-        };
+        let sink = nic_sink(adapter, sink, hybrid_tap_mac);
         self.direct_nic_endpoint = Some(peer_mgr.install_direct_nic_sink(sink));
         self.do_forward_nic_to_peers_task(streams)?;
 
@@ -2232,6 +2235,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tun_sink_delivers_compact_ip_without_ethernet_restoration() {
+        use crate::tunnel::batch::PacketBatch;
+        use futures::SinkExt;
+
+        let (sender, mut receiver) = futures::channel::mpsc::unbounded::<PacketBatch>();
+        let inner = sender.sink_map_err(|error| TunnelError::InvalidPacket(error.to_string()));
+        let mut sink = super::nic_sink(super::InterfaceAdapter::Tun, Box::pin(inner), None);
+        for ip in [&[0x45; 20][..], &[0x60; 40][..]] {
+            let mut packet = ZCPacket::new_with_payload(ip);
+            packet.fill_peer_manager_hdr(9, 7, PacketType::Data as u8);
+            let ptr = packet.payload().as_ptr();
+            sink.send(PacketBatch::singleton(packet)).await.unwrap();
+            let batch = receiver.next().await.unwrap();
+            assert_eq!(batch[0].payload(), ip);
+            assert_eq!(batch[0].payload().as_ptr(), ptr);
+        }
+    }
+
+    #[tokio::test]
     async fn tap_sink_uses_the_current_mac_after_a_link_change() {
         use futures::SinkExt;
 
@@ -2242,10 +2264,11 @@ mod tests {
         let mac = Arc::new(super::TapMac::new(original_mac));
         let (sender, mut receiver) = futures::channel::mpsc::unbounded::<PacketBatch>();
         let inner = sender.sink_map_err(|error| TunnelError::InvalidPacket(error.to_string()));
-        let mut sink = super::HybridTapSink {
-            inner: Box::pin(inner),
-            local_mac: mac.clone(),
-        };
+        let mut sink = super::nic_sink(
+            super::InterfaceAdapter::Tap,
+            Box::pin(inner),
+            Some(mac.clone()),
+        );
         for expected in [original_mac, updated_mac] {
             mac.store(expected);
             let mut packet = ZCPacket::new_with_payload(&[0x45; 20]);
@@ -2354,7 +2377,7 @@ mod tests {
 
     #[test]
     fn automatic_adapter_and_bridge_mtu_preserve_lan_frames() {
-        let adapter = VirtualNic::interface_adapter();
+        let adapter = super::InterfaceAdapter::automatic();
         let native_ethernet = cfg!(any(target_os = "linux", target_os = "freebsd"));
 
         assert_eq!(adapter.uses_native_ethernet(), native_ethernet);

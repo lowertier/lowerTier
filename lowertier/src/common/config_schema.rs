@@ -398,6 +398,14 @@ pub static OPTIONS: &[OptionSpec] = &[
         "Store for credentials issued by this node.",
     ),
     opt(
+        "network.interface_mode",
+        Enum(&["auto", "tun", "tap"]),
+        To("flags.interface_mode"),
+        Restart,
+        "auto",
+        "Linux kernel interface. Auto retains TAP. Use tun for routed IP only.",
+    ),
+    opt(
         "network.cipher",
         Enum(&["chacha20-poly1305", "aes-gcm", "aes-256-gcm"]),
         To("flags.encryption_algorithm"),
@@ -1294,6 +1302,7 @@ const RETIRED: &[(&str, Option<&str>)] = &[
     ),
     ("flags.accept_dns", Some("dns.accept")),
     ("flags.private_mode", Some("relay.private_mode")),
+    ("flags.interface_mode", Some("network.interface_mode")),
     ("flags.encryption_algorithm", Some("network.cipher")),
     ("flags.tld_dns_zone", Some("dns.zone")),
     (
@@ -2145,6 +2154,24 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn interface_mode_round_trip_and_bridge_validation() {
+        use crate::common::config::{ConfigLoader as _, TomlConfigLoader};
+        for mode in ["auto", "tun", "tap"] {
+            let text = format!("[network]\ninterface_mode = '{mode}'");
+            let config = TomlConfigLoader::new_from_str(&text).unwrap();
+            assert_eq!(config.get_flags().interface_mode, mode);
+            let restored = TomlConfigLoader::new_from_str(&config.dump()).unwrap();
+            assert_eq!(restored.get_flags().interface_mode, mode);
+        }
+        for text in [
+            "[network]\ninterface_mode = 'invalid'",
+            "[network]\ninterface_mode = 'tun'\n[l2]\nbridge = true",
+        ] {
+            assert!(TomlConfigLoader::new_from_str(text).is_err(), "{text}");
+        }
     }
 
     #[test]

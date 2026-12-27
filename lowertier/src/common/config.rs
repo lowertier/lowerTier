@@ -89,6 +89,7 @@ pub fn gen_default_flags() -> Flags {
         l2_fdb_age_seconds: 300,
         l2_flood_bytes_per_second: 64 * 1024 * 1024,
         enable_bridge: false,
+        interface_mode: "auto".to_owned(),
         l2_max_macs_per_peer: 256,
         l2_mac_move_hold_seconds: 5,
         l2_allowed_vlans: Vec::new(),
@@ -140,6 +141,16 @@ pub fn validate_flags_with_network_secret(
     flags: &Flags,
     has_network_secret: bool,
 ) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        matches!(flags.interface_mode.as_str(), "auto" | "tun" | "tap"),
+        "network.interface_mode must be auto, tun or tap"
+    );
+    anyhow::ensure!(
+        flags.interface_mode != "tun" || !flags.enable_bridge,
+        "network.interface_mode=tun conflicts with l2.bridge=true"
+    );
+    #[cfg(target_os = "linux")]
+    InterfaceAdapter::validate_override(flags, InterfaceAdapter::linux_override()?)?;
     anyhow::ensure!(flags.threads >= 1, "node.threads must be at least 1");
     TunMode::try_from(flags.tun_mode).map_err(|_| anyhow::anyhow!("tun.mode is invalid"))?;
     P2pMode::try_from(flags.p2p_mode).map_err(|_| anyhow::anyhow!("nat.p2p is invalid"))?;
@@ -297,6 +308,52 @@ impl InterfaceAdapter {
         } else {
             Self::Tun
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn linux_override() -> anyhow::Result<Option<&'static str>> {
+        static MODE: std::sync::OnceLock<Option<std::ffi::OsString>> = std::sync::OnceLock::new();
+        MODE.get_or_init(|| std::env::var_os("LOWTIER_INTERFACE_MODE"))
+            .as_deref()
+            .map(|s| {
+                s.to_str()
+                    .ok_or_else(|| anyhow::anyhow!("invalid LOWTIER_INTERFACE_MODE"))
+            })
+            .transpose()
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    fn validate_override(flags: &Flags, mode: Option<&str>) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            matches!(mode, None | Some("tun" | "tap")),
+            "LOWTIER_INTERFACE_MODE must be tun or tap"
+        );
+        anyhow::ensure!(
+            mode != Some("tun") || !flags.enable_bridge,
+            "LOWTIER_INTERFACE_MODE=tun conflicts with l2.bridge=true"
+        );
+        Ok(())
+    }
+
+    #[cfg(any(target_os = "linux", test))]
+    pub(crate) fn linux(flags: &Flags, mode: Option<&str>) -> anyhow::Result<Self> {
+        Self::validate_override(flags, mode)?;
+        match mode.unwrap_or(&flags.interface_mode) {
+            "tun" => Ok(Self::Tun),
+            "auto" | "tap" => Ok(Self::Tap),
+            _ => anyhow::bail!("invalid network.interface_mode"),
+        }
+    }
+
+    pub(crate) fn for_startup(_flags: &Flags) -> Self {
+        #[cfg(target_os = "linux")]
+        return Self::linux(
+            _flags,
+            Self::linux_override().expect("validated environment"),
+        )
+        .expect("validated interface mode");
+        #[cfg(not(target_os = "linux"))]
+        Self::automatic()
     }
 
     pub fn uses_native_ethernet(self) -> bool {

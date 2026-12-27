@@ -479,6 +479,7 @@ struct TunDeviceState {
 }
 
 pub struct GlobalCtx {
+    pub(crate) interface_adapter: InterfaceAdapter,
     pub inst_name: String,
     pub id: uuid::Uuid,
     pub config: Box<dyn ConfigLoader>,
@@ -766,12 +767,15 @@ impl GlobalCtx {
         feature_flags
     }
 
-    fn derive_feature_flags(flags: &Flags, mut feature_flags: PeerFeatureFlag) -> PeerFeatureFlag {
+    fn derive_feature_flags(
+        flags: &Flags,
+        interface_adapter: InterfaceAdapter,
+        mut feature_flags: PeerFeatureFlag,
+    ) -> PeerFeatureFlag {
         feature_flags.support_conn_list_sync = true;
         feature_flags.need_p2p = !flags.relay_config().can_use_relays()
             && flags.p2p_mode() != crate::common::config::P2pMode::Off;
         feature_flags.disable_p2p = flags.p2p_mode() == crate::common::config::P2pMode::Off;
-        let interface_adapter = InterfaceAdapter::automatic();
         feature_flags.ethernet_input = interface_adapter.uses_native_ethernet();
         feature_flags.hybrid_l3 = true;
         feature_flags.bridge_input = interface_adapter.allows_bridge_input(flags.enable_bridge);
@@ -847,7 +851,9 @@ impl GlobalCtx {
         let stun_info_collector = Arc::new(stun_info_collector);
 
         let base_feature_flags = PeerFeatureFlag::default();
-        let feature_flags = Self::derive_feature_flags(&flags, base_feature_flags);
+        let interface_adapter = InterfaceAdapter::for_startup(&flags);
+        let feature_flags =
+            Self::derive_feature_flags(&flags, interface_adapter, base_feature_flags);
 
         let credential_storage_path = config_fs.get_credential_file();
         let secure_mode = config_fs.get_secure_mode();
@@ -949,6 +955,7 @@ impl GlobalCtx {
             path_runtimes: Mutex::new(Vec::new()),
             underlay_policy,
 
+            interface_adapter,
             base_feature_flags: AtomicCell::new(base_feature_flags),
 
             feature_flags: AtomicCell::new(feature_flags),
@@ -1556,6 +1563,7 @@ impl GlobalCtx {
         self.process_memory_governor.configure(flags.memory_bytes());
         self.feature_flags.store(Self::derive_feature_flags(
             &flags,
+            self.interface_adapter,
             self.base_feature_flags.load(),
         ));
         self.underlay_policy.store(Arc::new(policy));
@@ -1917,6 +1925,30 @@ impl GlobalCtx {
 
 #[cfg(test)]
 pub mod tests {
+    #[test]
+    fn linux_interface_mode_drives_advertised_capabilities() {
+        let mut flags = crate::common::config::gen_default_flags();
+        for (config, env, ethernet) in [
+            ("auto", None, true),
+            ("tap", Some("tun"), false),
+            ("tun", Some("tap"), true),
+            ("tun", None, false),
+        ] {
+            flags.interface_mode = config.to_owned();
+            let adapter = InterfaceAdapter::linux(&flags, env).unwrap();
+            let features = GlobalCtx::derive_feature_flags(&flags, adapter, Default::default());
+            assert_eq!(features.ethernet_input, ethernet);
+            assert!(features.hybrid_l3);
+            assert!(!features.bridge_input);
+        }
+        flags.interface_mode = "auto".into();
+        flags.enable_bridge = true;
+        assert!(InterfaceAdapter::linux(&flags, Some("tun")).is_err());
+        assert!(InterfaceAdapter::linux(&flags, Some("auto")).is_err());
+        let tap = InterfaceAdapter::linux(&flags, None).unwrap();
+        assert!(GlobalCtx::derive_feature_flags(&flags, tap, Default::default()).bridge_input);
+    }
+
     pub(crate) fn process_memory_configuration_cases() {
         use super::*;
         let mib = 1024 * 1024;

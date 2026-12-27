@@ -167,6 +167,8 @@ message FlagsInConfig {
   // Optional ordered allowlist of local IPv4 and/or IPv6 bind addresses in priority rank order.
   // Leaving an IP family absent keeps automatic address selection for that family.
   repeated string underlay_addresses = 87;
+  // Startup-only kernel interface selection: auto, tun or tap.
+  string interface_mode = 88;
 }
 
 enum RelayPolicy { hop = 0; latency = 1; goodput = 2; }
