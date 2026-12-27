@@ -2242,6 +2242,7 @@ impl Drop for ConnWrapper {
     }
 }
 
+pub(crate) mod offload;
 static QUIC_STATS_INTERVAL: OnceLock<Option<Duration>> = OnceLock::new();
 
 fn quic_stats_interval_from(value: Option<&str>) -> Option<Duration> {
@@ -2274,6 +2275,9 @@ fn quic_observer_delay(active: bool, previous: Duration, diagnostic: Option<Dura
 
 fn observe_quic_path(connection: &Arc<ConnWrapper>) {
     let log_period = quic_stats_interval();
+    if let Some(period) = log_period {
+        offload::start(period);
+    }
     let tick_period = log_period
         .map(|period| period.min(Duration::from_secs(1)))
         .unwrap_or(Duration::from_secs(1));
@@ -3664,12 +3668,14 @@ impl Sink<PacketBatch> for QuicHybridWriter {
                     if let Some(feedback) = &packet.queue_feedback {
                         feedback.bind(&writer.queue_feedback);
                     }
+                    let before = datagrams.len();
                     encode_lossy_quic_datagrams(
                         packet,
                         writer.connect_stream_id,
                         max_size,
                         datagrams,
                     );
+                    offload::original(datagrams.len() - before);
                 }
                 QuicDelivery::ReliableStream => {
                     if let Some(feedback) = packet.queue_feedback.take() {

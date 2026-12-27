@@ -22,6 +22,60 @@ use tokio::{
 
 use super::{AsyncTimer, AsyncUdpSocket, Runtime, UdpPollHelper};
 
+/// Process-wide counters at the Tokio quinn-udp boundary (excluding Darwin connected sends).
+pub mod udp_offload {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+
+    static ENABLED: AtomicBool = AtomicBool::new(false);
+    static COUNTERS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+    /// Enable collection for existing and future sockets.
+    pub fn enable() {
+        ENABLED.store(true, Relaxed);
+    }
+
+    /// Accepted sends, TX segments, nonempty receives, RX messages and RX segments.
+    /// quinn-udp may absorb send errors, so these are not kernel delivery confirmations.
+    pub fn snapshot() -> [u64; 5] {
+        std::array::from_fn(|i| COUNTERS[i].load(Relaxed))
+    }
+
+    fn segments(len: usize, stride: usize) -> u64 {
+        if stride == 0 {
+            1
+        } else {
+            len.div_ceil(stride).max(1) as u64
+        }
+    }
+
+    pub(super) fn sent(tx: &udp::Transmit<'_>) {
+        if ENABLED.load(Relaxed) {
+            COUNTERS[0].fetch_add(1, Relaxed);
+            COUNTERS[1].fetch_add(
+                segments(tx.contents.len(), tx.segment_size.unwrap_or(0)),
+                Relaxed,
+            );
+        }
+    }
+
+    pub(super) fn received(messages: &[udp::RecvMeta]) {
+        if ENABLED.load(Relaxed) && !messages.is_empty() {
+            let count = messages.iter().map(|m| segments(m.len, m.stride)).sum();
+            COUNTERS[2].fetch_add(1, Relaxed);
+            COUNTERS[3].fetch_add(messages.len() as u64, Relaxed);
+            COUNTERS[4].fetch_add(count, Relaxed);
+        }
+    }
+
+    #[test]
+    fn offload_segments_include_short_tail() {
+        assert_eq!(segments(2401, 1200), 3);
+        assert_eq!(segments(2400, 1200), 2);
+        assert_eq!(segments(1200, 0), 1);
+        assert_eq!(segments(0, 0), 1);
+    }
+}
+
 #[cfg(target_os = "macos")]
 const DARWIN_BATCH_SIZE: usize = 32;
 #[cfg(target_os = "macos")]
@@ -263,7 +317,9 @@ impl AsyncUdpSocket for UdpSocket {
             return Ok(());
         }
         self.io.try_io(Interest::WRITABLE, || {
-            self.inner.send((&self.io).into(), transmit)
+            self.inner.send((&self.io).into(), transmit)?;
+            udp_offload::sent(transmit);
+            Ok(())
         })
     }
 
@@ -303,7 +359,9 @@ impl AsyncUdpSocket for UdpSocket {
         loop {
             ready!(self.io.poll_recv_ready(cx))?;
             if let Ok(res) = self.io.try_io(Interest::READABLE, || {
-                self.inner.recv((&self.io).into(), bufs, meta)
+                let count = self.inner.recv((&self.io).into(), bufs, meta)?;
+                udp_offload::received(&meta[..count]);
+                Ok(count)
             }) {
                 return Poll::Ready(Ok(res));
             }

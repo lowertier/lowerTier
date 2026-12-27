@@ -220,7 +220,7 @@ pub fn default_runtime() -> Option<Arc<dyn Runtime>> {
 mod tokio;
 // Due to MSRV, we must specify `self::` where there's crate/module ambiguity
 #[cfg(feature = "runtime-tokio")]
-pub use self::tokio::TokioRuntime;
+pub use self::tokio::{TokioRuntime, udp_offload};
 
 #[cfg(feature = "async-io")]
 mod async_io;

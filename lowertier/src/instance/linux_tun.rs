@@ -117,11 +117,7 @@ impl ReadState {
         }
     }
 
-    fn push_received_range(
-        &mut self,
-        range: std::ops::Range<usize>,
-        target: &mut PacketBatch,
-    ) {
+    fn push_received_range(&mut self, range: std::ops::Range<usize>, target: &mut PacketBatch) {
         for index in range {
             let packet_len = self.payload_offset + self.sizes[index];
             let replacement = self.reusable_pool.take_or_allocate();
@@ -216,6 +212,7 @@ impl ReadState {
                 self.failed = true;
                 return Poll::Ready(Some(Err(error)));
             }
+            crate::tunnel::quic::offload::read(io_packets, io_calls);
             self.telemetry
                 .record_io(DataplaneIo::TunRead, io_calls, io_packets, io_bytes);
             self.telemetry.record_stage_sample(
@@ -236,7 +233,6 @@ impl ReadState {
                 }
                 Poll::Ready(Ok(())) => {}
             }
-            io_calls += 1;
             match self.device.try_recv_multiple_bounded(
                 &mut self.original,
                 &mut self.segments,
@@ -244,6 +240,7 @@ impl ReadState {
                 self.payload_offset,
             ) {
                 Ok(RecvMultipleResult::Complete(count)) => {
+                    io_calls += 1;
                     io_packets += count;
                     io_bytes =
                         io_bytes.saturating_add(self.sizes[..count].iter().copied().sum::<usize>());
@@ -254,12 +251,16 @@ impl ReadState {
                     continuation,
                 }) => {
                     self.pending_gso = Some(continuation);
+                    io_calls += 1;
                     io_packets += count;
                     io_bytes =
                         io_bytes.saturating_add(self.sizes[..count].iter().copied().sum::<usize>());
                     break count;
                 }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    crate::tunnel::quic::offload::read_blocked();
+                    continue;
+                }
                 Err(error) => {
                     self.failed = true;
                     return Poll::Ready(Some(Err(TunnelError::IOError(error))));
@@ -278,7 +279,6 @@ impl ReadState {
             && self.pending_batch.is_none()
             && self.pending_gso.is_none()
         {
-            io_calls += 1;
             match self.device.try_recv_multiple_bounded(
                 &mut self.original,
                 &mut self.segments,
@@ -286,6 +286,7 @@ impl ReadState {
                 self.payload_offset,
             ) {
                 Ok(RecvMultipleResult::Complete(count)) => {
+                    io_calls += 1;
                     io_packets += count;
                     io_bytes =
                         io_bytes.saturating_add(self.sizes[..count].iter().copied().sum::<usize>());
@@ -299,6 +300,7 @@ impl ReadState {
                     continuation,
                 }) => {
                     self.pending_gso = Some(continuation);
+                    io_calls += 1;
                     io_packets += count;
                     io_bytes =
                         io_bytes.saturating_add(self.sizes[..count].iter().copied().sum::<usize>());
@@ -307,7 +309,10 @@ impl ReadState {
                     }
                     break;
                 }
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => break,
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    crate::tunnel::quic::offload::read_blocked();
+                    break;
+                }
                 Err(error) => {
                     self.pending_error = Some(TunnelError::IOError(error));
                     break;
@@ -315,6 +320,7 @@ impl ReadState {
             }
         }
 
+        crate::tunnel::quic::offload::read(io_packets, io_calls);
         self.telemetry
             .record_io(DataplaneIo::TunRead, io_calls, io_packets, io_bytes);
         self.telemetry.record_stage_sample(
@@ -621,10 +627,19 @@ impl LinuxTunSink {
         started: Option<std::time::Instant>,
         used_io_uring: bool,
     ) -> Result<(), TunnelError> {
+        // A completed portable batch writes each selected GRO index exactly once.
+        // quincy-tun includes WouldBlock retries in its returned attempt count.
+        let selected_writes = gro_table.write_indices().len();
         // Restore queue buffers before surfacing errors so QueueSink invariants hold.
         self.queues[index].restore_flush_resources(buffers, gro_table, selected_indices);
         self.record_queue_occupancy(index);
-        let (bytes, writes) = result.map_err(TunnelError::IOError)?;
+        let (bytes, attempts) = result.map_err(TunnelError::IOError)?;
+        let writes = if used_io_uring {
+            attempts
+        } else {
+            selected_writes
+        };
+        crate::tunnel::quic::offload::written(packets, writes, attempts.saturating_sub(writes));
         if used_io_uring {
             self.telemetry
                 .record_io(DataplaneIo::IoUringSubmit, 1, packets, bytes);
