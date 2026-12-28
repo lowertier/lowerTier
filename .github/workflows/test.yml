@@ -25,6 +25,9 @@ jobs:
       - name: Type-check Python scripts
         run: npx --yes pyright@1.1.413
 
+      - name: Test native package metadata and wheel builder
+        run: python3 -m unittest discover -s packaging -p 'test_*.py'
+
       - name: Test Python scripts
         run: python3 -m unittest discover -s script/tests -p "*test*.py" -v
 

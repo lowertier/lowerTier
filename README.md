@@ -13,14 +13,35 @@ Documentation: **[lowertier.github.io](https://lowertier.github.io)**, or [docs/
 
 ## Install
 
-Download a build for Linux, macOS, or Windows from [Releases](https://github.com/lowertier/lowerTier/releases).
+[Release archives](https://github.com/lowertier/lowerTier/releases) include both commands for Linux, macOS and Windows. The service installer also creates a configuration and starts the node.
+
 **Linux and macOS, as a service**
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/lowertier/lowerTier/main/script/install.sh | sudo bash -s -- install
 ```
 
-To build from source, see [getting started](docs/getting-started.md#install).
+**Python 3.9+** · Each wheel installs both commands. The index commands apply once the wheels are published.
+
+```bash
+# In a virtual environment
+pip install --index-url https://lowertier.github.io/simple/ lowertier
+
+# Or as an isolated tool
+uv tool install --index https://lowertier.github.io/simple/ lowertier
+
+# Build the current Git checkout with Cargo
+pip install git+https://github.com/lowertier/lowerTier.git
+```
+
+**Cargo** · The first command downloads a release binary. The second builds from Git.
+
+```bash
+cargo binstall --git https://github.com/lowertier/lowerTier lowertier
+cargo install --git https://github.com/lowertier/lowerTier --locked lowertier
+```
+
+The tracker uses the same commands with `lowertier-tracker` as the final argument. [Getting started](docs/getting-started.md#install) covers build dependencies, Windows drivers and service setup.
 
 ## Connect two machines
 

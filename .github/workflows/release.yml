@@ -10,8 +10,11 @@ on:
       version:
         description: "The release version"
         type: string
-        default: "v0.01"
         required: true
+      publish_pypi:
+        description: "Publish the verified wheels using PyPI Trusted Publishing"
+        type: boolean
+        default: false
       make_latest:
         description: "Mark this release as latest"
         type: boolean
@@ -31,7 +34,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
         with:
-          ref: ${{ inputs.version }}
+          ref: refs/tags/${{ inputs.version }}
+          persist-credentials: false
 
       - name: Verify the build source
         env:
@@ -42,41 +46,50 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CORE_RUN_ID" > core-run.json
           git rev-parse HEAD > release-revision
           python3 - <<'PY'
-          import json, os, pathlib
+          import json, os, pathlib, tomllib
           run = json.loads(pathlib.Path('core-run.json').read_text())
           assert run['conclusion'] == 'success', 'The core build must pass.'
           assert run['path'] == '.github/workflows/core.yml', 'The run must use the core workflow.'
           assert run['head_sha'] == pathlib.Path('release-revision').read_text().strip(), 'The tag and build must use the same source.'
-          assert os.environ['RELEASE_TAG'] == 'v' + pathlib.Path('VERSION').read_text().strip(), 'The tag must match VERSION.'
+          version = pathlib.Path('VERSION').read_text().strip()
+          assert os.environ['RELEASE_TAG'] == 'v' + version, 'The tag must match VERSION.'
+          assert tomllib.loads(pathlib.Path('Cargo.toml').read_text())['workspace']['package']['version'] == version
+          assert run['head_repository']['full_name'].lower() == os.environ['GITHUB_REPOSITORY'].lower()
           PY
 
       - name: Download selected core artifacts
-        uses: dawidd6/action-download-artifact@v11
+        uses: actions/download-artifact@v5
         with:
-          github_token: ${{ secrets.GITHUB_TOKEN }}
-          run_id: ${{ inputs.core_run_id }}
-          repo: ${{ github.repository }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+          run-id: ${{ inputs.core_run_id }}
           path: release-assets
 
-      - name: Create release archives
+      - name: Build and verify six platform wheels and archives
         env:
           VERSION: ${{ inputs.version }}
         run: |
-          printf 'RELEASE_NAME=lowertier %s\n' "$(cat VERSION)" >> "$GITHUB_ENV"
-          mkdir -p zipped-assets
-          while IFS= read -r -d '' artifact_dir; do
-            artifact_name="$(basename "$artifact_dir")"
-            case "$artifact_name" in
+          echo "RELEASE_NAME=lowertier $(cat VERSION)" >> "$GITHUB_ENV"
+          python3 -m unittest discover -s packaging -p 'test_*.py'
+          mkdir zipped-assets
+          python3 packaging/build_wheels.py --artifacts release-assets --output zipped-assets --verify
+          for dir in release-assets/lowertier-*; do
+            case "$dir" in
               *-windows-*) ;;
-              *) chmod 0755 "$artifact_dir/lowertier" "$artifact_dir/lowertier-tracker" ;;
+              *) chmod 0755 "$dir/lowertier" "$dir/lowertier-tracker" ;;
             esac
-            cp lowertier/LICENSE "$artifact_dir/LICENSE"
-            cp README.md VERSION "$artifact_dir/"
-            archive="$GITHUB_WORKSPACE/zipped-assets/${artifact_name}-${VERSION}.zip"
-            (cd "$artifact_dir" && zip -r "$archive" .)
-          done < <(find release-assets -mindepth 1 -maxdepth 1 -type d -print0)
-          test -n "$(find zipped-assets -type f -name '*.zip' -print -quit)"
-          (cd zipped-assets && sha256sum ./*.zip > SHA256SUMS)
+            cp LICENSE README.md VERSION "$dir/"
+            archive="$GITHUB_WORKSPACE/zipped-assets/${dir##*/}-$VERSION.zip"
+            (cd "$dir" && zip -q "$archive" ./*)
+          done
+          (cd zipped-assets && sha256sum ./*.zip ./*.whl > SHA256SUMS && test "$(wc -l < SHA256SUMS)" -eq 12)
+
+      - name: Stage wheels for the isolated publisher
+        if: inputs.publish_pypi
+        uses: actions/upload-artifact@v4
+        with:
+          name: pypi-wheels
+          path: zipped-assets/*.whl
+          if-no-files-found: error
 
       - name: Publish release
         uses: softprops/action-gh-release@v2
@@ -87,7 +100,8 @@ jobs:
 
             Each archive contains `lowertier` (node, CLI, and dashboard) and `lowertier-tracker`.
             Windows archives also contain required driver files.
-            `SHA256SUMS` lists archive checksums.
+            Python wheels contain both commands for Python 3.9 or newer.
+            `SHA256SUMS` covers all six ZIPs and six wheels.
           draft: false
           prerelease: false
           make_latest: ${{ inputs.make_latest }}
@@ -95,3 +109,18 @@ jobs:
           files: zipped-assets/*
           token: ${{ secrets.GITHUB_TOKEN }}
           tag_name: ${{ inputs.version }}
+
+  publish-pypi:
+    needs: release
+    if: inputs.publish_pypi
+    runs-on: ubuntu-24.04
+    environment: pypi
+    permissions:
+      id-token: write
+      actions: read
+    steps:
+      - uses: actions/download-artifact@v5
+        with:
+          name: pypi-wheels
+          path: dist
+      - uses: pypa/gh-action-pypi-publish@release/v1

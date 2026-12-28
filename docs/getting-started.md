@@ -4,7 +4,7 @@ This page installs lowertier, connects two machines, and keeps the node running 
 
 ## Install
 
-Pick one.
+Package managers install the commands without registering a background service.
 
 **Release archive.** Platform archives and `SHA256SUMS` are published on [Releases](https://github.com/lowertier/lowerTier/releases).
 Each archive holds `lowertier` (the node, the command-line tool, and the dashboard) and `lowertier-tracker`.
@@ -20,7 +20,44 @@ The same command accepts `update`, `uninstall`, and `help` in place of `install`
 
 An absolute parent directory after the command changes the installation location. For example, `install /srv` uses `/srv/lowertier`. With `--skip-folder-fix`, the directory is used exactly as given. Updates and removal take the same directory arguments. The directory and its parents must be under administrator control. The optional `--gh-proxy URL` prefixes the archive download URL. `--no-gh-proxy` selects direct downloads.
 
-**Build from source.** Install rustup and your platform's C build tools. Cargo picks the nightly toolchain pinned in `rust-toolchain.toml`.
+### Python and uv
+
+The wheel includes both native programs and the Windows drivers where applicable. It requires Python 3.9 or newer and has no Python dependencies. The following commands use the project index once wheels are published there.
+
+```bash
+# pip in a virtual environment
+pip install --index-url https://lowertier.github.io/simple/ lowertier
+python -m lowertier --version
+
+# Alternatively, uv manages a dedicated environment
+uv tool install --index https://lowertier.github.io/simple/ lowertier
+```
+
+A downloaded wheel also installs with `pip install ./<wheel-filename>`. The commands are `lowertier` and `lowertier-tracker`. The Python helper `lowertier.binary_path()` returns the installed executable path.
+
+### Cargo
+
+Cargo-binstall reads the package metadata from Git and downloads the corresponding release. Each command installs one executable. On Windows the full release ZIP or wheel also places the required driver files beside the node.
+
+```bash
+cargo binstall --git https://github.com/lowertier/lowerTier lowertier
+cargo binstall --git https://github.com/lowertier/lowerTier lowertier-tracker
+```
+
+### Build from source
+
+The Git commands build the current revision. It may differ from a published release with the same version. The node build requires Rust, a native C/C++ toolchain, Clang and `protoc`. The repository pins a nightly toolchain for rustup and configures the `mold` linker for GNU Linux builds in the checkout. A standalone Cargo Git install uses the caller’s Rust toolchain.
+
+```bash
+# Both commands in the current Python environment
+pip install git+https://github.com/lowertier/lowerTier.git
+
+# Individual commands in Cargo's bin directory
+cargo install --git https://github.com/lowertier/lowerTier --locked lowertier
+cargo install --git https://github.com/lowertier/lowerTier --locked lowertier-tracker
+```
+
+A local checkout also supports `pip install .` or a direct Cargo build.
 
 ```bash
 git clone https://github.com/lowertier/lowerTier.git
