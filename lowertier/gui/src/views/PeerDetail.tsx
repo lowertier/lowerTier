@@ -1,3 +1,4 @@
+import { PeerExit } from "../components/ExitNode";
 import { PeerCamouflage } from "../components/Camouflage";
 import { For, Show, createSignal } from "solid-js";
 import { busy, configured, linkCosts, pathsConfigured, savePaths, setLinkCost, type PathConfig, type PathStageConfig } from "../config";
@@ -251,6 +252,7 @@ export default function PeerDetail(props: { id: number; onClose: () => void; onE
                 </Show>
               </section>
 
+              <PeerExit row={peer()} />
               <Show when={peer().key}><section><h3>Connection camouflage</h3><PeerCamouflage row={peer()}/></section></Show>
               <Show when={!peer().online}>
                 <section>

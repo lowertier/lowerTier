@@ -839,6 +839,17 @@ input[type="radio"] {
 }
 
 /* Machines */
+.exit-selector, .exit-selector label {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+.exit-selector select { width: auto; max-width: min(180px, 55vw); }
+.exit-selector small { color: var(--muted); }
+.machines .toolbar .search { flex: 1 1 200px; min-width: 0; }
+
 .machines {
   display: grid;
   gap: 16px;

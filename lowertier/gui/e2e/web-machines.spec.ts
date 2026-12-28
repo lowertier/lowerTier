@@ -2,11 +2,11 @@ import { expect, test } from "@playwright/test";
 
 test.use({ viewport: { width: 1280, height: 900 }, isMobile: false, hasTouch: false });
 
-async function installFixture(page: import("@playwright/test").Page) {
+async function installFixture(page: import("@playwright/test").Page, paths: unknown[] = []) {
   const requests: { path: string; body: any }[] = [];
   const current: Record<string, any> = {
     revision: 1,
-    active: { transport: {listen:["quic://0.0.0.0:11012","h2://0.0.0.0:11010","wss://0.0.0.0:11012"], advertise:["wss://192.0.2.3:11012/custom?via=cdn"]}, network: { name: "web-fixture" }, identity: { public_key: "self-key" } },
+    active: { path: paths, transport: {listen:["quic://0.0.0.0:11012","h2://0.0.0.0:11010","wss://0.0.0.0:11012"], advertise:["wss://192.0.2.3:11012/custom?via=cdn"]}, network: { name: "web-fixture" }, identity: { public_key: "self-key" } },
   };
   const offline = {
     id: "instance:offline-vm:key:offline-key",
@@ -19,7 +19,7 @@ async function installFixture(page: import("@playwright/test").Page) {
     instance: "web-fixture",
     node: { node: { peer_id: 1, hostname: "Control node", inst_id: "self", ipv4_addr: "10.44.0.1/24", version: "0.02" } },
     peers: [{
-      peer_id: 2, peer_key: "live-key", path_peer_ids: [1, 2],
+      peer_id: 2, can_serve_exit: true, peer_key: Buffer.alloc(32, 1).toString("base64"), path_peer_ids: [1, 2],
       route: { hostname: "Online server", inst_id: "online-server", offline_retention: "-1", ipv4_addr: { address: { addr: 170655746 } } },
       advertised_listeners: ["wss://192.0.2.2:11012/lowertier-transport"],
       conns: [{ conn_id: "live", is_client:true, tunnel: { tunnel_type: "quic", remote_addr:{url:"quic://192.0.2.2:11012"} } }],
@@ -39,6 +39,9 @@ async function installFixture(page: import("@playwright/test").Page) {
         const target = keys.reduce((t, k) => t[k] ??= {}, current.active);
         target[last] = value;
       }
+      if (body?.clear?.includes("path")) delete current.active.path;
+      const key = current.active.path?.find((p: any) => p.to === "internet")?.gateway;
+      Object.assign(snapshot.node, { selected_exit: key, active_exit: key, exit_status: key ? "active" : "off" });
       if (body?.clear?.includes("camouflage.peers")) delete current.active.camouflage.peers;
       response = current;
     }
@@ -51,7 +54,7 @@ async function installFixture(page: import("@playwright/test").Page) {
     await route.fulfill({ json: response });
   });
   await page.goto("/#key=fixture");
-  await expect(page.getByText("Online server", { exact: true })).toBeVisible();
+  await expect(page.locator("table").getByText("Online server", { exact: true })).toBeVisible();
   return { requests, current, snapshot };
 }
 
@@ -150,9 +153,9 @@ test("camouflage settings and peer overrides use the selected destination", asyn
   await page.getByText("Edit camouflage",{exact:true}).click();
   await page.getByRole("group",{name:"Outbound override"}).getByLabel("WebSocket path").fill("/edge");
   await page.getByText("Save override",{exact:true}).click();
-  await expect.poll(()=>current.active.camouflage?.peers).toEqual([{peer:"live-key",wss_path:"/edge"}]);
+  await expect.poll(()=>current.active.camouflage?.peers).toEqual([{peer:Buffer.alloc(32, 1).toString("base64"),wss_path:"/edge"}]);
   await page.getByRole("link",{name:"Machines",exact:true}).click();
-  await page.getByText("Online server",{exact:true}).click();
+  await page.locator("table").getByText("Online server",{exact:true}).click();
   await page.getByText("Edit camouflage",{exact:true}).click();
   await expect(page.getByLabel("WebSocket path")).toHaveValue("/edge");
   await page.getByLabel("Port",{exact:true}).fill("443");
@@ -166,4 +169,38 @@ test("camouflage settings and peer overrides use the selected destination", asyn
   await page.setViewportSize({width:390,height:844});
   await page.getByText("Edit camouflage",{exact:true}).click();
   expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
+});
+
+test("exit selection and drawer share the internet path", async ({ page }, info) => {
+  const { current, snapshot } = await installFixture(page);
+  await page.getByText("Light", { exact: true }).first().click();
+  const selector = page.getByLabel("Exit node", { exact: true });
+  const key = snapshot.peers[0].peer_key;
+  await selector.selectOption(key);
+  await expect(selector).toHaveValue(key);
+  await expect(page.locator(".exit-selector small")).toHaveText("Active");
+  expect(current.active.path).toEqual([{to: "internet", gateway: key}]);
+  await page.screenshot({ path: info.outputPath("exit-light.png") });
+  await page.locator("table").getByText("Online server", { exact: true }).click();
+  const toggle = page.getByRole("switch", { name: "Use as exit node" });
+  await expect(toggle).toBeChecked();
+  await page.screenshot({ path: info.outputPath("exit-peer-light.png") });
+  await toggle.click();
+  await expect(toggle).not.toBeChecked();
+  expect(current.active.path).toBeUndefined();
+});
+
+test("custom internet policy requires confirmation and preserves subnets", async ({ page }) => {
+  const subnet = { to: "10.44.0.0/24", gateway: "office" };
+  const custom = { to: "internet", gateway: "pool", layers: ["office"] };
+  const { current } = await installFixture(page, [subnet, custom]);
+  const selector = page.getByLabel("Exit node", { exact: true });
+  await expect(selector).toHaveValue("custom");
+  page.once("dialog", (dialog) => dialog.dismiss());
+  await selector.selectOption("");
+  await expect(selector).toHaveValue("custom");
+  expect(current.active.path).toEqual([subnet, custom]);
+  page.once("dialog", (dialog) => dialog.accept());
+  await selector.selectOption("");
+  await expect.poll(() => current.active.path).toEqual([subnet]);
 });

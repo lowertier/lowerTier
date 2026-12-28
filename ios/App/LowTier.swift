@@ -31,7 +31,7 @@ struct LowTierApp: App {
 #endif
 
 enum Screen: String, CaseIterable {
-    case connect = "Connect", machines = "Machines", routes = "Routes", settings = "Settings"
+    case connect = "Network", machines = "Machines", routes = "Routes", settings = "Settings"
     var symbol: String {
         switch self {
         case .connect: return "power"
@@ -53,7 +53,7 @@ struct Dashboard: View {
                 NavigationStack {
                     Group {
                         switch screen {
-                        case .connect: ConnectView(setup: $setup, tab: $selection)
+                        case .connect: NetworkView(setup: $setup, tab: $selection)
                         case .machines: MachinesView()
                         case .routes: RoutesView()
                         case .settings: SettingsView(setup: $setup)
@@ -77,90 +77,128 @@ struct Dashboard: View {
     }
 }
 
-struct ConnectView: View {
+struct NetworkView: View {
     @EnvironmentObject var model: TunnelModel
     @Binding var setup: Bool
     @Binding var tab: Screen
-    @Environment(\.dynamicTypeSize) var type
     private var data: Snapshot { model.snapshot }
-    private var color: Color { model.connected ? .blue : .secondary }
-    private var label: String {
-        if !model.ready { return "Retry" }
-        if model.active { return "Disconnect" }
-        return model.profile == nil ? "Set Up Network" : "Connect"
-    }
+    private var transitioning: Bool { model.active && !model.connected }
+
     var body: some View {
-        ScrollView {
-            VStack(spacing: 18) {
-                VStack(spacing: 10) {
-                    ZStack {
-                        Circle().fill(color.opacity(0.08))
-                        Circle().stroke(color.opacity(0.25), lineWidth: 1).padding(8)
-                        Circle().fill(color.gradient).padding(17)
-                        Image(systemName: model.connected ? "checkmark.shield.fill" : "power")
-                            .font(.system(size: 42, weight: .medium)).foregroundStyle(.white)
-                    }.frame(width: 118, height: 118).accessibilityHidden(true)
-                    Text(model.state).font(.title.bold())
-                    if model.active {
-                        Label(model.status == .reasserting ? "Finding a network" : data.interface,
-                              systemImage: data.interface.contains("Wi-Fi") ? "wifi" : "antenna.radiowaves.left.and.right")
-                            .font(.subheadline.weight(.medium)).foregroundStyle(.secondary)
-                    } else {
-                        Text(model.profile?.name ?? "Add a private network to get started.")
-                            .foregroundStyle(.secondary)
+        List {
+            Section {
+                if let profile = model.profile {
+                    Toggle(isOn: Binding(get: { model.active }, set: { enabled in
+                        UISelectionFeedbackGenerator().selectionChanged()
+                        model.configure(demand: enabled && model.onDemand, start: enabled, stop: !enabled)
+                    })) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(profile.name).font(.headline)
+                            HStack(spacing: 6) {
+                                if transitioning { ProgressView().controlSize(.mini).tint(.orange) }
+                                else { Circle().fill(model.connected ? Color.green : .secondary).frame(width: 8, height: 8) }
+                                Text(model.state + (model.connected ? " · " + data.interface : ""))
+                            }.font(.subheadline).foregroundStyle(.secondary)
+                        }
+                    }.disabled(model.busy || transitioning)
+                    NavigationLink { ExitPicker() } label: {
+                        LabeledContent("Exit Node", value: model.exitName)
                     }
-                    Button {
-                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                        if !model.ready { Task { await model.load() } }
-                        else if model.profile == nil { setup = true }
-                        else { model.configure(demand: !model.active && model.onDemand, start: !model.active, stop: model.active) }
-                    } label: {
-                        Text(label).font(.headline).frame(maxWidth: .infinity, minHeight: 32)
-                    }
-                    .buttonStyle(.borderedProminent).controlSize(.large).buttonBorderShape(.capsule)
-                    .disabled(model.busy || model.status == .disconnecting).padding(.top, 6)
-                }.multilineTextAlignment(.center)
-                if model.active {
-                    VStack(alignment: .leading, spacing: 14) {
-                        Label(model.profile?.name ?? "Network", systemImage: "network").font(.headline)
-                        Divider()
-                        AddressRow(title: "IPv4", address: data.ipv4)
-                        AddressRow(title: "IPv6", address: data.ipv6)
-                    }.card()
-                    let layout = type.isAccessibilitySize
-                        ? AnyLayout(VStackLayout(spacing: 16)) : AnyLayout(HStackLayout(spacing: 16))
-                    layout {
-                        metric("Received", "arrow.down.circle.fill", data.rx)
-                        metric("Sent", "arrow.up.circle.fill", data.tx)
-                    }.card()
-                    Button { tab = .machines } label: {
-                        HStack {
-                            Label("Machines", systemImage: "desktopcomputer")
-                            Spacer()
-                            Text(String(data.machines.count)).foregroundStyle(.secondary)
-                            Image(systemName: "chevron.right").font(.footnote.bold())
-                        }.card()
-                    }.buttonStyle(.plain)
-                } else if model.profile != nil {
-                    DemandToggle().card()
+                } else {
+                    Button(model.ready ? "Set Up Network" : "Retry") {
+                        if model.ready { setup = true } else { Task { await model.load() } }
+                    }.disabled(model.busy)
                 }
-            }.frame(maxWidth: 520).padding(20).frame(maxWidth: .infinity)
-        }
-        .background(Color(uiColor: .systemGroupedBackground))
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .navigationBarTrailing) {
-                Button { tab = .settings } label: { Label("Profile", systemImage: "person.crop.circle") }
+            } footer: {
+                if model.connected && data.exitStatus == "connecting" {
+                    Text("Applying exit settings…")
+                } else if model.connected && data.exitStatus == "unavailable" {
+                    Label("Exit unavailable. Internet traffic is blocked.", systemImage: "exclamationmark.triangle")
+                } else if model.onDemand { Text("Connect On Demand is on. Disconnecting turns it off.") }
             }
-        }
+            if model.connected {
+                Section("This Device") {
+                    AddressRow(title: "IPv4", address: data.ipv4)
+                    if !data.ipv6.isEmpty { AddressRow(title: "IPv6", address: data.ipv6) }
+                    HStack {
+                        rate("Download", "arrow.down", data.rxRate)
+                        Spacer()
+                        rate("Upload", "arrow.up", data.txRate)
+                    }.font(.subheadline.monospacedDigit())
+                }
+                Section {
+                    ForEach(data.machines.filter { $0.hops > 0 }.prefix(5)) { machine in
+                        NavigationLink { MachineDetail(machine: machine) } label: {
+                            HStack {
+                                Circle().fill(.green).frame(width: 7, height: 7)
+                                Text(machine.name)
+                                Spacer()
+                                Text(machine.latency).font(.footnote.monospacedDigit()).foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                } header: {
+                    HStack {
+                        Text("Machines")
+                        Spacer()
+                        Button("View All") { tab = .machines }.accessibilityLabel("View all machines")
+                    }
+                }
+            }
+        }.listStyle(.insetGrouped).navigationBarTitleDisplayMode(.inline)
     }
 
-    private func metric(_ name: String, _ symbol: String, _ value: Int64) -> some View {
-        VStack(alignment: .leading, spacing: 7) {
-            Label(name, systemImage: symbol).font(.subheadline).foregroundStyle(.secondary)
-            Text(ByteCountFormatter.string(fromByteCount: value, countStyle: .file))
-                .font(type.isAccessibilitySize ? .body.bold() : .title3.bold()).monospacedDigit()
-        }.frame(maxWidth: .infinity, alignment: .leading)
+    private func rate(_ label: String, _ symbol: String, _ value: Int64) -> some View {
+        let speed = ByteCountFormatter.string(fromByteCount: value, countStyle: .file) + "/s"
+        return Label(speed, systemImage: symbol).accessibilityLabel(label + " " + speed)
+    }
+}
+
+struct ExitPicker: View {
+    @EnvironmentObject var model: TunnelModel
+    var body: some View {
+        List {
+            if model.customExit {
+                Section("Custom routing") { Text("Edit this profile’s Internet path to change its gateway or relay layers.") }
+            } else {
+                Section { choice("None", key: "", detail: "Use this device’s internet connection") }
+                if model.connected {
+                    Section("Available") {
+                        ForEach(model.exits) { peer in
+                            choice(peer.name, key: peer.key, detail: peer.latency)
+                        }
+                        if model.exits.isEmpty { Text("No reachable exits").foregroundStyle(.secondary) }
+                    }
+                    if !model.exitKey.isEmpty && !model.exits.contains(where: { $0.key == model.exitKey }) {
+                        Section("Unavailable") { choice(model.exitName, key: model.exitKey, detail: "Offline").disabled(true) }
+                    }
+                } else {
+                    Section("Last known") {
+                        ForEach(model.knownExits.keys.sorted(), id: \.self) { key in
+                            choice(model.knownExits[key] ?? "Saved exit", key: key, detail: "Check on connection")
+                        }
+                        if model.knownExits.isEmpty { Text("Connect to discover available exits.") }
+                    }
+                }
+                Section {
+                    Label("While connected, internet traffic stays blocked if your selected exit becomes unavailable.", systemImage: "lock")
+                    Text("System DNS uses Quad9 over the tunnel.")
+                }.font(.footnote).foregroundStyle(.secondary)
+            }
+        }.listStyle(.insetGrouped).navigationTitle("Exit Node").navigationBarTitleDisplayMode(.inline)
+            .disabled(model.busy || (model.active && !model.connected))
+    }
+    private func choice(_ name: String, key: String, detail: String) -> some View {
+        Button { model.selectExit(key) } label: {
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(name).foregroundStyle(.primary)
+                    Text(detail).font(.footnote).foregroundStyle(.secondary)
+                }
+                Spacer()
+                if key == model.exitKey { Image(systemName: "checkmark").foregroundStyle(.blue) }
+            }.contentShape(Rectangle())
+        }.buttonStyle(.plain).accessibilityAddTraits(key == model.exitKey ? .isSelected : [])
     }
 }
 

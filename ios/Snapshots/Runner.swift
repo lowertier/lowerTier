@@ -10,6 +10,9 @@ class Scene: UIResponder, UIWindowSceneDelegate {
     let parent = UIViewController()
     let model = TunnelModel()
     let cases = [
+        "iphone-exit-light", "iphone-exit-dark", "ipad-exit-light", "ipad-exit-dark",
+        "iphone-machines-dark", "iphone-machine-detail-dark", "iphone-settings-dark", "iphone-routes-dark",
+        "iphone-setup-dark", "ipad-settings-dark",
         "iphone-connect-light", "iphone-connect-dark", "iphone-machines-light",
         "iphone-machine-detail-light", "iphone-routes-light", "iphone-settings-light", "iphone-setup-light",
         "ipad-connect-light", "ipad-connect-dark", "ipad-machines-landscape-light", "ipad-machines-landscape-dark", "ipad-settings-light"
@@ -29,13 +32,22 @@ class Scene: UIResponder, UIWindowSceneDelegate {
             let route: Document = ["hostname": name, "ipv4_addr": ["address": ["addr": 0x0a2c0002 + i]], "version": "v0.0.6"]
             let stats: Document = ["rx_bytes": 421000000, "tx_bytes": 81000000, "latency_us": [3200, 9700, 72100, 39700][i]]
             let conn: Document = ["tunnel": ["tunnel_type": ["QUIC", "H2", "WSS", ""][i]], "stats": stats]
-            return ["peer_id": i + 2, "destination": String(i + 2), "end_to_end_session_ready": true,
+            return ["peer_key": Data(repeating: UInt8(i + 1), count: 32).base64EncodedString(),
+                    "can_serve_exit": i < 2, "peer_id": i + 2, "destination": String(i + 2), "end_to_end_session_ready": true,
                     "route": route, "conns": i == 3 ? [] : [conn], "rtt_us": stats["latency_us"]!,
                     "path_peer_ids": i == 3 ? [1, 3, 5] : [1, i + 2]]
         }
         model.snapshot = Snapshot(["node": ["node": ["ipv4_addr": "10.44.0.1/24", "ipv6_addr": "fd44::1/64"]],
                                    "underlay": ["interface": "Wi-Fi", "status": "satisfied"],
                                    "peers": peers, "routes": peers])
+        let key = model.snapshot.machines.first { $0.name == "Tokyo Edge" }!.key
+        model.profile = TunnelModel.Profile(try! TunnelProfile(id: "fixture", name: "Studio Mesh", config: "",
+                                                               customExit: false, allowsIPv6: true).selecting(key))
+        model.snapshot.activeExit = key
+        model.snapshot.selectedExit = key
+        model.snapshot.exitStatus = "active"
+        model.snapshot.rxRate = 12_400_000
+        model.snapshot.txRate = 2_100_000
         precondition(model.snapshot.machines.first?.address == "10.44.0.2")
         precondition(model.snapshot.machines.first?.authenticated == true)
         precondition(model.snapshot.routes.last?.hops == 2)
@@ -51,7 +63,12 @@ class Scene: UIResponder, UIWindowSceneDelegate {
                        : CGSize(width: 390, height: 844)
         let tab = Screen.allCases.first { name.contains($0.rawValue.lowercased()) } ?? .connect
         let view: AnyView
-        if name.contains("detail") {
+        if name.contains("exit") {
+            view = AnyView(NavigationStack(path: .constant(["exit"])) {
+                NetworkView(setup: .constant(false), tab: .constant(.connect)).navigationTitle("Network")
+                    .navigationDestination(for: String.self) { _ in ExitPicker() }
+            })
+        } else if name.contains("detail") {
             view = AnyView(NavigationStack(path: .constant([model.snapshot.machines[0]])) {
                 MachinesView().navigationTitle("Machines")
                     .navigationDestination(for: Machine.self) { MachineDetail(machine: $0) }

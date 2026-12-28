@@ -1,3 +1,4 @@
+import { ExitSelector } from "../components/ExitNode";
 import { For, Show, createMemo, createSignal } from "solid-js";
 import { Copy, Menu, Segmented, Spark, copyText } from "../components/controls";
 import { LinkGlyph, MoreGlyph } from "../components/icons";
@@ -147,6 +148,7 @@ export default function Machines(props: {
         <input type="search" class="search" placeholder="Search machines…" aria-label="Search machines" value={query()} onInput={(event) => setQuery(event.currentTarget.value)} />
         <Segmented label="Show" values={FILTERS.map((value) => FILTER_LABEL[value])} value={FILTER_LABEL[filter()]} onChange={(label) => setFilter(FILTERS.find((value) => FILTER_LABEL[value] === label) ?? "all")} />
         <span class="spacer" />
+        <ExitSelector />
         <button type="button" class="primary" onClick={props.onAdd}>
           Add machine
         </button>
