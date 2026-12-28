@@ -87,7 +87,7 @@ jobs:
 
             Each archive contains `lowertier` (node, CLI, and dashboard) and `lowertier-tracker`.
             Windows archives also contain required driver files.
-            Verify each archive with `SHA256SUMS`.
+            `SHA256SUMS` lists archive checksums.
           draft: false
           prerelease: false
           make_latest: ${{ inputs.make_latest }}

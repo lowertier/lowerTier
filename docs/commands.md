@@ -68,7 +68,7 @@ The commands find the node on their own. A running node records its control port
 - `--remote NODE` manages another machine; see [remote control](remote-management.md).
 
 A node run as root keeps its token readable only by root, so use `sudo`, or set `control.token_group`.
-The control port listens on `127.0.0.1:15888` (or the next free port up to 15899). Do not expose it to an untrusted network.
+The control port listens on `127.0.0.1:15888` (or the next free port up to 15899) for local control access.
 
 ## Scripting
 

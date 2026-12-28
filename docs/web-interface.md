@@ -80,7 +80,7 @@ Any member can make one; there is no coordination server.
 A code names the network, carries its admission material, and defaults to tracker discovery (using this node's `discovery.trackers` or the built-in public trackers) so machines can join and maintain the mesh even when no node has a public IP.
 You can also select optional bootstrap peers for the new machine to dial first.
 
-- **Network secret code.** Embeds the shared secret and never expires. Share it like a password.
+- **Network secret code.** Embeds the shared secret and does not expire.
 - **Signed credential code.** Embeds a credential issued on the spot, with a lifetime, a reuse limit, and optional groups.
   It needs `network.credential_file` on this machine and `camouflage.admission_secret` on every member,
   because credential machines hold no network secret. Settings, Keys lists issued credentials and revokes them.

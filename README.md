@@ -41,7 +41,7 @@ sudo lowertier run -c office.toml
 
 On Node B, use `--ipv4 10.44.0.2/24`.
 Before starting Node B, replace its `office.secret` with Node A's copy.
-The secret is the network password. Copy the secret over a trusted channel.
+The secret is the shared network credential.
 
 Neither machine needs to know the other's address. Once they find each other, `sudo lowertier status` lists the other machine and `ping 10.44.0.1` works.
 Two NATs that both refuse direct paths need a third member that both can reach; it relays.

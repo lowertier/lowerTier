@@ -9,9 +9,9 @@ A node is admitted when it proves either the shared `network.secret` or a signed
 Every node also has an X25519 identity key, and every connection completes a Noise handshake against it:
 hybrid Noise XX between neighbors and hybrid Noise IK between endpoints across relays. Both combine X25519 and ML-KEM-768 using Snow HFS and the `aws-lc-rs` KEM implementation. The hybrid exchange protects session secrets. Identity keys and signatures remain classical. See the [handshake suites](design/dataplane-crypto.md) and [key exchange limits](design/post-quantum-migration.md).
 
-There is no central management server. Public or self-hosted BitTorrent trackers supply candidates and peers gossip about reachability. Neither discovery mechanism grants membership. Protect each node’s management credentials and restrict who can issue signed credentials.
+There is no central management server. Public or self-hosted BitTorrent trackers supply candidates and peers gossip about reachability. Neither discovery mechanism grants membership.
 
-Pin `peer.public_key` when a node must only ever talk to one specific identity, such as a shared relay.
+`peer.public_key` pins a peer entry to one specific identity, such as a shared relay.
 The admission secret in [camouflage](camouflage.md) adds a further check before a connection reaches the handshake.
 
 ## What is encrypted
@@ -44,7 +44,7 @@ A public tracker sees the network's rendezvous hash, the public addresses that a
 ## Local surfaces
 
 - The control port listens on loopback and requires the control token, which only the node's user can read.
-- The SOCKS5 and HTTP proxies have no authentication. Bind them to loopback.
+- The SOCKS5 and HTTP proxies have no authentication and default to loopback binding.
 - The web interface needs its access key except from sources listed in `gui.open`.
 
 The [dataplane cryptography note](design/dataplane-crypto.md) records the cipher details and the protocol boundary.

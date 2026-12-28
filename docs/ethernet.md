@@ -19,7 +19,7 @@ Bridge the TAP device to a LAN with your system's tools; lowertier does not crea
 
 Use one bridging node per physical LAN segment. lowertier does not run STP, so two bridges into one LAN make a loop.
 While a MAC address belongs to one port, frames that claim it from another port are dropped, which stops reflected frames.
-Still, turn on loop protection on the physical switch before you add redundant bridges.
+Redundant bridges into the same physical segment rely on switch loop protection.
 
 ## Limit what crosses
 
@@ -33,7 +33,7 @@ vlans = [0, 100, 200]              # empty allows all; 0 means untagged
 ether_types = [2048, 2054, 34525, 35020]   # IPv4, ARP, IPv6, LLDP; empty allows all
 ```
 
-Keep a finite flood limit on any real network.
+A finite flood limit bounds broadcast and unknown-unicast traffic.
 Every VLAN tag must be allowed, including inner QinQ tags. Restart the instance after changing these.
 
 ## How frames travel

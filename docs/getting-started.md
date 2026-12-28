@@ -6,7 +6,7 @@ This page installs lowertier, connects two machines, and keeps the node running 
 
 Pick one.
 
-**Release archive.** Download the archive for your system from [Releases](https://github.com/lowertier/lowerTier/releases) and check it against `SHA256SUMS`.
+**Release archive.** Platform archives and `SHA256SUMS` are published on [Releases](https://github.com/lowertier/lowerTier/releases).
 Each archive holds `lowertier` (the node, the command-line tool, and the dashboard) and `lowertier-tracker`.
 Windows archives also hold the driver files.
 
@@ -57,7 +57,7 @@ sudo lowertier run -c office.toml
 
 On Node B, run the same commands with `--ipv4 10.44.0.2/24`.
 Before starting Node B, replace its `office.secret` with Node A's copy.
-The secret is the network password. Copy the secret over a trusted channel.
+The secret is the shared network credential.
 
 Add a third machine, or a tenth, the same way. Each one needs only the network name, the secret, and the trackers.
 
