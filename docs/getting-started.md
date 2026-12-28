@@ -22,7 +22,7 @@ An absolute parent directory after the command changes the installation location
 
 ### Python and uv
 
-The wheel includes both native programs and the Windows drivers where applicable. It requires Python 3.9 or newer and has no Python dependencies. The following commands use the project index once wheels are published there.
+The wheel includes both native programs and the Windows drivers where applicable. It requires Python 3.9 or newer and has no Python dependencies.
 
 ```bash
 # pip in a virtual environment

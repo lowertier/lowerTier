@@ -21,7 +21,7 @@ Documentation: **[lowertier.github.io](https://lowertier.github.io)**, or [docs/
 curl -fsSL https://raw.githubusercontent.com/lowertier/lowerTier/main/script/install.sh | sudo bash -s -- install
 ```
 
-**Python 3.9+** · Each wheel installs both commands. The index commands apply once the wheels are published.
+**Python 3.9+** · Each wheel installs both commands.
 
 ```bash
 # In a virtual environment
