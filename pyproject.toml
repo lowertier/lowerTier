@@ -1,0 +1,22 @@
+[build-system]
+requires = []
+build-backend = "backend"
+backend-path = ["packaging"]
+
+[project]
+name = "lowertier"
+dynamic = ["version"]
+description = "Peer-to-peer VPN with routed IP and optional Layer 2 Ethernet bridging"
+readme = "README.md"
+license-files = ["LICENSE"]
+requires-python = ">=3.9"
+dependencies = []
+
+[project.urls]
+Homepage = "https://lowertier.github.io/"
+Documentation = "https://lowertier.github.io/docs/"
+Repository = "https://github.com/lowertier/lowerTier"
+
+[project.scripts]
+lowertier = "lowertier._cli:main"
+lowertier-tracker = "lowertier._cli:tracker"

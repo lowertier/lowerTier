@@ -95,3 +95,6 @@ go.sum
 /skills/
 /docs/private/
 /docs/internal/
+
+# Local Python wheel output
+/dist/
