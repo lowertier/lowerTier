@@ -3892,6 +3892,11 @@ impl PeerManager {
         self.paths.rule_for_destination(snapshot, peer_id)
     }
 
+    pub(crate) fn active_exit(&self) -> Option<String> {
+        let descriptor = self.peers.dataplane_descriptor();
+        self.paths.active_exit(descriptor.forwarding_snapshot.as_ref()?)
+    }
+
     /// Return the state of each configured path rule for the control API.
     ///
     /// Missing forwarding state returns an empty list.
@@ -5760,6 +5765,16 @@ impl PeerManager {
         self.hybrid_destination_from_snapshot(snapshot, ip_addr, flow)
     }
 
+    // A single selected exit must never become a local socket or DNS lookup
+    // on loss. Advanced paths retain their explicit fallback policy.
+    fn requires_exit(&self) -> bool {
+        let flags = self.global_ctx.flags_arc();
+        matches!(crate::peers::path_policy::internet_selection(&flags), Some(Ok(_)))
+            || flags.path_policy.as_ref().is_some_and(|policy| {
+                policy.path.iter().any(|path| path.to == "internet" && path.strict)
+            })
+    }
+
     /// Route a proxied connection. `connection` keys the configured path choice and stays
     /// fixed for the connection's lifetime.
     pub async fn plan_user_route(
@@ -5788,19 +5803,7 @@ impl PeerManager {
                 },
                 HybridBatchRoute::Blackhole => UserRoutePlan::Blackhole,
                 HybridBatchRoute::Unresolved => {
-                    let strict_internet = !self.global_ctx.is_ip_in_same_network(&ip_addr)
-                        && self
-                            .global_ctx
-                            .flags_arc()
-                            .path_policy
-                            .as_ref()
-                            .is_some_and(|policy| {
-                                policy
-                                    .path
-                                    .iter()
-                                    .any(|path| path.to == "internet" && path.strict)
-                            });
-                    if strict_internet {
+                    if !self.global_ctx.is_ip_in_same_network(&ip_addr) && self.requires_exit() {
                         UserRoutePlan::Blackhole
                     } else {
                         UserRoutePlan::System
@@ -5825,14 +5828,8 @@ impl PeerManager {
                 Err(anyhow::anyhow!("the route policy blocks exit DNS").into())
             }
             _ => {
-                let flags = self.global_ctx.flags_arc();
-                if flags.path_policy.as_ref().is_some_and(|policy| {
-                    policy
-                        .path
-                        .iter()
-                        .any(|path| path.to == "internet" && path.strict)
-                }) {
-                    return Err(anyhow::anyhow!("the strict internet path has no DNS exit").into());
+                if self.requires_exit() {
+                    return Err(anyhow::anyhow!("the internet path has no DNS exit").into());
                 }
                 Ok(None)
             }
@@ -7585,7 +7582,17 @@ mod tests {
                 }],
                 ..Default::default()
             });
+            a.global_ctx.set_flags(flags.clone());
+            assert_eq!(
+                a.plan_user_route(unresolved, 37).await.unwrap(),
+                super::UserRoutePlan::Blackhole
+            );
+            let rule = &mut flags.path_policy.as_mut().unwrap().path[0];
+            rule.strict = false;
+            rule.gateway.as_mut().unwrap().nodes =
+                vec!["AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=".into()];
             a.global_ctx.set_flags(flags);
+            assert!(a.proxy_dns_exit(37).await.is_err());
             assert_eq!(
                 a.plan_user_route(unresolved, 37).await.unwrap(),
                 super::UserRoutePlan::Blackhole

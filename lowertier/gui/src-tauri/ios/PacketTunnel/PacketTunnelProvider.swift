@@ -13,6 +13,71 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
     private var generation = 0
     private var starting: ((Error?) -> Void)?
 
+    private var profile: TunnelProfile?
+    private var settings: NEPacketTunnelNetworkSettings?
+    private var changingExit = false
+
+    private func prepare(_ profile: inout TunnelProfile) throws -> [String: Any] {
+        var output: UnsafePointer<CChar>?
+        guard profile.config.withCString({ prepare_packet_tunnel_config($0, &output) }) == 0,
+              let output else { throw coreError() }
+        defer { free_string(output) }
+        guard let doc = try JSONSerialization.jsonObject(with: Data(String(cString: output).utf8)) as? [String: Any],
+              let config = doc["config"] as? String, let custom = doc["custom_exit"] as? Bool else { throw coreError() }
+        profile.config = config
+        profile.customExit = custom
+        profile.allowsIPv6 = doc["ipv6"] is [String: Any]
+        return doc
+    }
+
+    private func publish(_ profile: TunnelProfile) throws {
+        guard let name = instanceName, name.withCString({ name in
+            profile.config.withCString { packet_tunnel_apply_paths(name, $0) }
+        }) == 0 else { throw coreError() }
+    }
+
+    private func changeExit(_ key: String, profileID: String, reply: @escaping (Data?) -> Void) throws {
+        guard !changingExit, starting == nil, let old = profile, old.id == profileID,
+              let previous = settings, let stored = try ProfileStore.load(),
+              stored.id == old.id, stored.config == old.config else {
+            throw TunnelError.message("The profile is busy or has changed.")
+        }
+        var next = try old.selecting(key)
+        let updated = try TunnelSettings.make(prepare(&next))
+        guard next.exitKey == (key.isEmpty ? nil : key) else { throw coreError() }
+        let revision = generation
+        changingExit = true
+        let failure = Data(#"{"error":{"message":"Could not change the exit node."}}"#.utf8)
+        // Publish the route first. Until capture is installed, the new selection
+        // is pending. On clear, existing captured traffic is dropped until release.
+        let candidate = next
+        do {
+            try ExitChange.apply(from: old, to: candidate,
+                current: { revision == self.generation },
+                publish: self.publish,
+                install: { forward, done in
+                    self.setTunnelNetworkSettings(forward ? updated : previous) { error in
+                        self.work.async { done(error) }
+                    }
+                },
+                persist: ProfileStore.save,
+                finish: { success, rollbackError in
+                    guard revision == self.generation else { reply(failure); return }
+                    self.changingExit = false
+                    if success {
+                        self.profile = candidate
+                        self.settings = updated
+                    } else if let rollbackError {
+                        self.fail(rollbackError, generation: revision)
+                    }
+                    reply(success ? Data("{}".utf8) : failure)
+                })
+        } catch {
+            changingExit = false
+            throw error
+        }
+    }
+
     override func startTunnel(options: [String: NSObject]?, completionHandler: @escaping (Error?) -> Void) {
         work.async {
             self.generation += 1
@@ -24,41 +89,15 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                       configuration.providerConfiguration?["profileID"] as? String == profile.id else {
                     throw TunnelError.message("The saved VPN profile is missing or has changed.")
                 }
-                var output: UnsafePointer<CChar>?
-                guard profile.config.withCString({ prepare_packet_tunnel_config($0, &output) }) == 0,
-                      let output else { throw self.coreError() }
-                let preparedData = Data(String(cString: output).utf8)
-                free_string(output)
-                guard let prepared = try JSONSerialization.jsonObject(with: preparedData) as? [String: Any],
-                      let config = prepared["config"] as? String,
-                      let name = prepared["instance_name"] as? String,
-                      let id = prepared["instance_id"] as? String,
-                      let address = prepared["ipv4"] as? String,
-                      let mask = prepared["mask"] as? String,
-                      let routes = prepared["routes"] as? [[String: String]] else {
-                    throw TunnelError.message("The core returned invalid network settings.")
-                }
-                // Save generated identity before any network operation can publish it.
-                profile.config = config
+                let prepared = try self.prepare(&profile)
+                guard let name = prepared["instance_name"] as? String,
+                      let id = prepared["instance_id"] as? String else { throw self.coreError() }
+                let config = profile.config
+                let settings = try TunnelSettings.make(prepared)
+                let mtu = settings.mtu?.intValue ?? 1280
                 try ProfileStore.save(profile)
-                let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "127.0.0.1")
-                let ipv4 = NEIPv4Settings(addresses: [address], subnetMasks: [mask])
-                ipv4.includedRoutes = try routes.map {
-                    guard let address = $0["address"], let mask = $0["mask"] else {
-                        throw TunnelError.message("The core returned an invalid IPv4 route.")
-                    }
-                    return NEIPv4Route(destinationAddress: address, subnetMask: mask)
-                }
-                settings.ipv4Settings = ipv4
-                if let value = prepared["ipv6"] as? [String: Any],
-                   let address = value["address"] as? String, let network = value["network"] as? String,
-                   let prefix = value["prefix"] as? Int {
-                    let ipv6 = NEIPv6Settings(addresses: [address], networkPrefixLengths: [NSNumber(value: prefix)])
-                    ipv6.includedRoutes = [NEIPv6Route(destinationAddress: network, networkPrefixLength: NSNumber(value: prefix))]
-                    settings.ipv6Settings = ipv6
-                }
-                let mtu = prepared["mtu"] as? Int ?? 1280
-                settings.mtu = NSNumber(value: mtu)
+                self.profile = profile
+                self.settings = settings
                 self.setTunnelNetworkSettings(settings) { error in
                     self.work.async {
                         guard generation == self.generation else { return }
@@ -193,6 +232,9 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
         }
         instanceName = nil
         instanceID = nil
+        changingExit = false
+        settings = nil
+        profile = nil
         completion()
     }
 
@@ -231,8 +273,17 @@ final class PacketTunnelProvider: NEPacketTunnelProvider {
                       let path = request["path"] as? String else {
                     throw TunnelError.message("The provider request is invalid.")
                 }
+                if path == "setExitNode", let key = request["key"] as? String,
+                   let profileID = request["profileID"] as? String, let completionHandler {
+                    try self.changeExit(key, profileID: profileID, reply: completionHandler)
+                    return
+                }
                 if path == "snapshot" {
-                    let node = try self.rpc("GetNode")
+                    var node = try self.rpc("GetNode")
+                    if self.changingExit {
+                        node["exit_status"] = "connecting"
+                        node["active_exit"] = ""
+                    }
                     let peers = try self.rpc("ListPeers", ["page": ["limit": 256]])
                     let routes = try self.rpc("ListRoutes", ["include_paths": true, "page": ["limit": 256]])
                     response = [

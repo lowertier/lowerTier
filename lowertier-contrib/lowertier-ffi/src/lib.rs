@@ -78,6 +78,28 @@ pub unsafe extern "C" fn prepare_packet_tunnel_config(
     unsafe { packet_tunnel::prepare(config, output) }
 }
 
+/// Publish the paths from a prepared profile inside the packet provider.
+///
+/// # Safety
+/// Both arguments point to NUL-terminated UTF-8 strings throughout the call.
+#[cfg(feature = "packet-tunnel")]
+#[cfg_attr(feature = "c-abi", unsafe(no_mangle))]
+pub unsafe extern "C" fn packet_tunnel_apply_paths(
+    name: *const c_char,
+    config: *const c_char,
+) -> c_int {
+    let result = (|| {
+        let name = unsafe { strings::c_str_to_string(name, "name") }?;
+        let text = unsafe { strings::c_str_to_string(config, "config") }?;
+        packet_tunnel::apply_paths(&name, &text)
+    })();
+    if let Err(message) = result {
+        error::set_error_msg(&message);
+        return -1;
+    }
+    0
+}
+
 /// Signal a change in the physical path of an active packet tunnel.
 ///
 /// # Safety

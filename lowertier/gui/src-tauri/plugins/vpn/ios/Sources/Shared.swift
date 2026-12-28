@@ -12,6 +12,35 @@ struct TunnelProfile: Codable {
     let id: String
     let name: String
     var config: String
+    // Set only after the provider has parsed and normalized the TOML.
+    var customExit: Bool?
+    var allowsIPv6: Bool?
+
+    private static let prefix = "\n[[path]]\nto = \"internet\"\ngateway = \""
+    var exitKey: String? {
+        guard customExit == false, let range = config.range(of: Self.prefix, options: .backwards),
+              config.hasSuffix("\"\n") else { return nil }
+        let key = String(config[range.upperBound...].dropLast(2))
+        return Self.valid(key) ? key : nil
+    }
+
+    private static func valid(_ key: String) -> Bool {
+        guard let bytes = Data(base64Encoded: key) else { return false }
+        return bytes.count == 32 && bytes.base64EncodedString() == key
+    }
+
+    func selecting(_ key: String) throws -> Self {
+        guard customExit == false else { throw TunnelError.message("Connect first or edit the custom path in the profile.") }
+        var result = self
+        if let old = exitKey { result.config.removeLast(Self.prefix.count + old.count + 2) }
+        if !key.isEmpty {
+            guard Self.valid(key), allowsIPv6 == true else {
+                throw TunnelError.message("An exit requires a peer key and overlay IPv6.")
+            }
+            result.config += Self.prefix + key + "\"\n"
+        }
+        return result
+    }
 }
 
 enum ProfileStore {
@@ -74,6 +103,73 @@ enum ProfileStore {
 
 import Network
 import NetworkExtension
+
+// All callbacks run on the provider's serial queue. A stopped generation
+// ignores pending writes and cannot restore routes on a replacement tunnel.
+enum ExitChange {
+    static func apply(from old: TunnelProfile, to next: TunnelProfile,
+                      current: @escaping () -> Bool,
+                      publish: @escaping (TunnelProfile) throws -> Void,
+                      install: @escaping (Bool, @escaping (Error?) -> Void) -> Void,
+                      persist: @escaping (TunnelProfile) throws -> Void,
+                      finish: @escaping (Bool, Error?) -> Void) throws {
+        try publish(next)
+        install(true) { error in
+            guard current() else { finish(false, nil); return }
+            do {
+                if let error { throw error }
+                try persist(next)
+                finish(true, nil)
+            } catch {
+                do { try publish(old) } catch { finish(false, error); return }
+                install(false) { finish(false, $0) }
+            }
+        }
+    }
+}
+
+enum TunnelSettings {
+    static func make(_ prepared: [String: Any]) throws -> NEPacketTunnelNetworkSettings {
+        let invalid = TunnelError.message("Invalid packet tunnel settings.")
+        guard let address = prepared["ipv4"] as? String, let mask = prepared["mask"] as? String,
+              let routes = prepared["routes"] as? [[String: String]], let exit = prepared["exit"] as? Bool else {
+            throw invalid
+        }
+        let settings = NEPacketTunnelNetworkSettings(tunnelRemoteAddress: "127.0.0.1")
+        let ipv4 = NEIPv4Settings(addresses: [address], subnetMasks: [mask])
+        var v4 = try routes.map { route -> NEIPv4Route in
+            guard let ip = route["address"], let mask = route["mask"] else { throw invalid }
+            return NEIPv4Route(destinationAddress: ip, subnetMask: mask)
+        }
+        if exit {
+            v4.append(NEIPv4Route.default())
+            // Public resolver reached over the captured default route. The proxy
+            // exit DNS RPC only returns A records, not complete DNS responses.
+            guard let servers = prepared["exit_dns"] as? [String], !servers.isEmpty else { throw invalid }
+            let dns = NEDNSOverHTTPSSettings(servers: servers)
+            dns.serverURL = URL(string: "https://dns.quad9.net/dns-query")
+            dns.matchDomains = [""]
+            settings.dnsSettings = dns
+        }
+        ipv4.includedRoutes = v4
+        settings.ipv4Settings = ipv4
+        if let value = prepared["ipv6"] as? [String: Any],
+           let address = value["address"] as? String, let network = value["network"] as? String,
+           let prefix = value["prefix"] as? Int {
+            let ipv6 = NEIPv6Settings(addresses: [address], networkPrefixLengths: [NSNumber(value: prefix)])
+            var v6 = [NEIPv6Route(destinationAddress: network, networkPrefixLength: NSNumber(value: prefix))]
+            for route in prepared["routes6"] as? [[String: Any]] ?? [] {
+                guard let ip = route["address"] as? String, let length = route["prefix"] as? NSNumber else { throw invalid }
+                v6.append(NEIPv6Route(destinationAddress: ip, networkPrefixLength: length))
+            }
+            if exit { v6.append(NEIPv6Route.default()) }
+            ipv6.includedRoutes = v6
+            settings.ipv6Settings = ipv6
+        } else if exit { throw invalid }
+        settings.mtu = NSNumber(value: prepared["mtu"] as? Int ?? 1280)
+        return settings
+    }
+}
 
 struct PathFingerprint: Equatable {
     var status: String

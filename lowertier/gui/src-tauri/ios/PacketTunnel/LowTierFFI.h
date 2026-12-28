@@ -3,6 +3,7 @@
 #include <stdint.h>
 
 int prepare_packet_tunnel_config(const char *config, const char **output);
+int packet_tunnel_apply_paths(const char *name, const char *config);
 int run_network_instance(const char *config);
 typedef struct {
     const uint8_t *data;

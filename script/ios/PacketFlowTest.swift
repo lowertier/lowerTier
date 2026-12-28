@@ -58,6 +58,66 @@ struct PacketFlowTest {
     }
 
     static func main() throws {
+        let original = TunnelProfile(id: "fixture", name: "Fixture", config: "[network]\nname='test'\n",
+                                     customExit: false, allowsIPv6: true)
+        let first = Data(repeating: 1, count: 32).base64EncodedString()
+        let second = Data(repeating: 2, count: 32).base64EncodedString()
+        let saved = try JSONEncoder().encode(original.selecting(first))
+        let selected = try JSONDecoder().decode(TunnelProfile.self, from: saved)
+        require(selected.exitKey == first, "exit persistence")
+        let switched = try selected.selecting(second)
+        require(switched.exitKey == second && !switched.config.contains(first), "exit switch")
+        let cleared = try switched.selecting("")
+        require(cleared.config == original.config, "clear preserves all other TOML")
+        var custom = original
+        custom.customExit = true
+        require((try? custom.selecting(first)) == nil, "protect advanced policies")
+        require((try? original.selecting("invalid")) == nil, "invalid key")
+        var prepared: [String: Any] = [
+            "ipv4": "10.44.0.2", "mask": "255.255.255.0",
+            "routes": [["address": "10.44.0.0", "mask": "255.255.255.0"]],
+            "ipv6": ["address": "fd44::2", "network": "fd44::", "prefix": 64],
+            "exit_dns": ["192.0.2.53"],
+            "routes6": [["address": "fd44:1::", "prefix": 64]], "exit": true
+        ]
+        let full = try TunnelSettings.make(prepared)
+        require(full.ipv4Settings?.includedRoutes?.last?.destinationSubnetMask == "0.0.0.0", "IPv4 default")
+        require(full.ipv6Settings?.includedRoutes?.count == 3 &&
+                full.ipv6Settings?.includedRoutes?.last?.destinationNetworkPrefixLength == 0, "IPv6 default")
+        require(full.dnsSettings is NEDNSOverHTTPSSettings && full.dnsSettings?.matchDomains == [""], "exit DNS")
+        prepared["exit"] = false
+        let split = try TunnelSettings.make(prepared)
+        require(split.dnsSettings == nil && split.ipv4Settings?.includedRoutes?.count == 1 &&
+                split.ipv6Settings?.includedRoutes?.count == 2, "restore split routing")
+        prepared["exit"] = true
+        prepared["ipv6"] = nil
+        require((try? TunnelSettings.make(prepared)) == nil, "reject bypass through IPv6")
+        for scenario in ["success", "settings", "keychain", "stopped", "rollback"] {
+            var published = selected, persisted = selected
+            var installs: [Bool] = []
+            var result: Bool?
+            let failure = TunnelError.message("fixture")
+            try ExitChange.apply(from: selected, to: switched,
+                current: { scenario != "stopped" },
+                publish: { published = $0 },
+                install: { forward, done in
+                    installs.append(forward)
+                    done(scenario == "rollback" || (scenario == "settings" && forward) ? failure : nil)
+                },
+                persist: { candidate in
+                    if scenario == "keychain" { throw failure }
+                    persisted = candidate
+                },
+                finish: { success, error in
+                    result = success
+                    require((error != nil) == (scenario == "rollback"), "unrecoverable rollback")
+                })
+            require(result == (scenario == "success"), "transaction result")
+            require(persisted.exitKey == (scenario == "success" ? second : first), "transaction persistence")
+            if scenario != "stopped" { require(published.config == persisted.config, "live policy rollback") }
+            require(installs == (["success", "stopped"].contains(scenario) ? [true] : [true, false]), "OS rollback")
+        }
+        print("PASS: exit selection, persistence, dual-stack capture, DNS, rollback and cancellation.")
         var recovery = PathRecovery()
         recovery.latest = PathFingerprint(status: "satisfied", interface: "Wi-Fi", expensive: false,
                                           constrained: false, ipv4: true, ipv6: true)

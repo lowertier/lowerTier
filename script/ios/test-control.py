@@ -66,3 +66,5 @@ run(["xcrun", "swiftc", "-swift-version", "5", "-import-objc-header", tunnel / "
      shared, tunnel / "PacketBridge.swift", ROOT / "script/ios/PacketFlowTest.swift",
      "-o", OUT / "PacketFlowTest"], 120)
 run([OUT / "PacketFlowTest"], 30)
+run(["xcrun", "swiftc", "-typecheck", "-swift-version", "5", "-import-objc-header", tunnel / "LowTierFFI.h",
+     shared, tunnel / "PacketBridge.swift", tunnel / "PacketTunnelProvider.swift"], 120)

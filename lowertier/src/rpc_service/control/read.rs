@@ -257,7 +257,24 @@ impl ControlPlaneService {
             Ok(ctx) => ctx.get_ip_collector().collect_interface_inventory().await,
             Err(_) => Vec::new(),
         };
+        let flags = instance.context()?.flags_arc();
+        let selection = crate::peers::path_policy::internet_selection(&flags);
+        let selected = selection.and_then(Result::ok).unwrap_or_default();
+        let active = instance
+            .peers()?
+            .active_exit()
+            .filter(|key| key == selected);
         Ok(GetNodeResponse {
+            selected_exit: selected.into(),
+            custom_exit: matches!(selection, Some(Err(_))),
+            exit_status: match selection {
+                None => "off",
+                Some(Err(_)) => "custom",
+                _ if active.is_some() => "active",
+                _ => "unavailable",
+            }
+            .into(),
+            active_exit: active.unwrap_or_default(),
             node: Some(node),
             snapshot: Some(self.snapshot(&instance).await?),
             network_interfaces,
@@ -319,6 +336,10 @@ impl ControlPlaneService {
                     })
                     .unwrap_or_default();
                 PeerSnapshot {
+                    can_serve_exit: route
+                        .as_ref()
+                        .and_then(|r| r.feature_flag.as_ref())
+                        .is_some_and(|f| f.exit_node),
                     advertised_listeners: peers
                         .get_global_ctx()
                         .peer_listeners

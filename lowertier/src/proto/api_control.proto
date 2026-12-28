@@ -55,7 +55,12 @@ message InstanceSnapshot {
 message ListInstancesResponse { ApiError error = 1; repeated InstanceSnapshot instances = 2; }
 
 message GetNodeRequest { RequestMeta meta = 1; }
-message GetNodeResponse { ApiError error = 1; SnapshotMeta snapshot = 2; api.instance.NodeInfo node = 3; repeated api.instance.NetworkInterfaceInfo network_interfaces = 4; }
+message GetNodeResponse { ApiError error = 1; SnapshotMeta snapshot = 2; api.instance.NodeInfo node = 3; repeated api.instance.NetworkInterfaceInfo network_interfaces = 4;
+  string selected_exit = 5;
+  string active_exit = 6;
+  string exit_status = 7;
+  bool custom_exit = 8;
+}
 
 message PeerSnapshot {
   bytes peer_key = 1;
@@ -79,6 +84,7 @@ message PeerSnapshot {
   // Local routing attestation, distinct from transport/session authentication.
   optional peer_rpc.SecureAuthLevel routing_authority_auth = 16;
   repeated string advertised_listeners = 17;
+  bool can_serve_exit = 18;
 }
 message ListPeersRequest { RequestMeta meta = 1; Page page = 2; }
 message ListPeersResponse {

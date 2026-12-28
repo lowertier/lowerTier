@@ -11,9 +11,10 @@ default = ["c-abi", "ffi-dataplane", "core-default"]
 c-abi = []
 core-default = ["lowertier/default"]
 ffi-dataplane = ["lowertier/ffi-dataplane"]
-packet-tunnel = ["lowertier/packet-tunnel", "lowertier/socks5", "dep:toml", "dep:futures"]
+packet-tunnel = ["lowertier/packet-tunnel", "lowertier/socks5", "dep:toml", "dep:futures", "dep:hickory-resolver"]
 
 [dependencies]
+hickory-resolver = { version = "0.25.2", optional = true }
 lowertier = { path = "../../lowertier", default-features = false }
 toml = { version = "0.8.12", optional = true }
 futures = { version = "0.3", optional = true }

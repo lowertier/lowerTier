@@ -36,6 +36,28 @@ pub const MAX_LAYERS: usize = MAX_RELAY_LAYERS;
 pub const MAX_ACTIVE_CHAINS: usize = 16;
 const MAX_WEIGHT: u32 = 1000;
 
+/// None is split routing. A group, IP or layered path needs the advanced editor.
+pub fn internet_selection(flags: &Flags) -> Option<Result<&str, ()>> {
+    let rule = flags
+        .path_policy
+        .as_ref()?
+        .path
+        .iter()
+        .find(|r| r.to.trim() == "internet")?;
+    if let Some(stage) = &rule.gateway
+        && let [key] = stage.nodes.as_slice()
+        && matches!(PeerRef::parse(key), Some(PeerRef::Key(_)))
+        && stage.mode.is_empty()
+        && stage.weights.is_empty()
+        && rule.layers.is_empty()
+        && rule.mode.is_empty()
+        && !rule.strict
+    {
+        return Some(Ok(key));
+    }
+    Some(Err(()))
+}
+
 /// A peer named by its public key or virtual IP.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum PeerRef {
@@ -872,6 +894,20 @@ impl PathRuntime {
         self.gateway_for_rule(&compiled, &resolved, rule, flow, exports)
     }
 
+    /// Read the single gateway without advancing per-flow picks or fallback counters.
+    pub(crate) fn active_exit(&self, snapshot: &ForwardingDecisionSnapshot) -> Option<String> {
+        let (compiled, resolved) = self.resolved(snapshot)?;
+        let i = usize::from(resolved.internet?);
+        let [member] = resolved.members.get(i)?.last()?.as_slice() else {
+            return None;
+        };
+        if !member.exit || !member.reachable {
+            return None;
+        }
+        let stage = compiled.source.as_ref()?.path.get(i)?.gateway.as_ref()?;
+        stage.nodes.first().cloned()
+    }
+
     /// The internet path's gateway for traffic that no other route claims.
     pub fn internet_gateway(
         &self,
@@ -1430,6 +1466,36 @@ mod tests {
             group: group.iter().map(Into::into).collect(),
             path: path.iter().map(Into::into).collect(),
         }
+    }
+
+    #[test]
+    fn exit_switch_loss_and_clear_follow_the_forwarding_snapshot() {
+        let rt = PathRuntime::new(1, None);
+        let nodes = [(2, [10, 44, 0, 2], true), (3, [10, 44, 0, 3], true)];
+        let live = test_snapshot(1, 1, &nodes, &[2, 3]);
+        for id in [2, 3] {
+            let flags = Arc::new(Flags {
+                path_policy: Some(config(&format!(
+                    "[[path]]\nto='internet'\ngateway='{}'",
+                    key(id)
+                ))),
+                ..Default::default()
+            });
+            rt.refresh(&flags);
+            assert_eq!(internet_selection(&flags), Some(Ok(key(id).as_str())));
+            assert_eq!(rt.active_exit(&live), Some(key(id)));
+            assert_eq!(
+                rt.internet_gateway(&live, 42).unwrap().peer_id,
+                u32::from(id)
+            );
+        }
+        let lost = test_snapshot(1, 2, &nodes, &[2]);
+        assert_eq!(rt.active_exit(&lost), None);
+        assert!(rt.internet_gateway(&lost, 42).is_none());
+        let revoked = test_snapshot(1, 3, &[(3, [10, 44, 0, 3], false)], &[3]);
+        assert!(rt.internet_gateway(&revoked, 42).is_none());
+        rt.refresh(&Arc::new(Flags::default()));
+        assert!(rt.internet_gateway(&live, 42).is_none());
     }
 
     fn test_snapshot(

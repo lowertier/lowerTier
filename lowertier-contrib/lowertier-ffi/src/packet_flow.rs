@@ -370,6 +370,27 @@ stun_tcp = []
             .context()
             .unwrap();
         assert_eq!(context.get_tun_device_name(), None);
+        // Switch the running policy without recreating the extension's core.
+        let base = context.config.dump();
+        for key in [
+            "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+            "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=",
+            "",
+        ] {
+            let mut profile = base.clone();
+            if !key.is_empty() {
+                profile.push_str(&format!("\n[[path]]\nto='internet'\ngateway='{key}'\n"));
+            }
+            let text = CString::new(profile).unwrap();
+            assert_eq!(
+                unsafe { crate::packet_tunnel_apply_paths(name.as_ptr(), text.as_ptr()) },
+                0
+            );
+            assert_eq!(
+                lowertier::peers::path_policy::internet_selection(&context.get_flags()),
+                (!key.is_empty()).then_some(Ok(key))
+            );
+        }
         let mut reopened = 0;
         assert_eq!(
             unsafe {

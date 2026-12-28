@@ -3874,6 +3874,7 @@ dependencies = [
  "async-trait",
  "dashmap",
  "futures",
+ "hickory-resolver",
  "log",
  "lowertier",
  "once_cell",

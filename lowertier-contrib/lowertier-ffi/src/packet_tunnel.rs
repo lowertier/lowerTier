@@ -81,8 +81,13 @@ fn prepare_config(text: &str) -> Result<Value, String> {
         "address": std::net::Ipv4Addr::from(address & mask).to_string(),
         "mask": std::net::Ipv4Addr::from(mask).to_string(),
     })];
+    let mut routes6 = Vec::new();
     for route in config.get_routes().unwrap_or_default() {
         let length = route.network_length();
+        if route.first_address().is_ipv6() {
+            routes6.push(json!({"address":route.first_address().to_string(),"prefix":length}));
+            continue;
+        }
         let mask = if length == 0 {
             0
         } else {
@@ -124,8 +129,34 @@ fn prepare_config(text: &str) -> Result<Value, String> {
                 "network": std::net::Ipv6Addr::from(u128::from(ip.address()) & mask).to_string(),
             })
         });
+    let mut flags = config.get_flags();
+    let selection = lowertier::peers::path_policy::internet_selection(&flags);
+    let custom = matches!(selection, Some(Err(_)));
+    let exit = selection.is_some();
+    if exit && ipv6.is_none() {
+        return Err("Enable overlay IPv6 before selecting an exit.".into());
+    }
+    // Keep a simple gateway last, so the disconnected app can replace just
+    // this canonical TOML suffix without linking a second copy of the core.
+    let mut document = config.dump();
+    if let Some(Ok(key)) = selection {
+        let suffix = format!("\n[[path]]\nto = \"internet\"\ngateway = \"{key}\"\n");
+        flags
+            .path_policy
+            .as_mut()
+            .unwrap()
+            .path
+            .retain(|p| p.to != "internet");
+        config.set_flags(flags);
+        document = config.dump() + &suffix;
+    }
     Ok(json!({
-        "config": config.dump(),
+        "config": document,
+        "exit": exit,
+        "custom_exit": custom,
+        "routes6": routes6,
+        "exit_dns": hickory_resolver::config::QUAD9_IPS.iter()
+            .filter(|ip| ip.is_ipv4()).map(ToString::to_string).collect::<Vec<_>>(),
         "instance_name": config.get_inst_name(),
         "instance_id": id.to_string(),
         "network_name": config.get_network_identity().network_name,
@@ -135,6 +166,28 @@ fn prepare_config(text: &str) -> Result<Value, String> {
         "ipv6": ipv6,
         "mtu": 1280,
     }))
+}
+
+/// Only publish the validated path policy. All other live flags are retained.
+pub(crate) fn apply_paths(name: &str, text: &str) -> Result<(), String> {
+    use crate::state::{INSTANCE_MANAGER, find_instance_id_by_name};
+    let id = find_instance_id_by_name(name).ok_or("Unknown tunnel")?;
+    let service = INSTANCE_MANAGER
+        .get_instance_service(&id)
+        .ok_or("Stopped tunnel")?;
+    let ctx = service.context().map_err(|e| e.to_string())?;
+    let candidate = TomlConfigLoader::new_from_str(text).map_err(|_| "Invalid tunnel profile")?;
+    if candidate.get_id() != ctx.get_id() {
+        return Err("Tunnel profile changed".into());
+    }
+    let policy = candidate.get_flags().path_policy;
+    let mut flags = ctx.get_flags();
+    flags.path_policy = policy.clone();
+    ctx.set_flags(flags);
+    if ctx.flags_arc().path_policy != policy {
+        return Err("Failed to apply exit policy".into());
+    }
+    Ok(())
 }
 
 pub(crate) unsafe fn prepare(config: *const c_char, output: *mut *const c_char) -> c_int {
@@ -163,6 +216,25 @@ pub(crate) unsafe fn prepare(config: *const c_char, output: *mut *const c_char) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exit_profile_roundtrip_preserves_other_paths_and_custom_policies() {
+        let base = "[network]\nname='test'\nsecret='fixture'\n[address]\nipv4='10.44.0.2/24'\n[routes]\nmanual=['fd44:1::/64']\n[[path]]\nto='*'\nlayers=['10.44.0.3']\n";
+        let key = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+        let suffix = format!("\n[[path]]\nto = \"internet\"\ngateway = \"{key}\"\n");
+        let doc = prepare_config(&format!("{base}{suffix}")).unwrap();
+        assert_eq!(doc["exit"], true);
+        assert_eq!(doc["routes6"][0]["prefix"], 64);
+        let saved = doc["config"].as_str().unwrap();
+        assert!(saved.ends_with(&suffix));
+        let cleared = prepare_config(saved.strip_suffix(&suffix).unwrap()).unwrap();
+        assert_eq!(cleared["exit"], false);
+        assert!(cleared["config"].as_str().unwrap().contains("10.44.0.3"));
+        let custom = prepare_config(&format!("{base}{suffix}strict=true")).unwrap();
+        assert_eq!(custom["custom_exit"], true);
+        assert!(custom["config"].as_str().unwrap().contains("strict = true"));
+        assert!(prepare_config(&saved.replace("ipv4 =", "ipv6 = 'off'\nipv4 =")).is_err());
+    }
 
     #[test]
     fn automatic_mesh_address_survives_restart_and_respects_opt_out() {
