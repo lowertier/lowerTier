@@ -106,3 +106,9 @@ jobs:
           name: lowertier-${{ matrix.artifact }}
           path: artifacts/*
           if-no-files-found: error
+
+  ios-ipa:
+    # The reusable workflow declares a manual publisher. Its build job only gets read access.
+    permissions:
+      contents: write
+    uses: ./.github/workflows/ios-release.yml

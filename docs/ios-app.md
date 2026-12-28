@@ -95,6 +95,12 @@ Allowed methods are `GetNode`, `ListPeers`, `ListRoutes`, `ListPaths`, `GetStats
 The provider selects the instance ID and rejects other methods.
 Profile replacement requires a disconnected VPN.
 
+## Release archives
+
+[GitHub Releases](https://github.com/lowertier/lowerTier/releases) distributes the unsigned arm64 device build as `lowertier-ios-arm64-v<VERSION>.ipa`. Its SHA-256 digest appears in the same release’s `SHA256SUMS`. The archive is for iPhone and iPad running iOS or iPadOS 16 or later.
+
+A physical device requires a signing identity and profiles that authorize the VPN extension and shared entitlements. A personal Apple ID or a sideloading tool such as AltStore or SideStore alone cannot guarantee those capabilities. Xcode can sign a source build with an eligible development team. Carryseed can exercise the unsigned user interface separately from device VPN testing.
+
 ## Build and sign
 
 Use an Apple Silicon Mac with Xcode, XcodeGen, Rust and `protoc`. Install the Rust `aarch64-apple-ios` target for the repository toolchain. From the repository root run the following command.
@@ -103,7 +109,9 @@ Use an Apple Silicon Mac with Xcode, XcodeGen, Rust and `protoc`. Install the Ru
 script/ios/package-native.sh
 ```
 
-This builds the static core, generates the project from `ios/project.yml`, builds a Release device bundle without signing, checks the host and embedded extension, then validates a ZIP with `Payload/LowTier.app`. The default output directory is `benchmark-results/.work/ios-v0.0.6-shots/`. Pass a different output directory as the first argument if needed.
+This builds the static core, generates the project from `ios/project.yml`, builds a Release device bundle without signing, checks the host and embedded extension, then validates a ZIP with `Payload/LowTier.app`. The default output directory is `benchmark-results/.work/ios-v0.0.6-shots/`. The directory follows the root `VERSION`. For a release filename, use `script/ios/package-native.sh artifacts --versioned`. Both targets’ marketing versions must match `VERSION`.
+
+The **Native iOS release** workflow builds an artifact from the selected ref by default. With `publish_release` enabled, it builds the existing release tag with the current packaging checks, verifies the release assets, then updates the IPA and checksums. The regular core workflow includes the IPA alongside the six CLI artifacts.
 
 For a signed device build, run `python3 script/ios/build-core.py`, generate the project with `(cd ios && xcodegen generate)`, then open `ios/LowTier.xcodeproj`. Configure the same development team on both targets. Use registered identifiers and matching provisioning profiles for the host and its `.PacketTunnel` extension. Both targets require the packet tunnel capability, a shared App Group and a shared Keychain access group. Update `LOWTIER_BUNDLE_ID` in the project specification if needed. Rebuild the static archive after Rust changes.
 

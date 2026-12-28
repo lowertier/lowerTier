@@ -63,18 +63,18 @@ sudo sysctl net.bridge.bridge-nf-call-ip6tables=0
 
 ## Release packaging
 
-The workspace version, the three inherited versions in `Cargo.lock`, and `VERSION` move together. The release tag adds a leading `v`. Both Cargo manifests point to the same ZIP per platform.
+The workspace version, the three inherited versions in `Cargo.lock`, `MARKETING_VERSION` in `ios/project.yml`, and `VERSION` move together. The release tag adds a leading `v`. Both Cargo manifests point to the same ZIP per platform.
 
 ```bash
 python3 -m unittest discover -s packaging -v
 python3 packaging/build_wheels.py --artifacts release-assets --output dist --verify
 ```
 
-The input directory contains the six `lowertier-OS-ARCH` artifact directories from one successful core run. Release packaging checks the executable formats and rejects dynamic Linux binaries. Local Python builds use a host-only Linux tag for dynamically linked programs.
+The input directory contains the six `lowertier-OS-ARCH` artifact directories from one successful core run. The separate `lowertier-ios-arm64` artifact stays outside this directory. [iOS packaging](docs/ios-app.md#build-and-sign) checks the app and packet tunnel extension before upload. Release packaging checks the executable formats and rejects dynamic Linux binaries. Local Python builds use a host-only Linux tag for dynamically linked programs.
 
 For a backfill, `--zips release-downloads` replaces `--artifacts release-assets`. This mode reads the original ZIPs and their published `SHA256SUMS` for the version in `VERSION`. It preserves the archived binaries, drivers, license and README. Standalone verification uses `python3 packaging/build_wheels.py --output dist --verify` with the same packaging revision.
 
-The release workflow defaults to GitHub Releases only. The optional `publish_pypi` job input requires a PyPI trusted publisher configured for this repository, `release.yml`, and the `pypi` environment. The isolated publisher receives only the wheel artifact.
+The release workflow defaults to GitHub Releases only. The optional `publish_pypi` workflow input requires a PyPI trusted publisher configured for this repository, `release.yml`, and the `pypi` environment. The isolated publisher receives only the wheel artifact.
 
 ## Questions
 

@@ -7,8 +7,10 @@ This page installs lowertier, connects two machines, and keeps the node running 
 Package managers install the commands without registering a background service.
 
 **Release archive.** Platform archives and `SHA256SUMS` are published on [Releases](https://github.com/lowertier/lowerTier/releases).
-Each archive holds `lowertier` (the node, the command-line tool, and the dashboard) and `lowertier-tracker`.
+Each ZIP archive holds `lowertier` (the node, the command-line tool, and the dashboard) and `lowertier-tracker`.
 Windows archives also hold the driver files.
+
+**iPhone and iPad.** The unsigned `lowertier-ios-arm64-v<VERSION>.ipa` on [GitHub Releases](https://github.com/lowertier/lowerTier/releases) includes the app and VPN extension. Physical devices require [signing and provisioning](ios-app.md#build-and-sign) for both targets.
 
 **Linux and macOS, as a service.** The installer downloads the matching x86_64 or ARM64 release directly from GitHub. The default configuration is `/opt/lowertier/config/default.toml`. Linux uses systemd (`lowertier@default`) or OpenRC (`lowertier`). macOS uses a system LaunchDaemon (`com.lowertier.default`) with output in `/var/log/lowertier-default.log`.
 

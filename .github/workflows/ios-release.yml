@@ -1,0 +1,104 @@
+name: Native iOS release
+
+on:
+  workflow_call:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version tag matching VERSION (for example v0.0.6)
+        required: true
+        type: string
+      publish_release:
+        description: Build the existing release tag and attach the unsigned IPA
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    permissions:
+      contents: read
+    runs-on: macos-15
+    timeout-minutes: 60
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - run: python3 script/ios/test_publish.py
+      - name: Validate the requested tag and retain current packaging checks
+        env:
+          TAG: ${{ inputs.version }}
+        run: |
+          if [[ -n "$TAG" ]]; then
+            [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          fi
+          cp script/ios/{package-native.sh,check-bundle.py} "$RUNNER_TEMP/"
+      - name: Use the exact release source for backfills
+        if: inputs.publish_release
+        uses: actions/checkout@v5
+        with:
+          ref: refs/tags/${{ inputs.version }}
+          persist-credentials: false
+      - name: Check source and SDK
+        env:
+          TAG: ${{ inputs.version }}
+        run: |
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            test "$GITHUB_REF_NAME" = "v$(cat VERSION)"
+          fi
+          test "${TAG:-v$(cat VERSION)}" = "v$(cat VERSION)"
+          cp "$RUNNER_TEMP"/{package-native.sh,check-bundle.py} script/ios/
+          test "$(uname -m)" = arm64
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-version
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: ./.github/actions/prepare-build
+        with:
+          target: aarch64-apple-ios
+          # Match build-core.py's release warning policy instead of setup-rust-toolchain's -D warnings.
+          rustflags: "-W warnings"
+          token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: core-aarch64-apple-ios
+          cache-targets: false
+      - run: brew install xcodegen
+      - run: python3 script/ios/test-control.py
+      - run: script/ios/package-native.sh artifacts --versioned
+      - uses: actions/upload-artifact@v5
+        with:
+          name: lowertier-ios-arm64
+          path: artifacts/lowertier-ios-arm64-v*.ipa
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    needs: build
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_release
+    permissions:
+      contents: write
+    concurrency: release-${{ inputs.version }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v5
+        with:
+          name: lowertier-ios-arm64
+          path: artifacts
+      - name: Check the transferred package
+        env:
+          TAG: ${{ inputs.version }}
+        run: python3 script/ios/check-ipa.py "artifacts/lowertier-ios-arm64-$TAG.ipa" "$TAG"
+      - name: Verify release assets and update checksums
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.version }}
+        run: python3 script/ios/publish.py "$TAG" artifacts

@@ -15,6 +15,8 @@ Documentation: **[lowertier.github.io](https://lowertier.github.io)**, or [docs/
 
 [Release archives](https://github.com/lowertier/lowerTier/releases) include both commands for Linux, macOS and Windows. The service installer also creates a configuration and starts the node.
 
+**iPhone and iPad.** The unsigned `lowertier-ios-arm64-v<VERSION>.ipa` on [GitHub Releases](https://github.com/lowertier/lowerTier/releases) includes the app and VPN extension. Physical devices require [signing and provisioning](docs/ios-app.md#build-and-sign) for both targets.
+
 **Linux and macOS, as a service**
 
 ```bash

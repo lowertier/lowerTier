@@ -6,6 +6,9 @@ import plistlib
 import subprocess
 import sys
 
+if not __debug__:
+    raise SystemExit("Bundle checks require Python assertions")
+
 app = Path(sys.argv[1]).resolve()
 native = "--native" in sys.argv[2:]
 extension = app / "PlugIns/LowTierPacketTunnel.appex"
@@ -19,6 +22,9 @@ assert extension_info["CFBundleShortVersionString"] == app_info["CFBundleShortVe
     "The app and PacketTunnel extension versions must match."
 assert extension_info["CFBundleVersion"] == app_info["CFBundleVersion"], \
     "The app and PacketTunnel extension build numbers must match."
+if native:
+    version = (Path(__file__).resolve().parents[2] / "VERSION").read_text().strip()
+    assert app_info["CFBundleShortVersionString"] == version, "MARKETING_VERSION must match VERSION"
 # Ensure only one LowTier core binary exists inside the iOS bundle (in the PacketTunnel extension).
 app_binary = app / app_info["CFBundleExecutable"]
 app_symbols = subprocess.check_output(["xcrun", "nm", "-gU", str(app_binary)], text=True, stderr=subprocess.DEVNULL)

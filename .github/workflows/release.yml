@@ -25,9 +25,11 @@ permissions:
   actions: read
   contents: write
 
+concurrency: release-${{ inputs.version }}
+
 jobs:
   release:
-    name: Package CLI release
+    name: Package CLI and iOS release
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -71,6 +73,10 @@ jobs:
           echo "RELEASE_NAME=lowertier $(cat VERSION)" >> "$GITHUB_ENV"
           python3 -m unittest discover -s packaging -p 'test_*.py'
           mkdir zipped-assets
+          ipa="lowertier-ios-arm64-$VERSION.ipa"
+          mv "release-assets/lowertier-ios-arm64/$ipa" zipped-assets/
+          rmdir release-assets/lowertier-ios-arm64
+          python3 script/ios/check-ipa.py "zipped-assets/$ipa" "$VERSION"
           python3 packaging/build_wheels.py --artifacts release-assets --output zipped-assets --verify
           for dir in release-assets/lowertier-*; do
             case "$dir" in
@@ -81,7 +87,8 @@ jobs:
             archive="$GITHUB_WORKSPACE/zipped-assets/${dir##*/}-$VERSION.zip"
             (cd "$dir" && zip -q "$archive" ./*)
           done
-          (cd zipped-assets && sha256sum ./*.zip ./*.whl > SHA256SUMS && test "$(wc -l < SHA256SUMS)" -eq 12)
+          (cd zipped-assets && sha256sum ./*.zip ./*.whl ./*.ipa > SHA256SUMS &&
+            test "$(wc -l < SHA256SUMS)" -eq 13 && sha256sum -c SHA256SUMS)
 
       - name: Stage wheels for the isolated publisher
         if: inputs.publish_pypi
@@ -96,12 +103,13 @@ jobs:
         with:
           name: ${{ env.RELEASE_NAME }}
           body: |
-            This release contains the lowertier command-line programs.
+            This release includes the command-line programs and the unsigned iPhone and iPad app.
 
-            Each archive contains `lowertier` (node, CLI, and dashboard) and `lowertier-tracker`.
+            Each ZIP archive contains `lowertier` (node, CLI, and dashboard) and `lowertier-tracker`.
             Windows archives also contain required driver files.
             Python wheels contain both commands for Python 3.9 or newer.
-            `SHA256SUMS` covers all six ZIPs and six wheels.
+            `SHA256SUMS` covers six ZIPs, six wheels and the IPA.
+            Physical devices require signing and provisioning for the app and packet tunnel extension.
           draft: false
           prerelease: false
           make_latest: ${{ inputs.make_latest }}
