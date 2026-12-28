@@ -86,6 +86,7 @@ go.sum
 /ref/
 
 # Local files
+/media/
 /docs/lt-*
 /docs/performance/
 /docs/remote-control.md
