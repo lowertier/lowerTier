@@ -70,6 +70,9 @@ test("onboarding carries each retention policy into the join request", async ({ 
   await expect(dialog.getByRole("status")).toContainText("Temporary");
   await expect(dialog.getByText("Linux & macOS", { exact: true })).toBeVisible();
   await expect(dialog.locator(".command pre")).toContainText("install.sh | sudo bash -s -- install --join ");
+  await dialog.getByText("iPhone & iPad", { exact: true }).click();
+  await expect(dialog.locator(".command pre")).toHaveText("lt1.fixture");
+  await expect(dialog.locator(".step-label")).toContainText("Set Up Network → Join");
   await dialog.getByText("Windows", { exact: true }).click();
   await expect(dialog.locator(".command pre").first()).toContainText("install.ps1");
   expect(requests.find((request) => request.path === "rpc/CreateJoinCode")?.body.offline_retention).toBe(0);

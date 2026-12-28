@@ -10,7 +10,7 @@ class Scene: UIResponder, UIWindowSceneDelegate {
     let parent = UIViewController()
     let model = TunnelModel()
     let cases = [
-        "iphone-exit-light", "iphone-exit-dark", "ipad-exit-light", "ipad-exit-dark",
+        "iphone-join-light", "ipad-join-light", "iphone-exit-light", "iphone-exit-dark", "ipad-exit-light", "ipad-exit-dark",
         "iphone-machines-dark", "iphone-machine-detail-dark", "iphone-settings-dark", "iphone-routes-dark",
         "iphone-setup-dark", "ipad-settings-dark",
         "iphone-connect-light", "iphone-connect-dark", "iphone-machines-light",
@@ -73,6 +73,16 @@ class Scene: UIResponder, UIWindowSceneDelegate {
                 MachinesView().navigationTitle("Machines")
                     .navigationDestination(for: Machine.self) { MachineDetail(machine: $0) }
             })
+        } else if name.contains("join") {
+            let sample = """
+            network = "Studio Mesh"
+            secret = "sample"
+            peers = ["quic://192.0.2.1:11012", "h2://192.0.2.2:11012"]
+            trackers = ["udp://192.0.2.3:6969"]
+            """
+            let body = Data(sample.utf8).base64EncodedString().replacingOccurrences(of: "+", with: "-")
+                .replacingOccurrences(of: "/", with: "_").replacingOccurrences(of: "=", with: "")
+            view = AnyView(SetupView(sampleCommand: "lowertier init node.toml --ipv4 10.44.0.2/24 --join lt1." + body))
         } else if name.contains("setup") {
             view = AnyView(SetupView())
         } else {

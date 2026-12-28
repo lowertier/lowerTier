@@ -1646,6 +1646,10 @@ td.actions {
   display: flex;
 }
 
+.system-tabs .segmented {
+  flex-wrap: wrap;
+}
+
 .steps {
   display: grid;
   gap: 16px;

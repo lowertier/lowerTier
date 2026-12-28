@@ -10,7 +10,7 @@ import { DEFAULT_RETENTION, retentionLabel, retentionSeconds, type MachineType }
 
 const REPO = "lowertier/lowerTier";
 const RAW = `https://raw.githubusercontent.com/${REPO}/main/script`;
-const SYSTEMS = ["Linux & macOS", "Windows", "Installed"] as const;
+const SYSTEMS = ["Linux & macOS", "Windows", "iPhone & iPad", "Installed"] as const;
 type System = (typeof SYSTEMS)[number];
 const LIFETIMES: Record<string, number> = { "1 hour": 3600, "1 day": 86_400, "7 days": 604_800, "30 days": 2_592_000 };
 const DEFAULT_TRACKERS = [
@@ -71,6 +71,8 @@ function commands(system: System, code: string): { label: string; text: string }
           text: `lowertier init "$env:ProgramData\\LowTier\\node.toml" --join ${code}\nlowertier service install -- -c "$env:ProgramData\\LowTier\\node.toml"\nlowertier service start`,
         },
       ];
+    case "iPhone & iPad":
+      return [{ label: "Open LowTier → Set Up Network → Join and paste this code or any desktop join command.", text: code }];
     case "Installed":
       return [
         {

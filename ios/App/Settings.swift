@@ -1,5 +1,4 @@
 import SwiftUI
-import Network
 import UniformTypeIdentifiers
 
 struct DemandToggle: View {
@@ -68,7 +67,18 @@ struct SettingsView: View {
 struct SetupView: View {
     @EnvironmentObject var model: TunnelModel
     @Environment(\.dismiss) var dismiss
-    @State private var importing = false
+    private enum Method: String, CaseIterable { case join = "Join", manual = "Manual", toml = "TOML" }
+    @State private var method = Method.join
+    @State private var command = ""
+    #if SCREENSHOTS
+    var sampleCommand: String = ""
+    #endif
+    @State private var joined: JoinCode?
+    @State private var joinError: String?
+    @State private var profileName = ""
+    @State private var privateIP = ""
+    @State private var suggestedName = ""
+    @State private var suggestedIP = ""
     @State private var file = false
     @State private var name = ""
     @State private var secret = ""
@@ -79,23 +89,27 @@ struct SetupView: View {
     @State private var replacing = false
 
     var body: some View {
+        let saveEnabled = canSave
         NavigationStack {
             Form {
-                Picker("Method", selection: $importing) {
-                    Text("Quick Setup").tag(false)
-                    Text("Import TOML").tag(true)
+                Picker("Method", selection: $method) {
+                    ForEach(Method.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                 }.pickerStyle(.segmented)
-                Section(importing ? "Profile" : "Network") {
-                    TextField(importing ? "Profile name" : "Network name", text: $name)
-                    if !importing { SecureField("Network secret", text: $secret) }
+                if method == .join {
+                    joinFields
+                } else {
+                    Section(method == .toml ? "Profile" : "Network") {
+                        TextField(method == .toml ? "Profile name" : "Network name", text: $name)
+                        if method == .manual { SecureField("Network secret", text: $secret) }
+                    }
                 }
-                if importing {
+                if method == .toml {
                     Section("Configuration") {
                         Button { file = true } label: { Label("Choose File", systemImage: "folder") }
                         TextEditor(text: $toml).font(.body.monospaced()).frame(minHeight: 180)
                             .accessibilityLabel("Paste TOML")
                     }
-                } else {
+                } else if method == .manual {
                     Section {
                         TextField("10.44.0.2/24", text: $address).keyboardType(.numbersAndPunctuation)
                     } header: { Text("Private IPv4 address") } footer: {
@@ -111,12 +125,16 @@ struct SetupView: View {
                 Section { Label("Stored in the device Keychain", systemImage: "lock").foregroundStyle(.secondary) }
             }
             .autocorrectionDisabled().textInputAutocapitalization(.never)
-            .navigationTitle("Add Network").navigationBarTitleDisplayMode(.inline)
+            #if SCREENSHOTS
+            .onAppear { if !sampleCommand.isEmpty { parse(sampleCommand) } }
+            #endif
+            .onChange(of: method) { _ in errorText = nil }
+            .navigationTitle("Set Up Network").navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") { if model.profile != nil { replacing = true } else { save() } }
-                        .disabled(name.isEmpty || (importing ? toml.isEmpty : secret.isEmpty || address.isEmpty || peer.isEmpty))
+                        .disabled(!saveEnabled)
                 }
             }
             .confirmationDialog("Replace the current network and its saved identity?", isPresented: $replacing) {
@@ -139,9 +157,79 @@ struct SetupView: View {
         }
     }
 
+    private var canSave: Bool {
+        switch method {
+        case .join: return joined != nil && !profileName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && JoinCode.validAddress(privateIP)
+        case .manual: return !name.isEmpty && !secret.isEmpty && !address.isEmpty && !peer.isEmpty
+        case .toml: return !name.isEmpty && !toml.isEmpty
+        }
+    }
+
+    private func parse(_ text: String) {
+        command = text
+        joined = nil
+        joinError = nil
+        errorText = nil
+        guard !text.isEmpty else { return }
+        do {
+            let code = try JoinCode(text)
+            if profileName.isEmpty || profileName == suggestedName { profileName = code.network }
+            if privateIP.isEmpty || privateIP == suggestedIP { privateIP = code.ipv4 ?? "" }
+            suggestedName = code.network
+            suggestedIP = code.ipv4 ?? ""
+            joined = code
+        } catch { joinError = error.localizedDescription }
+    }
+
+    @ViewBuilder private var joinFields: some View {
+        Section {
+            Button {
+                if let value = UIPasteboard.general.string { parse(value) }
+                else { errorText = "The clipboard contains no text." }
+            } label: { Label("Paste from Clipboard", systemImage: "doc.on.clipboard") }
+            TextEditor(text: Binding(get: { command }, set: parse))
+                .font(.footnote.monospaced()).frame(height: 80)
+                .privacySensitive().accessibilityLabel("Join command or code")
+            if let joinError { Text(joinError).foregroundStyle(.red).font(.footnote) }
+        } footer: {
+            Text("Paste a join command or lt1. code from another machine. Commands are never run.")
+        }
+        if let joined {
+            Section {
+                LabeledContent("Network", value: joined.network)
+                LabeledContent("Admission", value: joined.credential == nil ? "Network secret" : "Signed credential")
+                LabeledContent("Discovery", value: "\(joined.peers.count) peer\(joined.peers.count == 1 ? "" : "s") · \(joined.trackers.count) tracker\(joined.trackers.count == 1 ? "" : "s")")
+            }
+        }
+        Section {
+            LabeledContent("Profile name") {
+                TextField("Name", text: $profileName).multilineTextAlignment(.trailing)
+            }
+            LabeledContent("Private IPv4 address") {
+                TextField("10.44.0.2/24", text: $privateIP)
+                    .keyboardType(.numbersAndPunctuation).multilineTextAlignment(.trailing)
+            }
+        } footer: {
+            if !privateIP.isEmpty && !JoinCode.validAddress(privateIP) {
+                Text("Enter an IPv4 address with a prefix from 1 to 32.").foregroundStyle(.red)
+            } else {
+                Text("Choose a unique address. IPv6 is assigned automatically.")
+            }
+        }
+    }
+
     private func save() {
         do {
-            let text = try importing ? toml : quickConfig()
+            let name = method == .join ? profileName : self.name
+            let text: String
+            switch method {
+            case .join:
+                guard let joined else { return }
+                text = try joined.profile(address: privateIP, hostname: UIDevice.current.userInterfaceIdiom == .pad ? "iPad" : "iPhone")
+            case .manual: text = try quickConfig()
+            case .toml: text = toml
+            }
             guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   !text.contains("\0"), text.utf8.count <= 262144 else {
                 throw TunnelError.message("Check the profile name and configuration size (256 KiB maximum).")
@@ -152,9 +240,7 @@ struct SetupView: View {
     }
 
     private func quickConfig() throws -> String {
-        let parts = address.split(separator: "/", omittingEmptySubsequences: false)
-        guard parts.count == 2, IPv4Address(String(parts[0])) != nil,
-              let length = Int(parts[1]), (1...32).contains(length) else {
+        guard JoinCode.validAddress(address) else {
             throw TunnelError.message("Enter an IPv4 address with a prefix length.")
         }
         guard let url = URL(string: peer), url.host != nil, let scheme = url.scheme,

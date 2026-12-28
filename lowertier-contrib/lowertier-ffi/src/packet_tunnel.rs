@@ -217,6 +217,104 @@ pub(crate) unsafe fn prepare(config: *const c_char, output: *mut *const c_char) 
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn rust_join_code_to_swift_profile_to_packet_tunnel() {
+        use lowertier::{
+            common::join_code::JoinCode, peers::credential_manager::CredentialManager,
+        };
+        use std::{
+            io::Write,
+            process::{Command, Stdio},
+        };
+
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let exe = std::env::temp_dir().join(format!("join-{}", uuid::Uuid::new_v4()));
+        assert!(
+            Command::new("xcrun")
+                .current_dir(root)
+                .args([
+                    "swiftc",
+                    "-swift-version",
+                    "5",
+                    "ios/App/JoinCode.swift",
+                    "script/ios/JoinCodeTest.swift",
+                    "-o"
+                ])
+                .arg(&exe)
+                .status()
+                .unwrap()
+                .success()
+        );
+        let network = "Join \"fixture\"";
+        let issuer = CredentialManager::new_with_network(None, network, Some("fixture"));
+        let (_, bundle) = issuer
+            .generate_credential_bundle(
+                vec![],
+                false,
+                vec![],
+                std::time::Duration::from_secs(3600),
+                None,
+                true,
+            )
+            .unwrap();
+        for signed in [false, true] {
+            let join = JoinCode {
+                network: network.into(),
+                secret: (!signed).then(|| "fixture".into()),
+                credential: signed.then(|| bundle.clone()),
+                admission: Some("fixture-admission-secret".into()),
+                peers: vec![
+                    "quic://192.0.2.1:11012".into(),
+                    "h2://192.0.2.2:11012".into(),
+                ],
+                trackers: vec![
+                    "udp://192.0.2.3:6969/announce".into(),
+                    "https://192.0.2.4/announce".into(),
+                ],
+                offline_retention: -1,
+            };
+            let mut child = Command::new(&exe)
+                .arg("--profile")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            writeln!(
+                child.stdin.take().unwrap(),
+                "lowertier init node.toml --join {} --ipv4=10.44.0.2/24",
+                join.encode().unwrap()
+            )
+            .unwrap();
+            let result = child.wait_with_output().unwrap();
+            assert!(result.status.success());
+            let profile = CString::new(result.stdout).unwrap();
+            let mut output = std::ptr::null();
+            // SAFETY: input lives through the call and the ABI returns an owned CString on success.
+            let prepared = unsafe {
+                assert_eq!(
+                    crate::prepare_packet_tunnel_config(profile.as_ptr(), &mut output),
+                    0
+                );
+                CString::from_raw(output.cast_mut())
+            };
+            let doc: Value = serde_json::from_slice(prepared.as_bytes()).unwrap();
+            assert_eq!(doc["network_name"], network);
+            assert_eq!(doc["ipv4"], "10.44.0.2");
+            assert_eq!(doc["ipv6"]["prefix"], 64);
+            let cfg = TomlConfigLoader::new_from_str(doc["config"].as_str().unwrap()).unwrap();
+            assert_eq!(cfg.get_offline_retention(), -1);
+            assert_eq!(cfg.get_peers().len(), 2);
+            assert_eq!(cfg.get_tracker_discovery().unwrap().trackers.len(), 2);
+            assert_eq!(
+                cfg.get_flags().camouflage_config().admission_secret,
+                "fixture-admission-secret"
+            );
+            assert_eq!(cfg.get_network_identity().network_secret.is_none(), signed);
+        }
+        std::fs::remove_file(exe).unwrap();
+    }
+
     #[test]
     fn exit_profile_roundtrip_preserves_other_paths_and_custom_policies() {
         let base = "[network]\nname='test'\nsecret='fixture'\n[address]\nipv4='10.44.0.2/24'\n[routes]\nmanual=['fd44:1::/64']\n[[path]]\nto='*'\nlayers=['10.44.0.3']\n";
