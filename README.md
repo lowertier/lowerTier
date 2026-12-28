@@ -13,7 +13,7 @@ Documentation: **[lowertier.github.io](https://lowertier.github.io)**, or [docs/
 ## Install
 
 Download a build for Linux, macOS, or Windows from [Releases](https://github.com/lowertier/lowerTier/releases).
-On Linux, this installs the latest release as a service:
+**Linux and macOS, as a service**
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/lowertier/lowerTier/main/script/install.sh | sudo bash -s -- install

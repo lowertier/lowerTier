@@ -65,6 +65,10 @@ test("onboarding carries each retention policy into the join request", async ({ 
   await dialog.getByLabel("Temporary", { exact: false }).check();
   await dialog.getByRole("button", { name: "Create join code", exact: true }).click();
   await expect(dialog.getByRole("status")).toContainText("Temporary");
+  await expect(dialog.getByText("Linux & macOS", { exact: true })).toBeVisible();
+  await expect(dialog.locator(".command pre")).toContainText("install.sh | sudo bash -s -- install --join ");
+  await dialog.getByText("Windows", { exact: true }).click();
+  await expect(dialog.locator(".command pre").first()).toContainText("install.ps1");
   expect(requests.find((request) => request.path === "rpc/CreateJoinCode")?.body.offline_retention).toBe(0);
   for (const [choice, expected] of [["Keep until removed", -1], ["Keep for a period", 3600]] as const) {
     await dialog.getByRole("button", { name: "Change options" }).click();

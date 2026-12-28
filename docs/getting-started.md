@@ -10,13 +10,15 @@ Pick one.
 Each archive holds `lowertier` (the node, the command-line tool, and the dashboard) and `lowertier-tracker`.
 Windows archives also hold the driver files.
 
-**Linux install script.** Installs into `/opt/lowertier`, writes `/opt/lowertier/config/default.toml`, and starts it with systemd (`lowertier@default`) or OpenRC.
+**Linux and macOS, as a service.** The installer downloads the matching x86_64 or ARM64 release directly from GitHub. The default configuration is `/opt/lowertier/config/default.toml`. Linux uses systemd (`lowertier@default`) or OpenRC (`lowertier`). macOS uses a system LaunchDaemon (`com.lowertier.default`) with output in `/var/log/lowertier-default.log`.
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/lowertier/lowerTier/main/script/install.sh | sudo bash -s -- install
 ```
 
-The script also accepts `update` and `uninstall`.
+The same command accepts `update`, `uninstall`, and `help` in place of `install`. An update checks every `config/*.toml` with the new binary before replacing either executable, then restarts active services. Uninstall keeps configuration, keys and logs.
+
+An absolute parent directory after the command changes the installation location. For example, `install /srv` uses `/srv/lowertier`. With `--skip-folder-fix`, the directory is used exactly as given. Updates and removal take the same directory arguments. The directory and its parents must be under administrator control. The optional `--gh-proxy URL` prefixes the archive download URL. `--no-gh-proxy` selects direct downloads.
 
 **Build from source.** Install rustup and your platform's C build tools. Cargo picks the nightly toolchain pinned in `rust-toolchain.toml`.
 
@@ -105,7 +107,7 @@ Create a join code in the web interface under **Add machine**, then on the new m
 lowertier init office.toml --join lt1.xxxx
 ```
 
-On Linux, the install script takes the same code and starts the service:
+On Linux and macOS, the install script takes the same code and starts the service:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/lowertier/lowerTier/main/script/install.sh | sudo bash -s -- install --join lt1.xxxx

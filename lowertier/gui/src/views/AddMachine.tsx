@@ -10,7 +10,7 @@ import { DEFAULT_RETENTION, retentionLabel, retentionSeconds, type MachineType }
 
 const REPO = "lowertier/lowerTier";
 const RAW = `https://raw.githubusercontent.com/${REPO}/main/script`;
-const SYSTEMS = ["Linux", "macOS", "Windows", "Installed"] as const;
+const SYSTEMS = ["Linux & macOS", "Windows", "Installed"] as const;
 type System = (typeof SYSTEMS)[number];
 const LIFETIMES: Record<string, number> = { "1 hour": 3600, "1 day": 86_400, "7 days": 604_800, "30 days": 2_592_000 };
 const DEFAULT_TRACKERS = [
@@ -59,24 +59,10 @@ export function candidates(): Candidate[] {
   return [...found].map(([uri, source]) => ({ uri, source }));
 }
 
-function commands(system: System, code: string, version: string): { label: string; text: string }[] {
-  const tag = version ? `v${version}` : "";
+function commands(system: System, code: string): { label: string; text: string }[] {
   switch (system) {
-    case "Linux":
+    case "Linux & macOS":
       return [{ label: "Install, join, and start the service", text: `curl -fsSL ${RAW}/install.sh | sudo bash -s -- install --join ${code}` }];
-    case "macOS":
-      return [
-        {
-          label: "Download this machine's release",
-          text: tag
-            ? `curl -fsSLo lowertier.zip https://github.com/${REPO}/releases/download/${tag}/lowertier-macos-$(uname -m | sed s/arm64/aarch64/)-${tag}.zip\nunzip -o lowertier.zip lowertier && sudo install -m 0755 lowertier /usr/local/bin/lowertier`
-            : `# Download a release from https://github.com/${REPO}/releases`,
-        },
-        {
-          label: "Join and start the service",
-          text: `sudo lowertier init /usr/local/etc/lowertier/node.toml --join ${code}\nsudo lowertier service install -- -c /usr/local/etc/lowertier/node.toml\nsudo lowertier service start`,
-        },
-      ];
     case "Windows":
       return [
         { label: "Install, in PowerShell as Administrator", text: `irm ${RAW}/install.ps1 | iex` },
@@ -121,7 +107,7 @@ export default function AddMachine(props: { onClose: () => void }) {
     ];
     return (configuredTrackers.length ? configuredTrackers : DEFAULT_TRACKERS).join("\n");
   });
-  const [system, setSystem] = createSignal<System>("Linux");
+  const [system, setSystem] = createSignal<System>("Linux & macOS");
   const [result, setResult] = createSignal<Doc | null>(null);
   const [error, setError] = createSignal("");
   const [working, setWorking] = createSignal(false);
@@ -137,7 +123,6 @@ export default function AddMachine(props: { onClose: () => void }) {
     mode() === "credential"
       ? peersChosen().length > 0
       : (useTrackers() && trackersChosen().length > 0) || peersChosen().length > 0;
-  const version = () => (snapshot()?.node?.node?.version as string | undefined) ?? "";
 
   const toggle = (uri: string, on: boolean) => {
     const next = new Set(chosen());
@@ -391,7 +376,7 @@ export default function AddMachine(props: { onClose: () => void }) {
               <Segmented label="Operating system" values={[...SYSTEMS]} value={system()} onChange={(value) => setSystem(value as System)} />
             </div>
             <ol class="steps">
-              <For each={commands(system(), made().code, version())}>
+              <For each={commands(system(), made().code)}>
                 {(step) => (
                   <li>
                     <span class="step-label">{step.label}</span>
