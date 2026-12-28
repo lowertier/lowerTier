@@ -22,18 +22,17 @@ An absolute parent directory after the command changes the installation location
 
 ### Python and uv
 
-The wheel includes both native programs and the Windows drivers where applicable. It requires Python 3.9 or newer and has no Python dependencies.
+The PyPI package (`lowertier`) ships prebuilt wheels containing both native programs and the Windows drivers where applicable. It requires Python 3.9 or newer and has no Python dependencies.
 
 ```bash
-# pip in a virtual environment
-pip install --index-url https://lowertier.github.io/simple/ lowertier
+pip install lowertier
 python -m lowertier --version
 
 # Alternatively, uv manages a dedicated environment
-uv tool install --index https://lowertier.github.io/simple/ lowertier
+uv tool install lowertier
 ```
 
-A downloaded wheel also installs with `pip install ./<wheel-filename>`. The commands are `lowertier` and `lowertier-tracker`. The Python helper `lowertier.binary_path()` returns the installed executable path.
+A mirror index is also served at `https://lowertier.github.io/simple/` (`--index-url https://lowertier.github.io/simple/`), and a downloaded wheel installs directly with `pip install ./<wheel-filename>`. The commands are `lowertier` and `lowertier-tracker`. The Python helper `lowertier.binary_path()` returns the installed executable path.
 
 ### Cargo
 

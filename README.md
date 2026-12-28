@@ -21,14 +21,13 @@ Documentation: **[lowertier.github.io](https://lowertier.github.io)**, or [docs/
 curl -fsSL https://raw.githubusercontent.com/lowertier/lowerTier/main/script/install.sh | sudo bash -s -- install
 ```
 
-**Python 3.9+** · Each wheel installs both commands.
+**Python 3.9+** · Each wheel installs both commands (`lowertier` and `lowertier-tracker`).
 
 ```bash
-# In a virtual environment
-pip install --index-url https://lowertier.github.io/simple/ lowertier
+pip install lowertier
 
 # Or as an isolated tool
-uv tool install --index https://lowertier.github.io/simple/ lowertier
+uv tool install lowertier
 
 # Build the current Git checkout with Cargo
 pip install git+https://github.com/lowertier/lowerTier.git
