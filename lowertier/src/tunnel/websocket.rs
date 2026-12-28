@@ -47,12 +47,9 @@ fn ensure_wss(addr: &url::Url) -> Result<(), TunnelError> {
     }
 }
 
-pub(crate) fn effective_wss_url(
-    mut addr: url::Url,
-    flags: &crate::common::config::Flags,
-) -> url::Url {
+pub(crate) fn effective_wss_url(mut addr: url::Url) -> url::Url {
     if addr.scheme() == "wss" && (addr.path().is_empty() || addr.path() == "/") {
-        addr.set_path(flags.camouflage_config().websocket_path());
+        addr.set_path(crate::common::control_config::DEFAULT_WSS_PATH);
     }
     addr
 }
@@ -67,7 +64,12 @@ fn ws_http_url(url: &url::Url) -> url::Url {
     let mut url = url.clone();
     let rest: Vec<(String, String)> = url
         .query_pairs()
-        .filter(|(key, _)| key != "via")
+        .filter(|(key, _)| {
+            !matches!(
+                key.as_ref(),
+                "via" | "sni" | "host" | "sni_routing" | "webpki"
+            )
+        })
         .map(|(key, value)| (key.into_owned(), value.into_owned()))
         .collect();
     if rest.is_empty() {
@@ -193,7 +195,7 @@ impl WsTunnelListener {
     pub fn new(addr: url::Url) -> Self {
         let endpoint_path = !addr.path().is_empty() && addr.path() != "/";
         let flags = crate::common::config::gen_default_flags();
-        let addr = effective_wss_url(addr, &flags);
+        let addr = effective_wss_url(addr);
         WsTunnelListener {
             endpoint_path,
             flags,
@@ -571,7 +573,7 @@ impl WsTunnelConnector {
         net_ns: Option<crate::common::netns::NetNS>,
         flags: crate::common::config::Flags,
     ) -> Result<Box<dyn Tunnel>, TunnelError> {
-        let addr = effective_wss_url(addr, &flags);
+        let addr = effective_wss_url(addr);
         ensure_wss(&addr)?;
         let socket_addr = stream.peer_addr()?;
         {
@@ -598,12 +600,14 @@ impl WsTunnelConnector {
 
         let stream = super::tcp_socket::prepare(stream);
         let via_cdn = ws_via_cdn(&addr);
-        let name = match flags.camouflage_config().server_name_for(socket_addr.ip()) {
-            Some(name) if !via_cdn => name,
-            _ => super::stealth_tls::url_dns_host(&addr)
-                .unwrap_or(crate::common::control_config::DEFAULT_CAMOUFLAGE_SERVER_NAME),
-        };
-        let stream = super::browser_tls::connect(stream, name, &[HTTP_1_1_ALPN], via_cdn).await?;
+        let destination = crate::common::destination::Destination::parse(&addr)?;
+        let stream = super::browser_tls::connect(
+            stream,
+            &destination.name,
+            &[HTTP_1_1_ALPN],
+            via_cdn || destination.webpki,
+        )
+        .await?;
         let binding = if via_cdn {
             None
         } else {
@@ -630,7 +634,7 @@ impl WsTunnelConnector {
     /// Send the WebSocket upgrade and select its authenticated packet framing.
     ///
     /// Explicit HTTP authority overrides the URL authority.
-    /// Direct IP URLs otherwise use the configured camouflage server name.
+    /// Direct URLs otherwise use the destination SNI.
     /// CDN responses must select the inner TLS subprotocol before peer setup can continue.
     async fn connect_stream<S>(
         addr: &url::Url,
@@ -642,29 +646,15 @@ impl WsTunnelConnector {
     where
         S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
     {
-        let mut request_addr = effective_wss_url(addr.clone(), flags);
-        let default_host = if flags.camouflage_config().http_host.is_empty()
-            && !ws_via_cdn(addr)
-            && super::stealth_tls::url_dns_host(&request_addr).is_none()
+        let mut request_addr = effective_wss_url(addr.clone());
+        let destination = crate::common::destination::Destination::parse(addr)?;
+        if !ws_via_cdn(addr)
+            || super::stealth_tls::url_dns_host(addr).is_none()
+            || addr
+                .query_pairs()
+                .any(|(k, _)| matches!(k.as_ref(), "sni" | "host"))
         {
-            Some(
-                addr.host_str()
-                    .and_then(|host| {
-                        host.trim_matches(['[', ']'])
-                            .parse::<std::net::IpAddr>()
-                            .ok()
-                    })
-                    .map(|ip| flags.camouflage_config().effective_server_name_for(ip))
-                    .unwrap_or(crate::common::control_config::DEFAULT_CAMOUFLAGE_SERVER_NAME)
-                    .to_owned(),
-            )
-        } else {
-            None
-        };
-        if let Some(host) = default_host.as_deref().or_else(|| {
-            (!flags.camouflage_config().http_host.is_empty())
-                .then_some(flags.camouflage_config().http_host.as_str())
-        }) {
+            let host = &destination.host;
             let authority = host
                 .parse::<http::uri::Authority>()
                 .map_err(|error| TunnelError::InvalidAddr(error.to_string()))?;
@@ -713,7 +703,7 @@ impl TunnelConnector for WsTunnelConnector {
     }
 
     fn remote_url(&self) -> url::Url {
-        effective_wss_url(self.addr.clone(), &self.flags)
+        effective_wss_url(self.addr.clone())
     }
 
     fn set_ip_version(&mut self, ip_version: IpVersion) {
@@ -879,7 +869,7 @@ pub mod tests {
             let addr = listener.local_addr().unwrap();
             let client_io = TcpStream::connect(addr).await.unwrap();
             let (server_io, peer) = listener.accept().await.unwrap();
-            let url: url::Url = format!("ws://{addr}/ws").parse().unwrap();
+            let url: url::Url = format!("ws://{addr}/lowertier-transport").parse().unwrap();
             let ws_listener = WsTunnelListener::new(url.clone());
             let vectored = Arc::new(AtomicUsize::new(0));
             let server_io = CountWrites {
@@ -930,9 +920,9 @@ pub mod tests {
         let _ = fast::PendingFrame::encode(packet, fast::WsRole::Client, [1, 2, 3, 4]).unwrap();
         assert_eq!(Arc::weak_count(&transport), 0);
         for (path, expected) in [
-            ("/", "/ws"),
-            ("/?via=cdn", "/ws?via=cdn"),
-            ("/ws", "/ws"),
+            ("/", "/lowertier-transport"),
+            ("/?via=cdn", "/lowertier-transport?via=cdn"),
+            ("/lowertier-transport", "/lowertier-transport"),
             ("/custom?n=1", "/custom?n=1"),
         ] {
             let url = format!("wss://localhost:11010{path}").parse().unwrap();
@@ -948,7 +938,7 @@ pub mod tests {
         let mut listener = WsTunnelListener::new("wss://127.0.0.1:0".parse().unwrap());
         listener.listen().await.unwrap();
         let listener_addr = listener.local_url();
-        assert_eq!(listener_addr.path(), "/ws");
+        assert_eq!(listener_addr.path(), "/lowertier-transport");
         let server = tokio::spawn(async move { listener.accept().await.unwrap() });
 
         let mut connector = WsTunnelConnector::new(listener_addr);
@@ -964,29 +954,31 @@ pub mod tests {
 
     #[test]
     fn cdn_websocket_urls_select_inner_tls() {
-        let direct: url::Url = "wss://challenges.cloudflare.com/ws".parse().unwrap();
-        let cdn: url::Url = "wss://challenges.cloudflare.com/ws?via=cdn"
+        let direct: url::Url = "wss://challenges.cloudflare.com/lowertier-transport"
+            .parse()
+            .unwrap();
+        let cdn: url::Url = "wss://challenges.cloudflare.com/lowertier-transport?via=cdn"
             .parse()
             .unwrap();
         assert!(!ws_via_cdn(&direct));
         assert!(ws_via_cdn(&cdn));
         assert!(ws_via_cdn(
-            &"wss://challenges.cloudflare.com/ws?via=proxy"
+            &"wss://challenges.cloudflare.com/lowertier-transport?via=proxy"
                 .parse()
                 .unwrap()
         ));
         assert_eq!(
             ws_http_url(&cdn).as_str(),
-            "wss://challenges.cloudflare.com/ws"
+            "wss://challenges.cloudflare.com/lowertier-transport"
         );
         assert_eq!(
             ws_http_url(
-                &"wss://challenges.cloudflare.com/ws?via=cdn&n=1"
+                &"wss://challenges.cloudflare.com/lowertier-transport?via=cdn&n=1"
                     .parse()
                     .unwrap()
             )
             .as_str(),
-            "wss://challenges.cloudflare.com/ws?n=1"
+            "wss://challenges.cloudflare.com/lowertier-transport?n=1"
         );
     }
     #[tokio::test]
@@ -1043,7 +1035,9 @@ pub mod tests {
                 let address = listener.local_addr().unwrap();
                 let client_io = TcpStream::connect(address).await.unwrap();
                 let (server_io, peer) = listener.accept().await.unwrap();
-                let mut origin: url::Url = format!("wss://{address}/ws").parse().unwrap();
+                let mut origin: url::Url = format!("wss://{address}/lowertier-transport")
+                    .parse()
+                    .unwrap();
                 if origin_cdn {
                     origin.set_query(Some("via=cdn"));
                 }
@@ -1124,7 +1118,9 @@ pub mod tests {
         let connector = WsTunnelConnector::new(raw_url.clone());
         assert_eq!(
             connector.remote_url(),
-            "wss://127.0.0.1:15888/ws".parse::<url::Url>().unwrap()
+            "wss://127.0.0.1:15888/lowertier-transport"
+                .parse::<url::Url>()
+                .unwrap()
         );
 
         let flags = crate::common::config::gen_default_flags();
@@ -1188,7 +1184,7 @@ pub mod tests {
         .unwrap();
         server_task.await.unwrap();
 
-        // Wrong SNI ("localhost") must be rejected by WsTunnelListener at TLS while matching SNI + /ws succeeds.
+        // Wrong SNI ("localhost") must be rejected by WsTunnelListener at TLS while matching SNI + /lowertier-transport succeeds.
         timeout(Duration::from_secs(3), async {
             let mut listener = WsTunnelListener::new("wss://127.0.0.1:0".parse().unwrap());
             listener.listen().await.unwrap();

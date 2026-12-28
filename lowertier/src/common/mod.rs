@@ -13,6 +13,7 @@ pub mod config_schema;
 pub mod constants;
 pub mod control_config;
 pub mod dataplane_telemetry;
+pub(crate) mod destination;
 pub mod dns;
 pub mod env_parser;
 pub mod error;

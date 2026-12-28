@@ -150,6 +150,7 @@ impl Protocol {
     }
 }
 struct Reservation {
+    profile: Option<crate::proto::peer_rpc::PunchProfile>,
     listener: TcpListener,
     mapped_listeners: Vec<Arc<TcpListener>>,
     mapping: TcpPortMappings,
@@ -219,6 +220,7 @@ async fn reserve_addresses(ctx: &ArcGlobalCtx, addresses: Vec<SocketAddr>) -> Re
         let mapped_listeners = reserve_mapped_listeners(ctx, local, &mapping.addresses, &[]);
         tracing::info!(?local, ?candidates, "TCP punch reserved source port");
         return Ok(Reservation {
+            profile: None,
             listener,
             mapped_listeners,
             mapping,
@@ -295,6 +297,7 @@ impl TcpBootstrap {
                 "invalid discovery advertisement"
             );
             Reservation {
+                profile: None,
                 listener,
                 mapped_listeners: Vec::new(),
                 mapping: TcpPortMappings {
@@ -307,6 +310,7 @@ impl TcpBootstrap {
             let listener = listen(&ctx, local)?;
             let local = listener.local_addr()?;
             Reservation {
+                profile: None,
                 listener,
                 mapped_listeners: Vec::new(),
                 mapping: TcpPortMappings {
@@ -509,6 +513,15 @@ async fn establish(
     protocol: Protocol,
     client: bool,
 ) -> Result<Box<dyn Tunnel>> {
+    establish_profile(stream, ctx, protocol, client, None).await
+}
+async fn establish_profile(
+    stream: TcpStream,
+    ctx: ArcGlobalCtx,
+    protocol: Protocol,
+    client: bool,
+    profile: Option<crate::proto::peer_rpc::PunchProfile>,
+) -> Result<Box<dyn Tunnel>> {
     local_allowed(&ctx, stream.local_addr()?)?;
     ensure_remote_allowed(&ctx.get_underlay_policy(), stream.peer_addr()?)?;
     stream.set_nodelay(true)?;
@@ -518,10 +531,13 @@ async fn establish(
         &stream.local_addr()?.to_string(),
         protocol.name(),
     );
-    let remote = crate::tunnel::build_url_from_socket_addr(
+    let mut remote = crate::tunnel::build_url_from_socket_addr(
         &stream.peer_addr()?.to_string(),
         protocol.name(),
     );
+    if let Some(profile) = profile {
+        profile.apply_to(&mut remote)?;
+    }
     match (protocol, client) {
         (Protocol::H2, true) => Ok(http2::connect_punched(stream, remote, &flags).await?),
         (Protocol::H2, false) => {
@@ -568,11 +584,12 @@ fn spawn_handshake(
     protocol: Protocol,
     client: bool,
     token: [u8; 32],
+    profile: Option<crate::proto::peer_rpc::PunchProfile>,
 ) {
     let ctx = ctx.clone();
     handshakes.spawn(async move {
         tokio::time::timeout(STREAM_HANDSHAKE_TIMEOUT, async {
-            let tunnel = establish(stream, ctx, protocol, client).await?;
+            let tunnel = establish_profile(stream, ctx, protocol, client, profile).await?;
             if client {
                 Ok(tunnel)
             } else {
@@ -646,7 +663,7 @@ async fn punch(
                     let (stream, source) = accepted?;
                     accepts.spawn(accept_once(listener));
                     if !remote.iter().any(|candidate| candidate.ip() == source.ip()) { continue; }
-                    spawn_handshake(&mut handshakes, stream, &ctx, protocol, client, token);
+                    spawn_handshake(&mut handshakes, stream, &ctx, protocol, client, token, reservation.profile.clone());
                 }
                 connected = connects.join_next(), if !connects.is_empty() => {
                     let (index, result) = connected.context("TCP punch connectors stopped")??;
@@ -656,11 +673,11 @@ async fn punch(
                     }
                     if let Ok(stream) = result {
                         if handshakes.len() >= MAX_CANDIDATES { continue; }
-                        spawn_handshake(&mut handshakes, stream, &ctx, protocol, client, token);
+                        spawn_handshake(&mut handshakes, stream, &ctx, protocol, client, token, reservation.profile.clone());
                     }
                 }
                 Some(stream) = expanded_streams.recv(), if handshakes.len() < MAX_CANDIDATES => {
-                    spawn_handshake(&mut handshakes, stream, &ctx, protocol, client, token);
+                    spawn_handshake(&mut handshakes, stream, &ctx, protocol, client, token, reservation.profile.clone());
                 }
                 result = handshakes.join_next(), if !handshakes.is_empty() => {
                     match result {
@@ -834,6 +851,12 @@ impl Server {
         let expansion = hard_permit
             .filter(|_| response.port_search && mode != hard_nat::Strategy::Candidates)
             .map(|permit| Expansion { mode, permit });
+        let mut reservation = reservation;
+        reservation.profile = Some(super::punch_profile(
+            &self.peer_mgr,
+            peer,
+            response.profile,
+        )?);
         let tunnel = punch(reservation, remote, ctx, protocol, true, token, expansion).await?;
         let tunnel = super::retry::retain_attempts(tunnel, attempts);
         self.peer_mgr.add_punched_tunnel(tunnel, peer, true).await?;
@@ -889,6 +912,7 @@ impl TcpHolePunchRpc for Server {
                 None
             };
             let response = TcpHolePunchResponse {
+                profile: Some(ctx.flags_arc().camouflage_config().punch_profile()),
                 listener_mapped_addr: None,
                 candidates: reservation
                     .candidates
@@ -1070,6 +1094,7 @@ mod tests {
         let listener = listen(ctx, "127.0.0.1:0".parse().unwrap()).unwrap();
         let local = listener.local_addr().unwrap();
         Reservation {
+            profile: None,
             listener,
             mapped_listeners: vec![],
             mapping: TcpPortMappings {
@@ -1167,6 +1192,11 @@ mod tests {
             let mut flags = ctx.get_flags();
             flags.default_protocol = protocol.name().into();
             flags.enabled_protocols = vec![protocol.name().into()];
+            flags.camouflage_config_mut().wss_path = "/peer-endpoint".into();
+            flags.camouflage_config_mut().server_names = vec!["destination.invalid".into()];
+            flags
+                .camouflage_config_mut()
+                .set_decoy_upstream("127.0.0.1:9".into());
             ctx.set_flags(flags);
             connect_peer_manager(a.clone(), relay.clone()).await;
             connect_peer_manager(b.clone(), relay.clone()).await;

@@ -40,7 +40,7 @@ ssh -L 18080:127.0.0.1:18080 host 'sudo lowertier gui --listen 127.0.0.1:18080 -
   - **IP Delegation**: IPv4 and IPv6 `[[delegate]]` pools with utilization bars, static per-peer IP/sub-prefix pinning (with next-free suggestion), live dynamic leases, and the `address.accept_delegated` client switch.
   - **Paths & Routing Table**: `[[path]]` rules, `[[group]]` pools, and a unified filterable IPv4/IPv6 routing table covering peers, exported subnets, and delegated ranges.
 - **Logs.** Recent log lines.
-- **Settings.** General, Keys, Access, Connectivity, and All options, which lists every option with search and a TOML view.
+- **Settings.** General, Keys, Access, Connectivity, Camouflage, and All options, which lists every option with search and a TOML view.
 
 Options that need a restart are staged, and the page offers to restart the instance.
 The header switch picks Auto, Light, or Night.
@@ -203,3 +203,10 @@ pnpm dev            # dev server; proxies /api to a running `lowertier gui`
 
 Build without the page by leaving out the `gui` feature.
 After building, `python3 script/tests/gui-proxy-test.py --binary target/release/lowertier` checks instance selection, access keys, and Host checks with two local nodes.
+
+
+## Camouflage
+
+Settings → Camouflage (`/settings/camouflage`) shows this node’s TLS listener names, HTTP authority, WebSocket path and probe handling. The port editor updates listener URLs and existing advertisements. HTTP/2 and WSS need separate TCP sockets on a shared bind address. A reverse proxy can expose both on one public port. Listener port changes take effect after a restart.
+
+The connection editor in Settings and in each machine’s detail drawer uses the peer’s public key. It shows the last available listener advertisements and outbound connections. Blank overrides inherit destination settings. Reset removes that peer’s overrides for subsequent connections. See [Camouflage](camouflage.md) for the corresponding configuration.

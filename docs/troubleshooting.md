@@ -7,7 +7,7 @@ ok    daemon     default at 127.0.0.1:15888
 ok    token      /opt/lowertier/config/control.token is readable
 ok    portal     127.0.0.1:15888 answers
 ok    instance   default is running
-ok    listeners  h2://0.0.0.0:11010, quic://0.0.0.0:11012, wss://0.0.0.0:11012/ws
+ok    listeners  h2://0.0.0.0:11010, quic://0.0.0.0:11012, wss://0.0.0.0:11012/lowertier-transport
 ok    nat        UDP Symmetric, TCP Symmetric, public 203.0.113.7
 ok    peers      1 peer(s), 1 direct
 ```

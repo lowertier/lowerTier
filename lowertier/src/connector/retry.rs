@@ -118,7 +118,7 @@ pub(crate) fn begin_endpoint(
 ) -> Result<Attempt, TunnelError> {
     let url = url::Url::parse(&format!("{protocol}://{address}"))
         .map_err(|error| TunnelError::InvalidAddr(error.to_string()))?;
-    let url = crate::tunnel::websocket::effective_wss_url(url, &context.get_flags());
+    let url = crate::tunnel::websocket::effective_wss_url(url);
     context.transport_retries.begin_url(&url, address)
 }
 

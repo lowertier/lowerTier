@@ -20,7 +20,7 @@ probe_budget_bps = 0
 
 [camouflage]
 # server_names = ["challenges.cloudflare.com"]
-wss_path = "/ws"
+wss_path = "/lowertier-transport"
 trusted_proxy_cidrs = []
 
 [control]

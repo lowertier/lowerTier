@@ -398,7 +398,16 @@ message QuicPunchRequest {
   bool variable_mapping = 4;
 }
 
+// Only public handshake metadata. The negotiated socket determines the address.
+message PunchProfile {
+  string server_name = 1;
+  string http_host = 2;
+  string wss_path = 3;
+  bool webpki = 4;
+}
+
 message QuicPunchResponse {
+  PunchProfile profile = 3;
   repeated common.SocketAddr candidates = 1;
   bool variable_mapping = 2;
 }
@@ -409,6 +418,7 @@ service QuicHolePunchRpc {
 }
 
 message TcpHolePunchResponse {
+  PunchProfile profile = 7;
   common.SocketAddr listener_mapped_addr = 1;
   repeated common.SocketAddr candidates = 2;
   string protocol = 3;

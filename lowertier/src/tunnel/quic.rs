@@ -1160,12 +1160,12 @@ mod tls {
             .map_err(Into::into)
     }
 
-    pub(super) fn client_crypto(flags: &Flags) -> Result<QuicClientConfig, TunnelError> {
+    pub(super) fn client_crypto(webpki: bool) -> Result<QuicClientConfig, TunnelError> {
         let provider = crate::tunnel::stealth_tls::stealth_crypto_provider();
         let builder = rustls::ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
             .context("configure QUIC TLS 1.3 client")?;
-        let mut config = if crate::tunnel::stealth_tls::skip_server_verification(flags) {
+        let mut config = if !webpki {
             builder
                 .dangerous()
                 .with_custom_certificate_verifier(
@@ -1319,7 +1319,13 @@ pub fn server_config(flags: &Flags) -> Result<ServerConfig, TunnelError> {
 }
 
 pub fn client_config(flags: &Flags) -> Result<ClientConfig, TunnelError> {
-    let mut config = ClientConfig::new(Arc::new(tls::client_crypto(flags)?));
+    destination_client_config(
+        flags,
+        !crate::tunnel::stealth_tls::skip_server_verification(flags),
+    )
+}
+fn destination_client_config(flags: &Flags, webpki: bool) -> Result<ClientConfig, TunnelError> {
+    let mut config = ClientConfig::new(Arc::new(tls::client_crypto(webpki)?));
     config.transport_config(transport_config(flags)?);
     if !flags.camouflage_config().admission_secret.is_empty() {
         let secret: Arc<[u8]> = Arc::from(
@@ -1505,7 +1511,7 @@ pub struct QuicEndpointManager {
     both: RwPool<Endpoint>,
     servers: dashmap::DashMap<SocketAddr, Endpoint>,
     flags: Arc<Flags>,
-    cached_client_config: ParkingMutex<Option<(String, ClientConfig)>>,
+    cached_client_config: ParkingMutex<Option<(String, bool, ClientConfig)>>,
     client_paths: ParkingMutex<Vec<Weak<ConnWrapper>>>,
     route_watcher: OnceLock<()>,
 }
@@ -1526,6 +1532,8 @@ static QUIC_ENDPOINT_MANAGERS: OnceLock<
 
 #[derive(Clone, Copy)]
 struct QuicConnectSecurity<'a> {
+    name: &'a str,
+    webpki: bool,
     flags: &'a Flags,
 }
 
@@ -1638,18 +1646,23 @@ impl QuicEndpointManager {
         }
     }
 
-    fn cached_client_config(&self, flags: &Flags) -> Result<ClientConfig, TunnelError> {
+    fn cached_client_config(
+        &self,
+        flags: &Flags,
+        webpki: bool,
+    ) -> Result<ClientConfig, TunnelError> {
         let secret = &flags.camouflage_config().admission_secret;
         {
             let cache = self.cached_client_config.lock();
-            if let Some((cached_secret, config)) = cache.as_ref()
+            if let Some((cached_secret, verify, config)) = cache.as_ref()
                 && cached_secret == secret
+                && *verify == webpki
             {
                 return Ok(config.clone());
             }
         }
-        let config = client_config(flags)?;
-        *self.cached_client_config.lock() = Some((secret.clone(), config.clone()));
+        let config = destination_client_config(flags, webpki)?;
+        *self.cached_client_config.lock() = Some((secret.clone(), webpki, config.clone()));
         Ok(config)
     }
 
@@ -1942,8 +1955,16 @@ impl QuicEndpointManager {
         bind_addrs: &[SocketAddr],
         policy: Arc<UnderlayPolicy>,
     ) -> Result<(Endpoint, Connection, bool, bool), TunnelError> {
-        Self::connect_with_manager_options(global_ctx, manager, addr, bind_addrs, policy, false)
-            .await
+        Self::connect_with_manager_options(
+            global_ctx,
+            manager,
+            addr,
+            bind_addrs,
+            policy,
+            false,
+            &crate::common::destination::Destination::default(),
+        )
+        .await
     }
 
     async fn connect_with_manager_options(
@@ -1953,6 +1974,7 @@ impl QuicEndpointManager {
         bind_addrs: &[SocketAddr],
         policy: Arc<UnderlayPolicy>,
         dedicated_endpoint: bool,
+        destination: &crate::common::destination::Destination,
     ) -> Result<(Endpoint, Connection, bool, bool), TunnelError> {
         let ip_version = if addr.ip().is_ipv4() {
             IpVersion::V4
@@ -1969,7 +1991,15 @@ impl QuicEndpointManager {
                     .admission_secret = stream_flags.camouflage_config().admission_secret.clone();
             }
         }
+        if destination.sni_routing {
+            Arc::make_mut(&mut flags)
+                .camouflage_config_mut()
+                .admission_secret
+                .clear();
+        }
         let security = QuicConnectSecurity {
+            name: &destination.name,
+            webpki: destination.webpki,
             flags: flags.as_ref(),
         };
         let socket_mark = flags.socket_mark;
@@ -2035,15 +2065,11 @@ impl QuicEndpointManager {
                 addr,
                 dedicated_endpoint,
             )?;
-            let server_name = security
-                .flags
-                .camouflage_config()
-                .effective_server_name_for(addr.ip())
-                .to_owned();
+            let server_name = security.name;
             let connecting = match endpoint.connect_with(
-                self.cached_client_config(security.flags)?,
+                self.cached_client_config(security.flags, security.webpki)?,
                 addr,
-                &server_name,
+                server_name,
             ) {
                 Ok(connecting) => connecting,
                 Err(ConnectError::EndpointStopping) => {
@@ -2095,15 +2121,11 @@ impl QuicEndpointManager {
             } else {
                 self.client_endpoint(ip_version, socket_mark, addr)?
             };
-            let server_name = security
-                .flags
-                .camouflage_config()
-                .effective_server_name_for(addr.ip())
-                .to_owned();
+            let server_name = security.name;
             let connecting = match endpoint.connect_with(
-                self.cached_client_config(security.flags)?,
+                self.cached_client_config(security.flags, security.webpki)?,
                 addr,
-                &server_name,
+                server_name,
             ) {
                 Ok(connecting) => connecting,
                 Err(ConnectError::EndpointStopping) => {
@@ -5736,6 +5758,13 @@ impl QuicTunnelConnector {
         connector
     }
 
+    pub(crate) fn set_punch_profile(
+        &mut self,
+        profile: &crate::proto::peer_rpc::PunchProfile,
+    ) -> anyhow::Result<()> {
+        profile.apply_to(&mut self.addr)
+    }
+
     pub(crate) fn from_discovery_endpoint(
         endpoint: Endpoint,
         remote: SocketAddr,
@@ -5868,6 +5897,7 @@ async fn connect_quic_lane(
     punched_socket: Option<UdpSocket>,
     dedicated_endpoint: bool,
 ) -> Result<Box<dyn Tunnel>, TunnelError> {
+    let destination = crate::common::destination::Destination::parse(&remote_url)?;
     let memory_permit = global_ctx
         .process_memory_governor()
         .try_reserve_connection(QUIC_CONNECTION_MEMORY_CHARGE_BYTES)
@@ -5884,13 +5914,17 @@ async fn connect_quic_lane(
                 Some(endpoint) => endpoint,
                 None => punched_endpoint(punched_socket.unwrap(), &global_ctx, false)?,
             };
-            let flags = crate::tunnel::stealth_tls::ConnectIpAdmission::stream_flags(&global_ctx);
-            let name = flags
-                .camouflage_config()
-                .effective_server_name_for(addr.ip())
-                .to_owned();
+            let mut flags =
+                crate::tunnel::stealth_tls::ConnectIpAdmission::stream_flags(&global_ctx);
+            if destination.sni_routing {
+                flags.camouflage_config_mut().admission_secret.clear();
+            }
             let connection = endpoint
-                .connect_with(client_config(&flags)?, addr, &name)
+                .connect_with(
+                    destination_client_config(&flags, destination.webpki)?,
+                    addr,
+                    &destination.name,
+                )
                 .context("start punched QUIC connection")?
                 .await
                 .context("connect punched QUIC socket")?;
@@ -5903,28 +5937,13 @@ async fn connect_quic_lane(
                 &bind_addrs,
                 underlay_policy,
                 dedicated_endpoint,
+                &destination,
             )
             .await?
         };
     let local_addr = endpoint.local_addr()?;
 
-    // The authority matches the server name chosen for this destination.
-    let authority = {
-        let flags = crate::tunnel::stealth_tls::ConnectIpAdmission::stream_flags(&global_ctx);
-        let camo = flags.camouflage_config();
-        match camo.server_name_for(addr.ip()) {
-            Some(name) => name.to_owned(),
-            None => crate::tunnel::stealth_tls::url_dns_host(&remote_url)
-                .map(str::to_owned)
-                .unwrap_or_else(|| camo.effective_server_name_for(addr.ip()).to_owned()),
-        }
-    };
-    let http_host = global_ctx.get_flags().camouflage_config().http_host.clone();
-    let authority = if http_host.is_empty() {
-        authority
-    } else {
-        http_host
-    };
+    let authority = destination.host;
     let bearer = connect_ip_bearer(&global_ctx);
     let (connect_stream, connect_stream_id, proxy) = open_connect_ip_request(
         &connection,

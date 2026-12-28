@@ -141,6 +141,7 @@ impl RelayConfig {
     }
 }
 
+pub const DEFAULT_WSS_PATH: &str = "/lowertier-transport";
 pub const DEFAULT_CAMOUFLAGE_SERVER_NAME: &str = "challenges.cloudflare.com";
 pub const DEFAULT_CAMOUFLAGE_DECOY_UPSTREAM: &str = "challenges.cloudflare.com:443";
 pub const DEFAULT_PASSTHROUGH_WHITELIST: &[&str] = &[
@@ -408,7 +409,7 @@ impl CamouflageConfig {
 
     pub fn websocket_path(&self) -> &str {
         if self.wss_path.is_empty() {
-            "/ws"
+            DEFAULT_WSS_PATH
         } else {
             &self.wss_path
         }
@@ -454,15 +455,28 @@ impl CamouflageConfig {
                 "camouflage.server_names lists {name:?} twice"
             );
         }
+        let mut keys = std::collections::HashSet::new();
+        for entry in &self.peers {
+            anyhow::ensure!(
+                keys.insert(peer_key(&entry.peer)?),
+                "duplicate camouflage.peers key"
+            );
+            anyhow::ensure!(
+                entry.port.is_none_or(|p| (1..=65535).contains(&p)),
+                "invalid camouflage.peers port"
+            );
+            if let Some(name) = &entry.server_name {
+                crate::common::destination::validate_name(name)?;
+            }
+            if let Some(host) = &entry.http_host {
+                crate::common::destination::validate_host(host)?;
+            }
+            if let Some(path) = &entry.wss_path {
+                crate::common::destination::validate_path(path)?;
+            }
+        }
         let path = self.websocket_path();
-        anyhow::ensure!(
-            path.starts_with('/')
-                && path != "/"
-                && path.len() <= 256
-                && !path.contains(['?', '#'])
-                && !path.chars().any(|c| c.is_whitespace() || c.is_control()),
-            "camouflage.wss_path must be a non-root absolute URL path without a query, for example /ws or /assets/live"
-        );
+        crate::common::destination::validate_path(path)?;
         anyhow::ensure!(
             self.admission_secret.is_empty() || self.admission_secret.len() >= 16,
             "camouflage.admission_secret must contain at least 16 bytes"
@@ -512,7 +526,7 @@ impl CamouflageConfig {
             "camouflage.website_root must be an existing directory"
         );
         if !self.http_host.is_empty() {
-            self.http_host.parse::<http::uri::Authority>()?;
+            crate::common::destination::validate_host(&self.http_host)?;
         }
         for cidr in &self.trusted_proxy_cidrs {
             cidr.parse::<cidr::IpCidr>()?;

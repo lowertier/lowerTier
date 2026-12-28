@@ -790,6 +790,14 @@ pub static OPTIONS: &[OptionSpec] = &[
         "Reject foreign networks without authorized admission.",
     ),
     opt(
+        "camouflage.peers",
+        Tables,
+        Same,
+        NewConnections,
+        "",
+        "Outbound overrides by peer public key: port, server_name, http_host, wss_path, sni_routing and via_cdn.",
+    ),
+    opt(
         "camouflage.server_names",
         StrList,
         Same,
@@ -856,8 +864,8 @@ pub static OPTIONS: &[OptionSpec] = &[
         Str,
         Same,
         NewConnections,
-        "/ws",
-        "WebSocket path.",
+        "/lowertier-transport",
+        "Local WebSocket request path advertised to peers.",
     ),
     opt(
         "camouflage.http_host",
@@ -865,7 +873,7 @@ pub static OPTIONS: &[OptionSpec] = &[
         Same,
         NewConnections,
         "",
-        "HTTP authority for H2 and WSS.",
+        "HTTP authority advertised for HTTP/3, HTTP/2 and WSS.",
     ),
     opt(
         "camouflage.trusted_proxy_cidrs",
@@ -1146,6 +1154,18 @@ pub static OPTIONS: &[OptionSpec] = &[
 
 /// Field names inside arrays of tables, as (public, internal).
 const TABLE_FIELDS: &[(&str, &[(&str, &str)])] = &[
+    (
+        "camouflage.peers",
+        &[
+            ("peer", "peer"),
+            ("port", "port"),
+            ("server_name", "server_name"),
+            ("http_host", "http_host"),
+            ("wss_path", "wss_path"),
+            ("sni_routing", "sni_routing"),
+            ("via_cdn", "via_cdn"),
+        ],
+    ),
     ("peer", &[("uri", "uri"), ("public_key", "peer_public_key")]),
     (
         "export",

@@ -1753,9 +1753,11 @@ impl TomlConfigLoader {
             .chain(config.mapped_listeners.iter().flatten())
         {
             ensure_transport_protocol_enabled(&flags, listener.scheme())?;
+            crate::common::destination::Destination::parse(listener)?;
         }
         for peer in config.peer.iter().flatten() {
             ensure_transport_protocol_enabled(&flags, peer.uri.scheme())?;
+            crate::common::destination::Destination::parse(&peer.uri)?;
         }
         config.flags = flags;
         config.secure_mode = config

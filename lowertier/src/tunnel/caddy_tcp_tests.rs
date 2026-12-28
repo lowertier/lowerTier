@@ -220,16 +220,23 @@ https://web.invalid:{web_port}, https://{HOST}:{web_port} {{
                     let client = match protocol {
                         0 => {
                             let mut connector = TcpTunnelConnector::new(
-                                format!("h2://{public}?lanes={lane_count}").parse().unwrap(),
+                                format!(
+                                    "h2://{public}?sni={HOST}&sni_routing=1&lanes={lane_count}"
+                                )
+                                .parse()
+                                .unwrap(),
                             );
                             connector.set_flags(flags.clone());
                             connector.connect().await.unwrap()
                         }
                         _ => {
                             let mut connector = WsTunnelConnector::new(
-                                format!("wss://{HOST}:{}/ws?lanes={lane_count}", public.port())
-                                    .parse()
-                                    .unwrap(),
+                                format!(
+                                    "wss://{HOST}:{}/lowertier-transport?lanes={lane_count}",
+                                    public.port()
+                                )
+                                .parse()
+                                .unwrap(),
                             );
                             connector.set_flags(flags.clone());
                             connector.set_resolved_addr(public);

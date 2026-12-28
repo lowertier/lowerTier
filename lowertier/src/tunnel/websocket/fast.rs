@@ -1219,7 +1219,7 @@ mod tests {
         });
 
         let (ws_client, _resp) = ClientBuilder::new()
-            .uri("ws://localhost/ws")
+            .uri("ws://localhost/lowertier-transport")
             .unwrap()
             .connect_on(client_io)
             .await

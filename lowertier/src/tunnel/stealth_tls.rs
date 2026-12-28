@@ -369,21 +369,10 @@ pub(crate) fn url_dns_host(url: &url::Url) -> Option<&str> {
         .filter(|host| !host.is_empty() && host.parse::<std::net::IpAddr>().is_err())
 }
 
-/// The TLS server name for a connection to `remote`: one of the configured names, chosen per
-/// destination, or the host of the peer URI.
-pub fn client_server_name(
-    flags: &Flags,
-    url: &url::Url,
-    remote: std::net::IpAddr,
-) -> Result<ServerName<'static>, TunnelError> {
-    let config = flags.camouflage_config();
-    let name = match config.server_name_for(remote) {
-        Some(name) => name.to_owned(),
-        None => url_dns_host(url).map(str::to_string).unwrap_or_else(|| {
-            crate::common::control_config::DEFAULT_CAMOUFLAGE_SERVER_NAME.to_string()
-        }),
-    };
-    ServerName::try_from(name).map_err(|_| TunnelError::InvalidProtocol("Invalid SNI".to_string()))
+/// Resolve SNI from the destination, independently of the local TLS listener.
+pub(crate) fn client_server_name(url: &url::Url) -> Result<ServerName<'static>, TunnelError> {
+    ServerName::try_from(crate::common::destination::Destination::parse(url)?.name)
+        .map_err(|_| TunnelError::InvalidProtocol("Invalid SNI".to_string()))
 }
 
 use crate::common::global_ctx::ArcGlobalCtx;
@@ -623,27 +612,26 @@ mod tests {
 
     #[test]
     fn client_server_name_defaults_to_cloudflare_for_ip_targets() {
-        let mut flags = crate::common::config::gen_default_flags();
         let ip_url: url::Url = "https://127.0.0.1:443".parse().unwrap();
         let h2_ip_url: url::Url = "h2://127.0.0.1:443".parse().unwrap();
         let quic_ip_url: url::Url = "quic://127.0.0.1:443".parse().unwrap();
         let host_url: url::Url = "wss://edge.example.test:443".parse().unwrap();
-        let ip: std::net::IpAddr = "127.0.0.1".parse().unwrap();
 
         for target in [&ip_url, &h2_ip_url, &quic_ip_url] {
             assert_eq!(
-                super::client_server_name(&flags, target, ip).unwrap(),
+                super::client_server_name(target).unwrap(),
                 rustls::pki_types::ServerName::try_from("challenges.cloudflare.com").unwrap()
             );
         }
         assert_eq!(
-            super::client_server_name(&flags, &host_url, ip).unwrap(),
-            rustls::pki_types::ServerName::try_from("edge.example.test").unwrap()
+            super::client_server_name(&host_url).unwrap(),
+            rustls::pki_types::ServerName::try_from("challenges.cloudflare.com").unwrap()
         );
 
-        flags.camouflage_config_mut().server_names = vec!["custom.example.test".to_owned()];
+        let mut ip_url = ip_url;
+        ip_url.set_query(Some("sni=custom.example.test"));
         assert_eq!(
-            super::client_server_name(&flags, &ip_url, ip).unwrap(),
+            super::client_server_name(&ip_url).unwrap(),
             rustls::pki_types::ServerName::try_from("custom.example.test").unwrap()
         );
     }

@@ -733,14 +733,14 @@ mod tests {
                 let running = server_peer.get_global_ctx().get_running_listeners();
                 let has_all_v6 = [
                     format!("h2://[::]:{h2_port}"),
-                    format!("wss://[::]:{wss_port}/ws"),
+                    format!("wss://[::]:{wss_port}/lowertier-transport"),
                     format!("quic://[::]:{quic_port}"),
                 ]
                 .iter()
                 .all(|expected| running.iter().any(|url| url.as_str() == expected));
                 let has_all_v4 = [
                     format!("h2://0.0.0.0:{h2_port}"),
-                    format!("wss://0.0.0.0:{wss_port}/ws"),
+                    format!("wss://0.0.0.0:{wss_port}/lowertier-transport"),
                     format!("quic://0.0.0.0:{quic_port}"),
                 ]
                 .iter()

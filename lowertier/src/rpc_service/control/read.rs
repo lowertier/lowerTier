@@ -310,15 +310,24 @@ impl ControlPlaneService {
                     .or_else(|| peer.conns.first());
                 let route = routes.get(&peer.peer_id).cloned();
                 let nat = route.as_ref().and_then(|route| route.stun_info.as_ref());
+                let peer_key = selected
+                    .map(|conn| conn.noise_remote_static_pubkey.clone())
+                    .or_else(|| {
+                        identities
+                            .lookup(peer.peer_id)
+                            .map(|identity| identity.noise_static_pubkey.to_vec())
+                    })
+                    .unwrap_or_default();
                 PeerSnapshot {
-                    peer_key: selected
-                        .map(|conn| conn.noise_remote_static_pubkey.clone())
-                        .or_else(|| {
-                            identities
-                                .lookup(peer.peer_id)
-                                .map(|identity| identity.noise_static_pubkey.to_vec())
-                        })
+                    advertised_listeners: peers
+                        .get_global_ctx()
+                        .peer_listeners
+                        .lock()
+                        .unwrap()
+                        .get(&peer_key)
+                        .cloned()
                         .unwrap_or_default(),
+                    peer_key,
                     peer_id: peer.peer_id,
                     rtt_us: selected
                         .and_then(|conn| conn.stats.as_ref())

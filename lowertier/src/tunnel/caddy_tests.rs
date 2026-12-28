@@ -236,15 +236,15 @@ https://web.invalid:{web_port}, https://{HOST}:{web_port} {{
             for protocol in 0..3 {
                 for _ in 0..4 {
                     let client = match protocol {
-                        0 => QuicTunnelConnector::new(format!("quic://{public}").parse().unwrap(), contexts[0].clone())
+                        0 => QuicTunnelConnector::new(format!("quic://{public}?sni={HOST}&sni_routing={sni_passthrough}").parse().unwrap(), contexts[0].clone())
                             .connect().await.unwrap(),
                         1 => {
-                            let mut connector = TcpTunnelConnector::new(format!("h2://{public}").parse().unwrap());
+                            let mut connector = TcpTunnelConnector::new(format!("h2://{public}?sni={HOST}&sni_routing={sni_passthrough}").parse().unwrap());
                             connector.set_flags(flags.clone());
                             connector.connect().await.unwrap()
                         }
                         _ => {
-                            let mut connector = WsTunnelConnector::new(format!("wss://{HOST}:{}/ws", public.port()).parse().unwrap());
+                            let mut connector = WsTunnelConnector::new(format!("wss://{HOST}:{}/lowertier-transport", public.port()).parse().unwrap());
                             connector.set_flags(flags.clone());
                             connector.set_resolved_addr(public);
                             connector.connect().await.unwrap()

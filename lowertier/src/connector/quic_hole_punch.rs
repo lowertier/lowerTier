@@ -363,6 +363,8 @@ impl PunchServer {
         .await?;
         let local = socket.local_addr()?;
         let mut connector = QuicTunnelConnector::from_punched_socket(socket, remote, ctx.clone());
+        let profile = super::punch_profile(&self.peer_mgr, peer, response.profile)?;
+        connector.set_punch_profile(&profile)?;
         let tunnel = super::retry::retain_attempts(connector.connect().await?, attempts);
         self.peer_mgr.add_punched_tunnel(tunnel, peer, true).await?;
         tracing::info!(peer, ?local, ?remote, "QUIC hole punch connected");
@@ -478,6 +480,13 @@ impl QuicHolePunchRpc for PunchServer {
             }
         });
         Ok(QuicPunchResponse {
+            profile: Some(
+                self.peer_mgr
+                    .get_global_ctx()
+                    .flags_arc()
+                    .camouflage_config()
+                    .punch_profile(),
+            ),
             candidates: mapped.into_iter().map(Into::into).collect(),
             variable_mapping,
         })

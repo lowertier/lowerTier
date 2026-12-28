@@ -1272,17 +1272,18 @@ async fn connect_inner(
     }
     let local_addr = stream.local_addr()?;
     let peer_addr = stream.peer_addr()?;
+    let destination = crate::common::destination::Destination::parse(&url)?;
     if !punched
-        && !flags.camouflage_config().sni_routing
+        && !destination.sni_routing
         && let Some(secret) = routing_secret(flags)
     {
         let marker = routing_cid_bytes(&secret, std::time::SystemTime::now());
         stream.write_all(&tcp_routing_record(&marker)).await?;
     }
-    let server_name = stealth_tls::client_server_name(flags, &url, peer_addr.ip())?;
+    let server_name = stealth_tls::client_server_name(&url)?;
     let stream = super::tcp_socket::prepare(stream);
     let budget = stream.send_budget();
-    let verify_certificate = !punched && !stealth_tls::skip_server_verification(flags);
+    let verify_certificate = destination.webpki;
     let tls = super::browser_tls::connect(
         stream,
         &server_name.to_str(),
@@ -1338,18 +1339,7 @@ async fn connect_inner(
         .await
         .map_err(|error| TunnelError::InternalError(format!("HTTP/2 client ready: {error}")))?;
     let bearer = ConnectIpAdmission::from_flags(flags).map(|admission| admission.current_token());
-    let default_host;
-    let http_host = if !flags.camouflage_config().http_host.is_empty() {
-        flags.camouflage_config().http_host.as_str()
-    } else if stealth_tls::url_dns_host(&url).is_none() {
-        default_host = flags
-            .camouflage_config()
-            .effective_server_name_for(peer_addr.ip());
-        default_host
-    } else {
-        ""
-    };
-    let request = connect_ip_request(&url, bearer.as_deref(), http_host)?;
+    let request = connect_ip_request(&url, bearer.as_deref(), &destination.host)?;
     let (response, send) = h2
         .send_request(request, false)
         .map_err(|error| TunnelError::InternalError(format!("HTTP/2 CONNECT: {error}")))?;

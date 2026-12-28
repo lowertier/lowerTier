@@ -16,7 +16,10 @@ use dashmap::DashMap;
 
 use super::{
     PeerId,
-    config::{ConfigLoader, Flags, InterfaceAdapter, process_secure_mode_cfg, validate_flags},
+    config::{
+        ConfigLoader, Flags, InterfaceAdapter, process_secure_mode_cfg,
+        validate_flags_with_network_secret,
+    },
     netns::NetNS,
     network::IPCollector,
     stun::{StunInfoCollector, StunInfoCollectorTrait},
@@ -509,6 +512,9 @@ pub struct GlobalCtx {
     stun_info_collection: Mutex<Arc<dyn StunInfoCollectorTrait>>,
 
     running_listeners: Mutex<Vec<url::Url>>,
+    pub(crate) peer_listeners: Mutex<std::collections::HashMap<Vec<u8>, Vec<String>>>,
+    #[cfg(test)]
+    pub(crate) sealed_transit: std::sync::atomic::AtomicUsize,
     discovery_listeners: Mutex<HashMap<(SocketAddr, String), Vec<url::Url>>>,
     discovery_sources: Mutex<
         HashMap<
@@ -831,7 +837,14 @@ impl GlobalCtx {
         }
 
         let flags = config_fs.get_flags();
-        validate_flags(&flags).expect("configuration flags must be valid");
+        validate_flags_with_network_secret(
+            &flags,
+            network
+                .network_secret
+                .as_ref()
+                .is_some_and(|s| !s.is_empty()),
+        )
+        .expect("configuration flags must be valid");
         let underlay_policy = Arc::new(ArcSwap::new(Arc::new(
             UnderlayPolicy::with_rules(
                 &flags.underlay_interfaces,
@@ -938,6 +951,9 @@ impl GlobalCtx {
             stun_info_collection: Mutex::new(stun_info_collector),
 
             running_listeners: Mutex::new(Vec::new()),
+            peer_listeners: Default::default(),
+            #[cfg(test)]
+            sealed_transit: Default::default(),
             discovery_listeners: Mutex::new(HashMap::new()),
             discovery_sources: Mutex::new(HashMap::new()),
             discovery_observations: Mutex::new(Vec::new()),
@@ -1416,6 +1432,28 @@ impl GlobalCtx {
         self.running_listeners.lock().unwrap().clone()
     }
 
+    // An implicit WSS listener path follows live changes. Explicit endpoint
+    // paths remain fixed, including on the IPv6 companion listener.
+    pub(crate) fn public_running_listeners(&self) -> Vec<url::Url> {
+        let flags = self.flags_arc();
+        let configured = self.config.get_listener_uris();
+        self.get_running_listeners()
+            .into_iter()
+            .filter_map(|mut url| {
+                if url.scheme() == "wss" && configured.iter().any(|listener| {
+                    listener.scheme() == "wss" && listener.path() == "/"
+                        && (listener.port() == Some(0)
+                            || listener.port_or_known_default() == url.port_or_known_default())
+                        && (listener.host() == url.host()
+                            || matches!(listener.host_str(), Some("0.0.0.0" | "[::]")))
+                }) {
+                    url.set_path(flags.camouflage_config().websocket_path());
+                }
+                flags.camouflage_config().advertise(url)
+            })
+            .collect()
+    }
+
     pub fn add_running_listener(&self, url: url::Url) {
         let mut l = self.running_listeners.lock().unwrap();
         if !l.contains(&url) {
@@ -1547,21 +1585,25 @@ impl GlobalCtx {
 
     pub fn set_flags(&self, flags: Flags) {
         let secure_mode = self.config.get_secure_mode();
-        if let Err(error) = validate_flags(&flags)
-            .and_then(|_| {
-                flags.relay_config().validate_local_key(
-                    secure_mode
-                        .as_ref()
-                        .and_then(|mode| mode.local_public_key.as_deref()),
-                )
-            })
-            .and_then(|_| {
-                super::control_config::validate_camouflage_listeners(
-                    &flags,
-                    self.config.get_listeners().as_deref().unwrap_or_default(),
-                )
-            })
-        {
+        if let Err(error) = validate_flags_with_network_secret(
+            &flags,
+            self.get_network_identity()
+                .network_secret
+                .is_some_and(|s| !s.is_empty()),
+        )
+        .and_then(|_| {
+            flags.relay_config().validate_local_key(
+                secure_mode
+                    .as_ref()
+                    .and_then(|mode| mode.local_public_key.as_deref()),
+            )
+        })
+        .and_then(|_| {
+            super::control_config::validate_camouflage_listeners(
+                &flags,
+                self.config.get_listeners().as_deref().unwrap_or_default(),
+            )
+        }) {
             tracing::error!(?error, "rejected invalid runtime flags");
             return;
         }

@@ -234,7 +234,7 @@ message LimitsConfig {
   optional uint32 max_direct_peers = 3;
 }
 message CamouflageConfig {
-  // TLS server names (SNI). A client uses one name per destination; a server accepts all.
+  // Local TLS server names (SNI). The first is advertised.
   repeated string server_names = 1;
   string tls_cert = 2;
   string tls_key = 3;
@@ -246,6 +246,17 @@ message CamouflageConfig {
   string http_host = 9;
   repeated string trusted_proxy_cidrs = 10;
   PassthroughConfig passthrough = 11;
+  repeated PeerCamouflage peers = 12;
+}
+
+message PeerCamouflage {
+  string peer = 1;
+  optional uint32 port = 2;
+  optional string server_name = 3;
+  optional string http_host = 4;
+  optional string wss_path = 5;
+  optional bool sni_routing = 6;
+  optional bool via_cdn = 7;
 }
 
 message RpcDescriptor {

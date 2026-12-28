@@ -8,6 +8,51 @@ use crate::{
 };
 use rand::seq::SliceRandom;
 
+fn destination_key(
+    manager: &crate::peers::peer_manager::PeerManager,
+    peer: crate::common::PeerId,
+) -> Option<Vec<u8>> {
+    let map = manager.get_peer_map();
+    map.get_peer_public_key(peer)
+        .or_else(|| {
+            map.authenticated_route_peer_evidence_from_descriptor(peer)
+                .map(|e| e.noise_static_pubkey)
+        })
+        .filter(|k| k.len() == 32)
+}
+
+// Punch sockets have already negotiated their physical address. Only handshake
+// fields transfer to this path, never a static port or CDN forwarding.
+fn punch_profile(
+    manager: &crate::peers::peer_manager::PeerManager,
+    peer: crate::common::PeerId,
+    profile: Option<crate::proto::peer_rpc::PunchProfile>,
+) -> anyhow::Result<crate::proto::peer_rpc::PunchProfile> {
+    use base64::Engine as _;
+    let mut profile = profile.ok_or_else(|| anyhow::anyhow!("missing rendezvous profile"))?;
+    if let Some(key) = destination_key(manager, peer) {
+        let key = base64::prelude::BASE64_STANDARD.encode(key);
+        let flags = manager.get_global_ctx().flags_arc();
+        if let Some(p) = flags
+            .camouflage_config()
+            .peers
+            .iter()
+            .find(|p| p.peer == key)
+        {
+            if let Some(name) = &p.server_name {
+                profile.server_name.clone_from(name);
+            }
+            if let Some(host) = &p.http_host {
+                profile.http_host.clone_from(host);
+            }
+            if let Some(path) = &p.wss_path {
+                profile.wss_path.clone_from(path);
+            }
+        }
+    }
+    Ok(profile)
+}
+
 pub mod direct;
 pub mod manual;
 pub(crate) mod mesh_seeds;

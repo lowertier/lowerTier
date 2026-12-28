@@ -755,10 +755,38 @@ impl DirectConnectorManagerData {
             let ip_list = rpc_stub
                 .get_ip_list(BaseController::default(), GetIpListRequest {})
                 .await;
-            let ip_list = handle_rpc_result(ip_list, dst_peer_id, &self.peer_black_list)
+            let mut ip_list = handle_rpc_result(ip_list, dst_peer_id, &self.peer_black_list)
                 .with_context(|| format!("get ip list from peer {}", dst_peer_id))?;
 
-            tracing::info!(ip_list = ?ip_list, dst_peer_id = ?dst_peer_id, "got ip list");
+            // Resolve by authenticated identity, never by a hostname or a recycled peer ID.
+            let key = super::destination_key(&self.peer_manager, dst_peer_id);
+            let mut urls = std::mem::take(&mut ip_list.listeners)
+                .into_iter()
+                .map(Into::<url::Url>::into)
+                .filter_map(crate::common::destination::public_url)
+                .collect::<Vec<_>>();
+            if let Some(key) = key {
+                use base64::Engine as _;
+                let encoded = base64::prelude::BASE64_STANDARD.encode(&key);
+                let mut cache = self.global_ctx.peer_listeners.lock().unwrap();
+                if cache.len() >= 512 && !cache.contains_key(&key) {
+                    cache.clear();
+                }
+                cache.insert(
+                    key,
+                    urls.iter()
+                        .filter(|u| u.as_str().len() <= 2048)
+                        .take(24)
+                        .map(ToString::to_string)
+                        .collect(),
+                );
+                drop(cache);
+                let flags = self.global_ctx.flags_arc();
+                for url in &mut urls {
+                    flags.camouflage_config().override_url(url, &encoded);
+                }
+            }
+            ip_list.listeners = urls.into_iter().map(Into::into).collect();
             if let Some(mesh_seeds) = &self.mesh_seeds {
                 mesh_seeds.record_peer_ip_list(&ip_list);
             }

@@ -172,7 +172,6 @@ fn url_host_ip(url: &url::Url) -> Option<IpAddr> {
 /// are ever cached or dialed — preventing private LAN leakage on roaming devices.
 pub(crate) fn sanitize_camouflaged_public_url(
     raw: &url::Url,
-    flags: &crate::common::config::Flags,
     policy: &UnderlayPolicy,
 ) -> Option<url::Url> {
     let scheme = raw.scheme();
@@ -203,15 +202,9 @@ pub(crate) fn sanitize_camouflaged_public_url(
     } else {
         return None;
     }
-    let mut normalized = raw.clone();
-    let _ = normalized.set_username("");
-    let _ = normalized.set_password(None);
-    normalized.set_fragment(None);
+    let mut normalized = crate::common::destination::public_url(raw.clone())?;
     let _ = normalized.set_port(Some(port));
-    if scheme != "wss" {
-        normalized.set_path("");
-    }
-    Some(crate::tunnel::websocket::effective_wss_url(normalized, flags))
+    Some(crate::tunnel::websocket::effective_wss_url(normalized))
 }
 
 /// Extract public-IP camouflaged peer endpoints from an authenticated mesh peer's
@@ -222,7 +215,6 @@ pub(crate) fn extract_public_seeds_from_ip_list(
     ip_list: &GetIpListResponse,
     global_ctx: &ArcGlobalCtx,
 ) -> Vec<(url::Url, SeedTier)> {
-    let flags = global_ctx.flags_arc();
     let policy = global_ctx.get_underlay_policy();
     let mut out: BTreeMap<url::Url, SeedTier> = BTreeMap::new();
     let mut record = |url: url::Url, tier: SeedTier| {
@@ -282,8 +274,7 @@ pub(crate) fn extract_public_seeds_from_ip_list(
                 {
                     let mut candidate = listener.clone();
                     if candidate.set_host(Some(&pub_v4.to_string())).is_ok()
-                        && let Some(clean) =
-                            sanitize_camouflaged_public_url(&candidate, &flags, &policy)
+                        && let Some(clean) = sanitize_camouflaged_public_url(&candidate, &policy)
                     {
                         record(clean, tier);
                     }
@@ -297,15 +288,14 @@ pub(crate) fn extract_public_seeds_from_ip_list(
                 {
                     let mut candidate = listener.clone();
                     if candidate.set_host(Some(&format!("[{pub_v6}]"))).is_ok()
-                        && let Some(clean) =
-                            sanitize_camouflaged_public_url(&candidate, &flags, &policy)
+                        && let Some(clean) = sanitize_camouflaged_public_url(&candidate, &policy)
                     {
                         record(clean, tier);
                     }
                 }
             }
             _ => {
-                if let Some(clean) = sanitize_camouflaged_public_url(&listener, &flags, &policy) {
+                if let Some(clean) = sanitize_camouflaged_public_url(&listener, &policy) {
                     record(clean, SeedTier::DirectInterface);
                 }
             }
@@ -344,7 +334,6 @@ impl MeshSeedCache {
             return;
         };
         let now = unix_now_secs();
-        let flags = self.global_ctx.flags_arc();
         let policy = self.global_ctx.get_underlay_policy();
         let mut state = self.state.lock();
         for entry in file.seeds {
@@ -354,7 +343,7 @@ impl MeshSeedCache {
             let Ok(parsed) = url::Url::parse(&entry.url) else {
                 continue;
             };
-            let Some(clean) = sanitize_camouflaged_public_url(&parsed, &flags, &policy) else {
+            let Some(clean) = sanitize_camouflaged_public_url(&parsed, &policy) else {
                 continue;
             };
             if let Some(IpAddr::V6(ip)) = url_host_ip(&clean)
@@ -396,13 +385,12 @@ impl MeshSeedCache {
         &self,
         urls: impl IntoIterator<Item = (url::Url, SeedTier)>,
     ) {
-        let flags = self.global_ctx.flags_arc();
         let policy = self.global_ctx.get_underlay_policy();
         let now = unix_now_secs();
         let mut dirty_any = false;
         let mut state = self.state.lock();
         for (raw, tier) in urls {
-            let Some(clean) = sanitize_camouflaged_public_url(&raw, &flags, &policy) else {
+            let Some(clean) = sanitize_camouflaged_public_url(&raw, &policy) else {
                 continue;
             };
             if let Some(IpAddr::V6(ip)) = url_host_ip(&clean)
@@ -493,7 +481,7 @@ impl MeshSeedCache {
                     if !transport_protocol_enabled(&flags, parsed.scheme()) {
                         return None;
                     }
-                    let clean = sanitize_camouflaged_public_url(&parsed, &flags, &policy)?;
+                    let clean = sanitize_camouflaged_public_url(&parsed, &policy)?;
                     let proto_rank = if clean.scheme() == preferred {
                         0
                     } else {
@@ -701,9 +689,15 @@ mod tests {
             listeners: vec![
                 url::Url::parse("quic://0.0.0.0:11010").unwrap().into(),
                 url::Url::parse("h2://0.0.0.0:11010").unwrap().into(),
-                url::Url::parse("wss://0.0.0.0:443/ws").unwrap().into(),
+                url::Url::parse(
+                    "wss://0.0.0.0:443/lowertier-transport?sni=challenges.cloudflare.com&via=cdn",
+                )
+                .unwrap()
+                .into(),
                 url::Url::parse("quic://127.0.0.1:11010").unwrap().into(),
-                url::Url::parse("ring://198.51.100.10:11010").unwrap().into(),
+                url::Url::parse("ring://198.51.100.10:11010")
+                    .unwrap()
+                    .into(),
                 url::Url::parse("quic://192.168.1.20:11010").unwrap().into(),
             ],
             ..Default::default()
@@ -718,7 +712,7 @@ mod tests {
             vec![
                 "h2://198.51.100.10:11010",
                 "quic://198.51.100.10:11010",
-                "wss://198.51.100.10/ws",
+                "wss://198.51.100.10/lowertier-transport?sni=challenges.cloudflare.com&via=cdn",
             ]
         );
     }

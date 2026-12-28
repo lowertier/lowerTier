@@ -78,6 +78,7 @@ message PeerSnapshot {
   optional bool end_to_end_session_ready = 15;
   // Local routing attestation, distinct from transport/session authentication.
   optional peer_rpc.SecureAuthLevel routing_authority_auth = 16;
+  repeated string advertised_listeners = 17;
 }
 message ListPeersRequest { RequestMeta meta = 1; Page page = 2; }
 message ListPeersResponse {

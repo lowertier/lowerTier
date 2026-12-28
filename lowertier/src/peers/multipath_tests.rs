@@ -887,3 +887,93 @@ async fn cold_start_strict_multipath_queues_and_delivers_zero_drops() {
     .await
     .unwrap();
 }
+
+#[tokio::test]
+async fn heterogeneous_wss_hops_forward_only_sealed_ip() {
+    use crate::peers::peer_rpc_service::DirectConnectorManagerRpcServer;
+    use crate::proto::{
+        peer_rpc::{DirectConnectorRpc, GetIpListRequest},
+        rpc_types::controller::BaseController,
+    };
+    timeout(Duration::from_secs(30), async {
+        let a = TestNode::new("wss-hop", "10.44.0.1", true, false).await;
+        let relay = TestNode::new("wss-hop", "10.44.0.2", true, false).await;
+        let mut b = TestNode::new("wss-hop", "10.44.0.3", true, false).await;
+        let mut listeners = Vec::new();
+        for (client, dst, name, path) in [
+            (&a, &relay, "relay.invalid", "/relay"),
+            (&relay, &b, "destination.invalid", "/destination"),
+        ] {
+            let ctx = dst.mgr.get_global_ctx();
+            let mut flags = ctx.get_flags();
+            let c = flags.camouflage_config_mut();
+            c.server_names = vec![name.into()];
+            c.wss_path = path.into();
+            c.http_host = name.into();
+            c.set_decoy_upstream("127.0.0.1:9".into());
+            ctx.set_flags(flags);
+            let mut listener = WsTunnelListener::new("wss://127.0.0.1:0".parse().unwrap());
+            listener.set_global_ctx(&ctx);
+            listener.listen().await.unwrap();
+            ctx.add_running_listener(listener.local_url());
+            let list = DirectConnectorManagerRpcServer::new(ctx)
+                .get_ip_list(BaseController::default(), GetIpListRequest {})
+                .await
+                .unwrap();
+            let url: url::Url = list
+                .listeners
+                .into_iter()
+                .map(Into::<url::Url>::into)
+                .find(|u| u.scheme() == "wss")
+                .unwrap();
+            assert_eq!(url.path(), path);
+            assert_eq!(url.port(), listener.local_url().port());
+            assert_eq!(
+                crate::common::destination::Destination::parse(&url)
+                    .unwrap()
+                    .name,
+                name
+            );
+            let mut connector = crate::connector::create_connector_by_url(
+                url.as_str(),
+                &client.mgr.get_global_ctx(),
+                IpVersion::Both,
+            )
+            .await
+            .unwrap();
+            let (left, right) = tokio::join!(connector.connect(), listener.accept());
+            let (l, r) = tokio::join!(
+                client.mgr.add_client_tunnel(left.unwrap(), true),
+                dst.mgr.add_tunnel_as_server(right.unwrap(), true)
+            );
+            l.unwrap();
+            r.unwrap();
+            listeners.push(listener);
+        }
+        assert_ne!(
+            listeners[0].local_url().port(),
+            listeners[1].local_url().port()
+        );
+        wait_route_appear(a.mgr.clone(), b.mgr.clone())
+            .await
+            .unwrap();
+        wait_route_appear(b.mgr.clone(), a.mgr.clone())
+            .await
+            .unwrap();
+        assert!(!a.mgr.get_peer_map().has_peer(b.peer_id()));
+        warmup_e2e_session(&a, &mut b).await;
+        assert!(a.mgr.get_relay_peer_map().has_session(b.peer_id()));
+        assert!(b.mgr.get_relay_peer_map().has_session(a.peer_id()));
+        assert!(
+            relay
+                .mgr
+                .get_global_ctx()
+                .sealed_transit
+                .load(std::sync::atomic::Ordering::Relaxed)
+                > 0
+        );
+        assert!(relay.forwarded_packets() > 0);
+    })
+    .await
+    .unwrap();
+}

@@ -526,11 +526,17 @@ mod tests {
             let mut listener = TcpTunnelListener::new("h2://127.0.0.1:0".parse().unwrap());
             listener.set_flags(flags.clone());
             listener.listen().await.unwrap();
-            let listener_addr = listener.local_url();
+            let listener_addr = flags
+                .camouflage_config()
+                .advertise(listener.local_url())
+                .unwrap();
             let server = tokio::spawn(async move { listener.accept().await.unwrap() });
 
             let mut connector = TcpTunnelConnector::new(listener_addr);
-            connector.set_flags(flags.clone());
+            let mut client_flags = crate::common::config::gen_default_flags();
+            client_flags.camouflage_config_mut().admission_secret =
+                flags.camouflage_config().admission_secret.clone();
+            connector.set_flags(client_flags);
             let client = connector.connect().await.unwrap();
             let server = server.await.unwrap();
 

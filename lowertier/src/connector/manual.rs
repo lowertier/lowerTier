@@ -73,8 +73,8 @@ impl ManualConnectorManager {
                 tracing::debug!(%url, ?error, "bootstrap connector was already absent");
             }
         }
-        for url in new_urls.difference(&old_urls) {
-            self.add_connector_by_url_with_flags((*url).clone(), &flags);
+        for peer in &new_peers {
+            self.register_configured(peer.uri.clone(), &flags, peer.peer_public_key.as_deref());
         }
     }
 
@@ -239,10 +239,7 @@ impl ManualConnectorManager {
     /// Existing alternatives for the same seed remain registered.
     /// Retries build connectors from current flags.
     pub fn add_single_connector_by_url(&self, seed: url::Url) {
-        let member = crate::tunnel::websocket::effective_wss_url(
-            seed.clone(),
-            &self.data.global_ctx.get_flags(),
-        );
+        let member = crate::tunnel::websocket::effective_wss_url(seed.clone());
         let mut seeds = self.data.seeds.lock().unwrap();
         seeds.entry(seed).or_default().insert(member.clone());
         if !self.data.reconnecting.contains(&member) {
@@ -262,7 +259,24 @@ impl ManualConnectorManager {
         url: url::Url,
         flags: &crate::common::config::Flags,
     ) {
-        let seed = crate::tunnel::websocket::effective_wss_url(url.clone(), flags);
+        let peers = self.data.global_ctx.config.get_peers();
+        let key = peers
+            .iter()
+            .find(|p| p.uri == url)
+            .and_then(|p| p.peer_public_key.as_deref());
+        self.register_configured(url, flags, key);
+    }
+    fn register_configured(
+        &self,
+        url: url::Url,
+        flags: &crate::common::config::Flags,
+        key: Option<&str>,
+    ) {
+        let mut target = url.clone();
+        if let Some(key) = key {
+            flags.camouflage_config().override_url(&mut target, key);
+        }
+        let seed = crate::tunnel::websocket::effective_wss_url(target);
         let mut members = BTreeSet::new();
         members.insert(seed.clone());
         use crate::tunnel::IpScheme;
@@ -309,9 +323,10 @@ impl ManualConnectorManager {
                         alternate.query_pairs_mut().extend_pairs(query);
                     }
                 }
-                members.insert(crate::tunnel::websocket::effective_wss_url(
-                    alternate, flags,
-                ));
+                if let Some(key) = key {
+                    flags.camouflage_config().override_url(&mut alternate, key);
+                }
+                members.insert(crate::tunnel::websocket::effective_wss_url(alternate));
             }
         }
         self.register_seed(url, members);
@@ -350,8 +365,7 @@ impl ManualConnectorManager {
         let removed = if let Some(members) = seeds.remove(&url) {
             members
         } else {
-            let url =
-                crate::tunnel::websocket::effective_wss_url(url, &self.data.global_ctx.get_flags());
+            let url = crate::tunnel::websocket::effective_wss_url(url);
             if !seeds.values().any(|members| members.contains(&url)) {
                 return Err(Error::NotFound);
             }
@@ -764,7 +778,7 @@ mod tests {
         let context = peer.get_global_ctx();
         let wss: url::Url = "wss://127.0.0.1:443".parse().unwrap();
         let h2: url::Url = "h2://127.0.0.1:443".parse().unwrap();
-        let old_target: url::Url = "wss://127.0.0.1:443/old".parse().unwrap();
+        let old_target: url::Url = "wss://127.0.0.1:443/lowertier-transport".parse().unwrap();
         let new_target: url::Url = "wss://127.0.0.1:443/new".parse().unwrap();
         let pin = context
             .config
@@ -948,10 +962,10 @@ mod tests {
 
         timeout(Duration::from_secs(20), async {
             for (configured, explicit, expected) in [
-                ("", "", "/ws"),
-                ("/vpn", "", "/vpn"),
+                ("", "", "/lowertier-transport"),
+                ("/vpn", "", "/lowertier-transport"),
                 ("/vpn", "/custom", "/custom"),
-                ("/vpn", "/", "/vpn"),
+                ("/vpn", "/", "/lowertier-transport"),
             ] {
                 let client =
                     create_mock_peer_manager_secure("wss-path".into(), "secret".into()).await;
@@ -969,6 +983,7 @@ mod tests {
                         .parse()
                         .unwrap(),
                 );
+                flags.camouflage_config_mut().wss_path = expected.into();
                 listener.set_flags(flags.clone());
                 listener.listen().await.unwrap();
                 let original: url::Url = format!(
@@ -1030,8 +1045,15 @@ mod tests {
                 .sync_configuration(&[], &candidate);
             let listed = instance.get_conn_manager().list_connectors().await;
             assert_eq!(listed.len(), 1);
-            assert!(listed.iter().any(|connector| connector.url
-                == Some("wss://127.0.0.1:9/vpn".parse::<url::Url>().unwrap().into())));
+            assert!(listed.iter().any(|connector| {
+                connector.url
+                    == Some(
+                        "wss://127.0.0.1:9/lowertier-transport"
+                            .parse::<url::Url>()
+                            .unwrap()
+                            .into(),
+                    )
+            }));
             instance.clear_resources().await;
         })
         .await

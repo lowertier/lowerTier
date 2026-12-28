@@ -73,13 +73,15 @@ impl DirectConnectorRpc for DirectConnectorManagerRpcServer {
         _: GetIpListRequest,
     ) -> rpc_types::error::Result<GetIpListResponse> {
         let mut ret = self.global_ctx.get_ip_collector().collect_ip_addrs().await;
+        let flags = self.global_ctx.flags_arc();
         ret.listeners = self
             .global_ctx
             .config
             .get_mapped_listeners()
             .into_iter()
-            .chain(self.global_ctx.get_running_listeners())
             .chain(self.global_ctx.get_discovery_listeners())
+            .filter_map(|url| flags.camouflage_config().advertise(url))
+            .chain(self.global_ctx.public_running_listeners())
             .map(Into::into)
             .collect();
         remove_lowertier_managed_ipv6s(&mut ret, &self.global_ctx);

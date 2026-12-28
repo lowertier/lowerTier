@@ -162,6 +162,8 @@ uri = "quic://192.0.2.10:11012"
 public_key = "<base64 X25519 public key>"   # optional pin
 ```
 
+The local `[camouflage]` section describes incoming connections. Its default WSS endpoint is `/lowertier-transport`. Outbound connections use the remote listener advertisement or an explicit bootstrap URI. Optional `[[camouflage.peers]]` entries select overrides by public key for the next connection. [Listener and connection settings](camouflage.md#listener-and-connection-settings) describes the URL fields and precedence.
+
 An empty `transport.listen` makes an outbound-only node.
 Listeners bound to `0.0.0.0` automatically add a best-effort IPv6 companion on `[::]` on the same port whenever IPv6 (`tun.ipv6`) is enabled, unless an IPv6 listener for that protocol and port is already listed.
 Port `0` lets the system pick, which suits a node behind NAT: `quic://0.0.0.0:0`.

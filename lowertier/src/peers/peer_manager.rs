@@ -2759,6 +2759,19 @@ impl PeerManager {
                                     continue;
                                 }
                             }
+                            // Ordinary IP/Ethernet transit is opaque to this hop. Foreign
+                            // wrappers and waypoint envelopes have their own authorization.
+                            if packet_type == PacketType::Data as u8
+                                || packet_type == PacketType::Ethernet as u8
+                            {
+                                if !is_encrypted || relay_batch_decrypted {
+                                    continue;
+                                }
+                                #[cfg(test)]
+                                global_ctx
+                                    .sealed_transit
+                                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
                             ret.transit_data = is_relay_data_packet && from_peer_id != my_peer_id;
 
                             let Some(header) = ret.mut_peer_manager_header() else {
@@ -6650,7 +6663,7 @@ impl PeerManager {
             inst_id: self.global_ctx.get_id().to_string(),
             listeners: self
                 .global_ctx
-                .get_running_listeners()
+                .public_running_listeners()
                 .iter()
                 .map(|x| x.to_string())
                 .collect(),

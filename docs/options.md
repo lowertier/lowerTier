@@ -157,6 +157,7 @@ Secrets are redacted in all output.
 
 | Option | Type | Default | Applies | What it does |
 | --- | --- | --- | --- | --- |
+| `camouflage.peers` | array of tables |  | new connections | Outbound overrides by peer public key: port, server_name, http_host, wss_path, sni_routing and via_cdn. |
 | `camouflage.server_names` | list of strings |  | new connections; QUIC: instance restart | TLS server names (SNI). Defaults to challenges.cloudflare.com when unset; custom names require a website or decoy upstream. |
 | `camouflage.tls_cert` | path |  | new connections; QUIC: instance restart | TLS certificate file. Set together with tls_key. |
 | `camouflage.tls_key` | path |  | new connections; QUIC: instance restart | TLS private key file. |
@@ -165,8 +166,8 @@ Secrets are redacted in all output.
 | `camouflage.sni_routing` | bool | `false` | new connections; QUIC: instance restart | Classify connections by SNI instead of the admission marker. |
 | `camouflage.decoy_upstream.tcp` | string |  | new connections; QUIC: instance restart | TCP decoy upstream for unauthenticated connections (defaults to challenges.cloudflare.com:443 unless website_root or TLS certs are set). |
 | `camouflage.decoy_upstream.udp` | string |  | new connections; QUIC: instance restart | UDP decoy upstream for unauthenticated connections (defaults to challenges.cloudflare.com:443 unless website_root or TLS certs are set). |
-| `camouflage.wss_path` | string | `/ws` | new connections | WebSocket path. |
-| `camouflage.http_host` | string |  | new connections | HTTP authority for H2 and WSS. |
+| `camouflage.wss_path` | string | `/lowertier-transport` | new connections | Local WebSocket request path advertised to peers. |
+| `camouflage.http_host` | string |  | new connections | HTTP authority advertised for HTTP/3, HTTP/2 and WSS. |
 | `camouflage.trusted_proxy_cidrs` | list of strings |  | new connections | Reverse proxies trusted for client addresses. |
 | `camouflage.passthrough.mode` | `off` \| `whitelist` \| `all` | `off` | new connections | Zero-copy SNI passthrough for real local TLS/QUIC servers on shared ports (e.g. 443): off disables passthrough; whitelist forwards only matching SNI domains; all forwards every non-VPN SNI. |
 | `camouflage.passthrough.tcp` | string |  | new connections | Real local TCP/TLS server address (host:port, e.g. 127.0.0.1:8443) for zero-copy SNI passthrough on H2/WSS listeners. |

@@ -6,10 +6,10 @@ Peers that prove the admission secret reach lowertier. Other visitors can reach 
 ## How it works
 
 Every listener speaks real TLS: QUIC (HTTP/3), HTTP/2, and WSS require matching TLS SNI and enable camouflage across all three transports without falling back to un-camouflaged listeners or built-in pages.
-When `[camouflage]` leaves `server_names`, `website_root`, `tls_cert`/`tls_key`, and `decoy_upstream` unset, peers send `challenges.cloudflare.com` as the SNI and HTTP authority, WSS requires a non-root `camouflage.wss_path` (default `/ws`), nodes reuse `network.secret` for admission and routing markers, and non-loopback listeners forward unauthenticated probes to `challenges.cloudflare.com:443` (or silently reject and drop them if no decoy or `website_root` is available).
+When `[camouflage]` leaves `server_names`, `website_root`, `tls_cert`/`tls_key`, and `decoy_upstream` unset, peers send `challenges.cloudflare.com` as the SNI and HTTP authority, WSS requires a non-root `camouflage.wss_path` (default `/lowertier-transport`), nodes reuse `network.secret` for admission and routing markers, and non-loopback listeners forward unauthenticated probes to `challenges.cloudflare.com:443` (or silently reject and drop them if no decoy or `website_root` is available).
 A peer proves it holds the admission secret before the node treats the connection as lowertier:
 
-- QUIC peers place an HMAC of the secret in the connection ID of their first packet.
+- With marker routing, QUIC peers place an HMAC of the secret in the connection ID of their first packet.
 - HTTP/2 peers send the marker as a tiny TLS record before the ClientHello (unless `camouflage.sni_routing = true`), then an admission token on the CONNECT request.
 - WSS peers send the token in the `Authorization` header of the upgrade request to `camouflage.wss_path`.
 
@@ -17,8 +17,37 @@ The token is an HMAC of the secret over a five-minute window. A connection witho
 the node splices it to `decoy_upstream`, serves `website_root`, or silently rejects and drops it before exposing LowTier, within the probe limits below.
 After admission, Noise authenticates both peers and binds the TLS exporter, so a TLS endpoint in the middle cannot impersonate either one.
 
-With several server names, a client picks one name per destination address and keeps it, so the SNI, HTTP authority, and certificate agree across reconnects.
-Different destinations spread across the list. A server accepts every listed name and selects the matching certificate by SNI.
+## Listener and connection settings
+
+`[camouflage]` describes this node's listeners. A listener accepts its configured server names and advertises the first one unless the advertised URL specifies another. Each authenticated mesh discovery response carries the public transport address, port, WSS request path and relevant routing options. Credentials, filesystem paths, private keys, URL user information and unrelated query parameters are excluded. A WSS request path is public routing information.
+
+A dial uses the destination's settings. A matching `[[camouflage.peers]]` entry overrides individual fields on discovered URLs and on manually configured peers pinned with `public_key`. An explicit bootstrap URI supplies its own values before discovery. Omitted fields retain the destination's values. Ordinary defaults are `challenges.cloudflare.com`, the same HTTP authority, `/lowertier-transport` and marker routing. WSS via a CDN uses the URL hostname for SNI unless specified.
+
+```toml
+[[peer]]
+uri = "quic://192.0.2.10:443?sni=challenges.cloudflare.com"
+
+[[peer]]
+uri = "h2://192.0.2.11:443?sni=challenges.cloudflare.com&host=challenges.cloudflare.com&sni_routing=1"
+
+[[peer]]
+uri = "wss://192.0.2.12:443/custom-path?sni=challenges.cloudflare.com&host=challenges.cloudflare.com&via=cdn"
+
+[[camouflage.peers]]
+peer = "<base64 X25519 public key>"
+port = 443
+server_name = "challenges.cloudflare.com"
+http_host = "challenges.cloudflare.com"
+wss_path = "/custom-path"
+sni_routing = true
+via_cdn = false
+```
+
+The key identifies one peer, independent of its IP address. The optional port applies to every transport for that peer. The path and CDN switch apply only to WSS. Removing a field restores inheritance. The SNI routing flag accepts `true`, `false`, `1` or `0` in URLs. The `webpki=1` parameter requests public certificate validation and is advertised for certificate-backed listeners. CDN connections always validate the outer certificate. Direct peers still authenticate through Noise and bind their transport exporter. Admission material stays out of discovery and must match on both ends.
+
+Authenticated hole punching exchanges the destination handshake settings separately. It keeps the negotiated socket address and port. A CDN or static port override applies to a listener dial, not a punched socket.
+
+On A → R → B, A dials R using R's settings. R dials B using B's settings. R terminates each hop's transport and forwards the sealed inner payload. The end-to-end Noise_IKhfs session belongs to A and B.
 
 This changes what a casual probe sees. It does not make lowertier traffic indistinguishable from browser traffic,
 and using a domain name as the TLS server name does not mean you hold its certificate.
@@ -145,8 +174,8 @@ Set `camouflage.trusted_proxy_cidrs` to the CDN's ranges so the origin sees real
 
 | Option | Use |
 | --- | --- |
-| `camouflage.wss_path` | WebSocket path, default `/ws`. Choose an ordinary-looking path such as `/assets/live` so a web server or CDN can route it to lowertier and serve everything else itself. The server answers an upgrade only on this path with a valid token. A path in the peer URI overrides it. |
-| `camouflage.http_host` | HTTP authority sent on HTTP/2 and WSS. |
+| `camouflage.wss_path` | WebSocket path, default `/lowertier-transport`. Choose an ordinary-looking path such as `/assets/live` so a web server or CDN can route it to lowertier and serve everything else itself. The server answers an upgrade only on this path with a valid token. A path in the peer URI overrides it. |
+| `camouflage.http_host` | HTTP authority advertised for HTTP/3, HTTP/2 and WSS. |
 | `camouflage.sni_routing` | Classify by server name instead of the admission marker. |
 
-HTTP/2 and WSS pick up camouflage changes on new connections. QUIC caches them until the instance restarts.
+Peer overrides apply to new connections. Changes to QUIC listener settings can require an instance restart.
