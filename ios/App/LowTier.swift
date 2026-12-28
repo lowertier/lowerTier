@@ -309,20 +309,20 @@ struct MachineDetail: View {
     @EnvironmentObject var model: TunnelModel
     var body: some View {
         let current = model.snapshot.machines.first { $0.id == machine.id }
-        let machine = current ?? self.machine
+        let shown = current ?? machine
         List {
             Section {
                 VStack(spacing: 12) {
                     Image(systemName: "desktopcomputer").font(.system(size: 46)).foregroundStyle(.blue)
-                    Text(machine.name).font(.title2.bold()).multilineTextAlignment(.center)
-                    Text(current == nil ? "Offline" : machine.path).foregroundStyle(.secondary)
+                    Text(shown.name).font(.title2.bold()).multilineTextAlignment(.center)
+                    Text(current == nil ? "Offline" : shown.path).foregroundStyle(.secondary)
                 }.frame(maxWidth: .infinity).padding(.vertical, 18)
-                if !machine.address.isEmpty { AddressRow(title: "IPv4", address: machine.address) }
+                if !shown.address.isEmpty { AddressRow(title: "IPv4", address: shown.address) }
             }
             Section("Connection") {
-                if !machine.transport.isEmpty { LabeledContent("Transport", value: machine.transport) }
-                LabeledContent("Round trip", value: machine.latency)
-                if !machine.version.isEmpty { LabeledContent("Version", value: machine.version) }
+                if !shown.transport.isEmpty { LabeledContent("Transport", value: shown.transport) }
+                LabeledContent("Round trip", value: shown.latency)
+                if !shown.version.isEmpty { LabeledContent("Version", value: shown.version) }
             }
             if current?.authenticated == true {
                 Section("Hybrid session") {

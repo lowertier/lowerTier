@@ -221,7 +221,7 @@ struct SetupView: View {
 
     private func save() {
         do {
-            let name = method == .join ? profileName : self.name
+            let chosenName = method == .join ? profileName : name
             let text: String
             switch method {
             case .join:
@@ -230,11 +230,11 @@ struct SetupView: View {
             case .manual: text = try quickConfig()
             case .toml: text = toml
             }
-            guard !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+            guard !chosenName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
                   !text.contains("\0"), text.utf8.count <= 262144 else {
                 throw TunnelError.message("Check the profile name and configuration size (256 KiB maximum).")
             }
-            try model.save(TunnelProfile(id: UUID().uuidString, name: name, config: text))
+            try model.save(TunnelProfile(id: UUID().uuidString, name: chosenName, config: text))
             dismiss()
         } catch { errorText = error.localizedDescription }
     }
