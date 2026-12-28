@@ -6,7 +6,7 @@ async function installFixture(page: import("@playwright/test").Page) {
   const requests: { path: string; body: any }[] = [];
   const current: Record<string, any> = {
     revision: 1,
-    active: { network: { name: "web-fixture" }, identity: { public_key: "self-key" } },
+    active: { transport: {listen:["quic://0.0.0.0:11012","h2://0.0.0.0:11010","wss://0.0.0.0:11012"], advertise:["wss://192.0.2.3:11012/custom?via=cdn"]}, network: { name: "web-fixture" }, identity: { public_key: "self-key" } },
   };
   const offline = {
     id: "instance:offline-vm:key:offline-key",
@@ -21,7 +21,8 @@ async function installFixture(page: import("@playwright/test").Page) {
     peers: [{
       peer_id: 2, peer_key: "live-key", path_peer_ids: [1, 2],
       route: { hostname: "Online server", inst_id: "online-server", offline_retention: "-1", ipv4_addr: { address: { addr: 170655746 } } },
-      conns: [{ conn_id: "live", tunnel: { tunnel_type: "quic" } }],
+      advertised_listeners: ["wss://192.0.2.2:11012/lowertier-transport"],
+      conns: [{ conn_id: "live", is_client:true, tunnel: { tunnel_type: "quic", remote_addr:{url:"quic://192.0.2.2:11012"} } }],
     }],
     offline_machines: [offline],
   };
@@ -32,7 +33,13 @@ async function installFixture(page: import("@playwright/test").Page) {
     let response: Record<string, any> = {};
     if (path === "snapshot") response = { ...snapshot, sampled_at_unix_ms: Date.now() };
     if (path === "config") {
-      if (body?.set?.note) current.active.note = body.set.note;
+      for (const [path, value] of Object.entries(body?.set ?? {})) {
+        const keys = path.split(".");
+        const last = keys.pop()!;
+        const target = keys.reduce((t, k) => t[k] ??= {}, current.active);
+        target[last] = value;
+      }
+      if (body?.clear?.includes("camouflage.peers")) delete current.active.camouflage.peers;
       response = current;
     }
     if (path === "nodes") response = { nodes: [] };
@@ -99,4 +106,60 @@ test("offline rows retain their last seen time and support local retention and r
   await page.getByRole("menuitem", { name: "Forget offline record" }).click();
   await expect(row).not.toBeVisible();
   expect(requests.find((request) => request.path === "rpc/ForgetMachine")?.body).toEqual({ id: "instance:offline-vm:key:offline-key" });
+});
+
+test("camouflage settings and peer overrides use the selected destination", async ({page},info)=>{
+  const {requests,current}=await installFixture(page);
+  await page.getByText("Light",{exact:true}).first().click();
+  await page.getByRole("link",{name:"Settings",exact:true}).click();
+  await page.getByRole("link",{name:"Camouflage",exact:true}).click();
+  await expect(page).toHaveURL(/\/settings\/camouflage$/);
+  await expect(page.getByText("TLS 1.3 · On by default")).toBeVisible();
+  await expect(page.getByText(/Advertised · WSS/)).toBeVisible();
+  const port=page.getByRole("textbox",{name:"Port",exact:true});
+  await expect(port).toHaveAttribute("inputmode","numeric");
+  await expect(port).toHaveValue("11012");
+  await expect(page.getByRole("link",{name:"Camouflage",exact:true})).toHaveAttribute("aria-current","page");
+  await page.screenshot({path:info.outputPath("camouflage-light.png"),fullPage:true,animations:"disabled"});
+  await port.fill("99999");
+  await expect(port).not.toHaveAttribute("aria-invalid","true");
+  await port.blur();
+  await expect(port).toHaveAttribute("aria-invalid","true");
+  await page.getByText("443 · HTTPS",{exact:true}).click();
+  await page.getByLabel("WebSocket path").fill("/custom");
+  const probe=page.getByLabel("Unauthenticated traffic");
+  await probe.selectOption("website");
+  await expect(page.getByLabel("Website directory")).toBeVisible();
+  await expect(page.getByText("Apply changes",{exact:true})).toBeDisabled();
+  await probe.selectOption("passthrough");
+  await expect(page.getByLabel("Allowed server names")).toBeVisible();
+  await expect(page.getByLabel("Website directory")).toHaveCount(0);
+  await probe.selectOption("decoy");
+  await expect(page.getByText("Apply changes",{exact:true})).toBeDisabled();
+  await page.getByLabel("TCP upstream").fill("127.0.0.1:8443");
+  await page.getByRole("switch",{name:"SNI routing"}).click();
+  await page.getByText("Apply changes",{exact:true}).click();
+  await expect.poll(()=>current.active.camouflage?.wss_path).toBe("/custom");
+  expect(current.active.transport.listen).toEqual(["quic://0.0.0.0:443","h2://0.0.0.0:11010","wss://0.0.0.0/"]);
+  expect(current.active.transport.advertise).toEqual(["wss://192.0.2.3/custom?via=cdn"]);
+  expect(current.active.camouflage.sni_routing).toBe(true);
+  await page.getByText("Edit camouflage",{exact:true}).click();
+  await page.getByRole("group",{name:"Outbound override"}).getByLabel("WebSocket path").fill("/edge");
+  await page.getByText("Save override",{exact:true}).click();
+  await expect.poll(()=>current.active.camouflage?.peers).toEqual([{peer:"live-key",wss_path:"/edge"}]);
+  await page.getByRole("link",{name:"Machines",exact:true}).click();
+  await page.getByText("Online server",{exact:true}).click();
+  await page.getByText("Edit camouflage",{exact:true}).click();
+  await expect(page.getByLabel("WebSocket path")).toHaveValue("/edge");
+  await page.getByLabel("Port",{exact:true}).fill("443");
+  await page.screenshot({path:info.outputPath("peer-editor-light.png"),animations:"disabled"});
+  await page.getByText("Save override",{exact:true}).click();
+  await expect.poll(()=>current.active.camouflage.peers[0].port).toBe(443);
+  await page.getByText("Reset override",{exact:true}).scrollIntoViewIfNeeded();
+  await page.screenshot({path:info.outputPath("peer-camouflage-light.png")});
+  await page.getByText("Reset override",{exact:true}).click();
+  await expect.poll(()=>requests.some(r=>r.body?.clear?.includes("camouflage.peers"))).toBe(true);
+  await page.setViewportSize({width:390,height:844});
+  await page.getByText("Edit camouflage",{exact:true}).click();
+  expect(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth)).toBe(true);
 });

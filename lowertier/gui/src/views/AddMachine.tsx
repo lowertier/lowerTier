@@ -43,10 +43,10 @@ export function candidates(): Candidate[] {
     } catch {
       continue;
     }
-    if (!url.port || url.port === "0" || loopback(url.hostname)) continue;
+    if ((!url.port && url.protocol !== "wss:") || url.port === "0" || loopback(url.hostname)) continue;
     const scheme = url.protocol.replace(/:$/, "");
-    const path = url.pathname && url.pathname !== "/" ? url.pathname : "";
-    if (unspecified(url.hostname)) for (const ip of publics) add(`${scheme}://${ip}:${url.port}${path}`, "this machine");
+    const path = (url.pathname && url.pathname !== "/" ? url.pathname : "") + url.search;
+    if (unspecified(url.hostname)) for (const ip of publics) add(`${scheme}://${ip}:${url.port || "443"}${path}`, "this machine");
     else add(`${scheme}://${url.host}${path}`, "this machine");
   }
   for (const peer of (configured("peer") ?? []) as Doc[]) {

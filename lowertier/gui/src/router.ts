@@ -36,7 +36,7 @@ const ROUTE_SLUG_TO_TAB: Record<string, RouteTab> = {
   routes: "routes",
 };
 
-export const SETTINGS_PAGES = ["general", "keys", "access", "connectivity", "advanced"] as const;
+export const SETTINGS_PAGES = ["general", "keys", "access", "connectivity", "camouflage", "advanced"] as const;
 export type Page = (typeof SETTINGS_PAGES)[number];
 
 export const SETTINGS_PAGE_TITLES: Record<Page, string> = {
@@ -44,6 +44,7 @@ export const SETTINGS_PAGE_TITLES: Record<Page, string> = {
   keys: "Keys",
   access: "Access",
   connectivity: "Connectivity",
+  camouflage: "Camouflage",
   advanced: "All options",
 };
 

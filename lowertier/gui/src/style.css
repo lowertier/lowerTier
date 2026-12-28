@@ -3426,3 +3426,27 @@ table.routes-perspective-table {
     transition: none !important;
   }
 }
+
+/* The same connection controls fit a settings panel and the machine sheet. */
+.camo { min-width: 0; container-type: inline-size; overflow-wrap: anywhere; }
+.camo .panel-head { justify-content: space-between; }
+.camo-status { color: var(--good); background: var(--good-soft); border-radius: 20px; padding: 4px 10px; font-size: 12px; font-weight: 600; }
+.camo fieldset { min-inline-size: 0; border: 0; padding: 0; margin: 18px 0 0; }
+.camo legend { float: left; width: 100%; font-size: 14px; font-weight: 600; border-top: 1px solid var(--edge); padding: 15px 0 4px; }
+.camo legend + * { clear: both; }
+.camo-grid { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 0 16px; }
+.camo-field { display: grid; min-width: 0; gap: 6px; margin: 10px 0 4px; color: var(--ink-2); font-size: 13px; font-weight: 500; }
+.camo-field :is(input,select) { width: 100%; min-width: 0; max-width: 100%; font-size: 14px; font-weight: 400; }
+.camo-field small { color: var(--loss); font-size: 12px; }
+.camo-field input:is([aria-invalid=true],:user-invalid):not(:focus) { border-color: var(--loss); }
+.camo-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 12px 0 0; }
+.camo-actions:has(.camo-field) { align-items: flex-end; margin-top: 0; }
+.camo-actions .camo-field { max-width: 120px; margin-bottom: 0; }
+.camo-actions code { border-radius: 5px; padding: 4px 8px; font: 12px var(--mono); background: var(--sunk); color: var(--ink-2); }
+.camo-url { margin: 8px 0; color: var(--ink-2); font-size: 13px; overflow-wrap: anywhere; }
+.camo .hint { margin: 7px 0; }
+.camo + h3 { margin-top: 22px; }
+@container (max-width: 440px) {
+  .camo-grid { grid-template-columns: minmax(0,1fr); }
+  .camo-actions .camo-field { width: 100%; max-width: none; }
+}

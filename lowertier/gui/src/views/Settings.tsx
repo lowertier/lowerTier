@@ -1,3 +1,4 @@
+import Camouflage from "../components/Camouflage";
 import { For, Match, Show, Switch as Pick, createEffect, createMemo, createSignal, createStore, onSettled } from "solid-js";
 import { Collapsible, CollapsiblePanel, CollapsibleTrigger } from "@ui-sdk/solid/collapsible";
 import { fromToml, rpc, toToml, type Doc } from "../api";
@@ -33,10 +34,10 @@ const LAYOUT: Record<Exclude<Page, "advanced">, [string, string[]][]> = {
     ["Firewall", ["acl"]],
     ["Control channel", ["control.default", "control.allow", "control.token_group"]],
   ],
+  camouflage: [],
   connectivity: [
     ["Outgoing interfaces & bind IPs", ["underlay.interfaces", "underlay.addresses"]],
     ["Listeners", ["transport.listen", "transport.advertise", "transport.protocols", "transport.prefer", "transport.parallel"]],
-    ["Port 443 / SNI passthrough", ["camouflage.passthrough.mode", "camouflage.passthrough.tcp", "camouflage.passthrough.udp", "camouflage.passthrough.whitelist"]],
     ["Bootstrap peers", ["peer"]],
     ["NAT traversal", ["nat.udp_punch", "nat.tcp_punch", "nat.stun", "nat.stun_v6"]],
     ["Discovery", ["discovery.trackers"]],
@@ -466,6 +467,7 @@ export default function Settings(props: { page: Page; onPage: (page: Page) => vo
         <Show when={props.page === "keys"}><JoinCodes onAddMachine={props.onAddMachine} /></Show>
         <Show when={!(advanced() && raw())} fallback={<section class="panel"><pre class="toml">{config() ? toToml(config()!.desired ?? config()!.active ?? {}) : "Loading…"}</pre></section>}>
           <Show when={config()} fallback={<p class="empty">Loading settings…</p>}>
+            <Show when={props.page === "camouflage"}><Camouflage /></Show>
             <Show when={advanced() && matches([...ROUTING_PATHS], "Routing paths groups exit")}><section class="panel routing-settings"><div><b>Routing</b><p class="hint">Paths, groups, route policy, relay use, transit, speed tests, and exit service live on the Routes page.</p></div><button type="button" class="quiet" disabled={changed() > 0} onClick={props.onRouting}>Open Routes</button></section></Show>
             <For each={sections()}>
               {([title, options]) => (

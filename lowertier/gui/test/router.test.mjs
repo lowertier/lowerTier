@@ -26,6 +26,7 @@ test("parsePlace maps top-level sections, aliases, and sub-tabs", () => {
 
   assert.equal(parsePlace("/settings").page, "general");
   assert.equal(parsePlace("/settings/connectivity").page, "connectivity");
+  assert.equal(parsePlace("/settings/camouflage").page, "camouflage");
   assert.equal(parsePlace("/settings/advanced").page, "advanced");
   assert.equal(parsePlace("/settings/unknown").page, "general");
 
@@ -49,6 +50,7 @@ test("formatHref and pageTitle round-trip cleanly across all tabs", () => {
     ["/settings/keys", "Keys · Settings · lowertier"],
     ["/settings/access", "Access · Settings · lowertier"],
     ["/settings/connectivity", "Connectivity · Settings · lowertier"],
+    ["/settings/camouflage", "Camouflage · Settings · lowertier"],
     ["/settings/advanced", "All options · Settings · lowertier"],
   ];
 
