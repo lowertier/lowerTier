@@ -63,6 +63,12 @@ name = "builder"
 text = "Build box in rack 2."
 ```
 
+## Select an internet exit
+
+**Machines → Exit node** lists reachable machines advertising exit service. **Use as exit node** in a machine’s detail sheet selects the same gateway. These controls edit the internet path on the managed node, including when managing a remote node. **Serve as exit** in Routes offers the managed machine to other clients.
+
+The selection uses the peer’s public key. **Pending** waits for the routing snapshot, **Active** means the gateway is reachable, and **Unavailable** retains a selection that cannot currently route. **None** clears the internet path. Replacing **Custom routing** requires confirmation and leaves other paths and groups intact. [Routing](routing.md) describes OS capture and proxy behavior.
+
 ## Manage other nodes
 
 You can switch the page to manage any other reachable node across the network, using the local node as a bridge over an end-to-end Noise control session:

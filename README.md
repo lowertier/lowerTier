@@ -4,6 +4,7 @@ lowertier connects your machines across NATs without a central controller or hos
 
 - **Find peers.** Bootstrap with public or self-hosted BitTorrent trackers or a known peer. Members gossip about reachable peers, try direct paths and relay when needed. Admit a node with a shared secret or a signed credential from `lowertier creds issue`.
 - **Route IP by default.** Linux, FreeBSD, macOS and Windows use L3 TUN. Choose private IPv4 addresses and get an automatic intra-mesh IPv6 ULA. Linux and FreeBSD can opt into [Ethernet bridging](docs/ethernet.md) for ARP, VLANs and other frames.
+- **Choose a gateway per client.** An eligible machine can provide [internet access or a route to a private subnet](docs/routing.md). Linux and FreeBSD nodes can also bridge Ethernet networks. The [web interface](docs/web-interface.md) and [iPhone and iPad app](docs/ios-app.md) offer an exit picker.
 - **Protect traffic.** Hybrid Noise combines X25519 and ML-KEM-768 and binds direct sessions to TLS 1.3 exporters. Direct neighbors use transport encryption. Relays forward end-to-end sealed payloads.
 - **Choose a transport.** Use HTTP/3 over QUIC (`quic://`), HTTP/2 (`h2://`) or secure WebSocket (`wss://`). [Share port 443](docs/camouflage.md) with an ordinary website using Caddy.
 - **Run one binary.** Manage nodes through the CLI or the built-in [web interface](docs/web-interface.md). Userspace SOCKS5 and HTTP proxies work without a kernel interface.

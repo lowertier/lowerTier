@@ -72,6 +72,8 @@ Nodes that run an older version without `relay_semantics_v1` stay reachable as e
 
 ## Exit nodes, subnets, and IP delegation
 
+LowerTier routes IP by default. Each client chooses its own gateway. An internet exit handles destinations outside the mesh, while a subnet gateway provides access to specific prefixes. [Ethernet bridging](ethernet.md) carries complete Layer-2 frames on participating Linux and FreeBSD nodes. Joining a physical LAN also requires an OS bridge. Applications can use [SOCKS5 or HTTP](proxy-mode.md) without a kernel interface.
+
 A node becomes an exit for internet traffic with `routes.serve_exit = true`.
 Other nodes send internet traffic through it with a path:
 
@@ -80,6 +82,10 @@ Other nodes send internet traffic through it with a path:
 to = "internet"
 gateway = "<exit peer key or virtual IP>"
 ```
+
+The simple picker stores a single peer public key as `gateway`. **None** removes only the internet rule. **Active** means the forwarding table has a reachable gateway advertising exit capability. It does not measure connectivity beyond the gateway. If that gateway disappears or withdraws the capability, captured internet packets have no usable exit. The userspace proxy blocks unresolved internet connections and DNS requests for this selection instead of falling back to local sockets. Advanced [paths](paths.md) retain their configured fallback behavior.
+
+The rule governs traffic that enters LowerTier. On desktop systems, OS routes or application proxy settings determine which traffic enters the mesh. Selecting a gateway in a browser does not change the browser device’s OS routes. On [iPhone and iPad](ios-app.md), the packet tunnel also installs default routes and VPN DNS.
 
 A node shares a local IPv4 or IPv6 subnet with `[[export]]` (see [configuration](configuration.md#subnets-delegation-forwards-and-access)).
 Peers route to it automatically, or can restrict installed OS routes with `routes.manual` (accepting both IPv4 and IPv6 CIDRs).
