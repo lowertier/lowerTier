@@ -1,7 +1,9 @@
 [package]
 name = "lowertier"
-description = "A secure peer-to-peer Layer 2 VPN with routed and userspace modes."
-repository = "https://github.com/lowertier/lowertier"
+description = "A peer-to-peer VPN with routed IP by default and optional Layer 2 Ethernet bridging."
+repository = "https://github.com/lowertier/lowerTier"
+homepage = "https://lowertier.github.io/"
+documentation = "https://lowertier.github.io/"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -45,7 +47,7 @@ tempfile = "3.22.0"
 spake2 = "0.4"
 russh = { version = "0.65.1", default-features = false, features = ["ring"] }
 toml_edit = "0.23"
-lowertier-tracker = { path = "../lowertier-tracker" }
+lowertier-tracker = { path = "../lowertier-tracker", default-features = false }
 
 tracing = { version = "0.1", features = ["log"] }
 tracing-subscriber = { version = "0.3", features = [
@@ -389,3 +391,32 @@ tracing = ["tokio/tracing", "dep:console-subscriber"]
 magic-dns = ["dep:hickory-server", "dep:humantime-serde"]
 # For Network Extension on macOS
 macos-ne = []
+
+[package.metadata.binstall]
+pkg-url = "https://github.com/lowertier/lowerTier/releases/download/v{ version }/lowertier-{ os-name }-{ target-arch }-v{ version }.zip"
+pkg-fmt = "zip"
+bin-dir = "{ bin }{ binary-ext }"
+
+[package.metadata.binstall.overrides.x86_64-unknown-linux-gnu]
+pkg-url = "https://github.com/lowertier/lowerTier/releases/download/v{ version }/lowertier-linux-x86_64-v{ version }.zip"
+
+[package.metadata.binstall.overrides.aarch64-unknown-linux-gnu]
+pkg-url = "https://github.com/lowertier/lowerTier/releases/download/v{ version }/lowertier-linux-aarch64-v{ version }.zip"
+
+[package.metadata.binstall.overrides.x86_64-unknown-linux-musl]
+pkg-url = "https://github.com/lowertier/lowerTier/releases/download/v{ version }/lowertier-linux-x86_64-v{ version }.zip"
+
+[package.metadata.binstall.overrides.aarch64-unknown-linux-musl]
+pkg-url = "https://github.com/lowertier/lowerTier/releases/download/v{ version }/lowertier-linux-aarch64-v{ version }.zip"
+
+[package.metadata.binstall.overrides.x86_64-apple-darwin]
+pkg-url = "https://github.com/lowertier/lowerTier/releases/download/v{ version }/lowertier-macos-x86_64-v{ version }.zip"
+
+[package.metadata.binstall.overrides.aarch64-apple-darwin]
+pkg-url = "https://github.com/lowertier/lowerTier/releases/download/v{ version }/lowertier-macos-aarch64-v{ version }.zip"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-url = "https://github.com/lowertier/lowerTier/releases/download/v{ version }/lowertier-windows-x86_64-v{ version }.zip"
+
+[package.metadata.binstall.overrides.aarch64-pc-windows-msvc]
+pkg-url = "https://github.com/lowertier/lowerTier/releases/download/v{ version }/lowertier-windows-aarch64-v{ version }.zip"

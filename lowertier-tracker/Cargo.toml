@@ -1,5 +1,8 @@
 [package]
 name = "lowertier-tracker"
+repository = "https://github.com/lowertier/lowerTier"
+homepage = "https://lowertier.github.io/"
+documentation = "https://lowertier.github.io/"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -14,7 +17,7 @@ test = false
 bench = false
 
 [features]
-default = []
+default = ["server"]
 server = ["dep:bytes", "dep:cidr", "dep:clap", "dep:http", "dep:http-body-util", "dep:hyper", "dep:hyper-util", "dep:percent-encoding", "dep:socket2", "dep:tokio"]
 test-support = ["server"]
 
@@ -34,3 +37,32 @@ hyper-util = { version = "0.1", features = ["tokio"], optional = true }
 percent-encoding = { version = "2", optional = true }
 socket2 = { version = "0.5.10", features = ["all"], optional = true }
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "sync", "time", "signal", "io-util"], optional = true }
+
+[package.metadata.binstall]
+pkg-url = "https://github.com/lowertier/lowerTier/releases/download/v{ version }/lowertier-{ os-name }-{ target-arch }-v{ version }.zip"
+pkg-fmt = "zip"
+bin-dir = "{ bin }{ binary-ext }"
+
+[package.metadata.binstall.overrides.x86_64-unknown-linux-gnu]
+pkg-url = "https://github.com/lowertier/lowerTier/releases/download/v{ version }/lowertier-linux-x86_64-v{ version }.zip"
+
+[package.metadata.binstall.overrides.aarch64-unknown-linux-gnu]
+pkg-url = "https://github.com/lowertier/lowerTier/releases/download/v{ version }/lowertier-linux-aarch64-v{ version }.zip"
+
+[package.metadata.binstall.overrides.x86_64-unknown-linux-musl]
+pkg-url = "https://github.com/lowertier/lowerTier/releases/download/v{ version }/lowertier-linux-x86_64-v{ version }.zip"
+
+[package.metadata.binstall.overrides.aarch64-unknown-linux-musl]
+pkg-url = "https://github.com/lowertier/lowerTier/releases/download/v{ version }/lowertier-linux-aarch64-v{ version }.zip"
+
+[package.metadata.binstall.overrides.x86_64-apple-darwin]
+pkg-url = "https://github.com/lowertier/lowerTier/releases/download/v{ version }/lowertier-macos-x86_64-v{ version }.zip"
+
+[package.metadata.binstall.overrides.aarch64-apple-darwin]
+pkg-url = "https://github.com/lowertier/lowerTier/releases/download/v{ version }/lowertier-macos-aarch64-v{ version }.zip"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-url = "https://github.com/lowertier/lowerTier/releases/download/v{ version }/lowertier-windows-x86_64-v{ version }.zip"
+
+[package.metadata.binstall.overrides.aarch64-pc-windows-msvc]
+pkg-url = "https://github.com/lowertier/lowerTier/releases/download/v{ version }/lowertier-windows-aarch64-v{ version }.zip"
